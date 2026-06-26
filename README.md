@@ -80,8 +80,19 @@ project virtualenv:
 PYTHONPATH=src .venv/bin/python -m aw_coach.daemon
 ```
 
-There is currently no built-in `aw-coach service` command. On Windows, run
-`aw-coach-daemon` directly or configure Task Scheduler manually.
+On Windows, install and inspect autostart:
+
+```powershell
+aw-coach service install
+aw-coach service start
+aw-coach service status
+aw-coach service logs --lines 50
+aw-coach service stop
+aw-coach service uninstall
+```
+
+The Windows installer first tries Task Scheduler. If normal user permissions cannot
+register the task, it falls back to the current-user Run key.
 
 ## Configuration
 
@@ -168,6 +179,7 @@ classification instead of making external calls.
 | `aw-coach cost` | LLM cost statistics |
 | `aw-coach health` | Daemon, delivery, and schedule health |
 | `aw-coach config show/set/path` | Configuration management |
+| `aw-coach service install/start/stop/status/logs/uninstall` | Windows service management |
 
 ## Privacy Notes
 

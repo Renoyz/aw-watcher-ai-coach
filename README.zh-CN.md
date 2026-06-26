@@ -77,8 +77,18 @@ aw-coach-daemon
 PYTHONPATH=src .venv/bin/python -m aw_coach.daemon
 ```
 
-当前没有内置的 `aw-coach service` 命令。Windows 用户可直接运行
-`aw-coach-daemon`，或自行配置 Task Scheduler。
+Windows 自启动：
+
+```powershell
+aw-coach service install
+aw-coach service start
+aw-coach service status
+aw-coach service logs --lines 50
+aw-coach service stop
+aw-coach service uninstall
+```
+
+安装器会先尝试 Windows Task Scheduler。如果普通用户权限无法注册计划任务，会回退到当前用户的 Run key。
 
 ## 配置
 
@@ -163,6 +173,7 @@ min_confidence = 0.55
 | `aw-coach cost` | LLM 成本统计 |
 | `aw-coach health` | daemon、推送与调度健康概览 |
 | `aw-coach config show/set/path` | 配置管理 |
+| `aw-coach service install/start/stop/status/logs/uninstall` | Windows 服务管理 |
 
 ## 隐私说明
 
