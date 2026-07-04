@@ -87,6 +87,36 @@ class TestDailyReport:
         assert "主任务被切成多段" in report
         assert "可以尝试" in report
 
+    def test_daily_insights_section_includes_screenshot_context(self, generator, sample_analysis):
+        report = generator.generate_daily(
+            date(2026, 5, 30),
+            sample_analysis,
+            daily_insights=[
+                {
+                    "date": "2026-05-30",
+                    "kind": "screenshot_context",
+                    "title": "Visual context signals detected",
+                    "body": "Visual context captured for 1 event(s)",
+                    "evidence": [
+                        {
+                            "time": "10:15",
+                            "app": "vscode",
+                            "title": "main.py",
+                            "content_type": "scrolling",
+                            "ocr_text": "Open file and update function main implementation",
+                        }
+                    ],
+                    "suggestion": "Use screenshot evidence for blocked context.",
+                    "severity": 0.2,
+                    "confidence": 0.7,
+                }
+            ],
+        )
+
+        assert "vscode / main.py" in report
+        assert "Open file and update function main implementation" in report
+        assert "10:15" in report
+
 
 class TestStatusOutput:
     def test_contains_current_stats(self, generator, sample_analysis):
