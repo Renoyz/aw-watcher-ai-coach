@@ -10,12 +10,16 @@ from pathlib import Path
 from aw_coach.analyzer import AnalysisResult
 from aw_coach.reports.markdown import ReportGenerator
 from aw_coach.web.helpers import (
+    build_activity_heatmap,
+    build_daily_overview,
     build_hourly_timeline,
     build_slice_timeline,
+    render_activity_heatmap,
     render_death_loops,
+    render_evidence_panel,
     render_hourly_timeline,
-    render_slice_timeline,
     render_suggestions,
+    render_slice_timeline,
     safe_json,
 )
 
@@ -51,21 +55,25 @@ def dashboard_html(
         else render_hourly_timeline(timeline_items)
     )
 
-    breakdown = analysis.activity_breakdown
+    overview = build_daily_overview(analysis)
+    heatmap = build_activity_heatmap(slices, rules)
+    heatmap_html = render_activity_heatmap(heatmap)
+    evidence_panel = render_evidence_panel(interactive=interactive)
+
     correction_panel = (
         '<div id="correction-status" class="correction-status"></div>'
         if interactive
         else ""
     )
     ai_summary_hint = (
-        "基于今日活动、切换循环与近期纠错生成。"
+        "AI summary is generated from local activity analysis."
         if interactive
-        else "静态页面不调用 LLM；运行 aw-coach serve 后可生成。"
+        else "Static report does not include LLM features; run `aw-coach serve` for AI summary."
     )
     ai_summary_placeholder = (
-        "点击按钮后会生成本次工作总结。"
+        "Click button to generate AI summary."
         if interactive
-        else "本页为静态只读面板。"
+        else "Static report mode: AI summary is disabled."
     )
     interactive_script = _interactive_script() if interactive else ""
 
@@ -73,17 +81,25 @@ def dashboard_html(
         "dashboard.html",
         {
             "target_date": target.isoformat(),
-            "effective_hours": f"{analysis.effective_hours:.1f}",
-            "deep_work_hours": f"{analysis.deep_work_hours:.1f}",
-            "focus_score": analysis.focus_score,
-            "productivity_score": analysis.productivity_score,
+            "effective_hours": overview["effective_hours"],
+            "deep_work_hours": overview["deep_work_hours"],
+            "focus_score": overview["focus_score"],
+            "productivity_score": overview["productivity_score"],
             "switch_count": analysis.switch_count,
             "death_loop_count": len(analysis.death_loops),
-            "labels_json": safe_json(list(breakdown.keys())),
-            "values_json": safe_json([round(v, 2) for v in breakdown.values()]),
+            "labels_json": safe_json(list(analysis.activity_breakdown.keys())),
+            "values_json": safe_json(
+                [round(v, 2) for v in analysis.activity_breakdown.values()]
+            ),
             "timeline_html": timeline_html,
             "death_loops_html": render_death_loops(analysis.death_loops),
             "suggestions_html": render_suggestions(suggestions),
+            "workbench_summary": html_lib.escape(overview["summary"], quote=True),
+            "focus_level": overview["focus_level"],
+            "deep_work_ratio": overview["deep_ratio"],
+            "top_activity": overview["top_activity"],
+            "heatmap_html": heatmap_html,
+            "evidence_panel_html": evidence_panel,
             "correction_panel": correction_panel,
             "ai_summary_hint": ai_summary_hint,
             "ai_summary_disabled": "" if interactive else "disabled",
@@ -129,10 +145,20 @@ const validTypes = [
   "programming", "writing", "meeting", "research",
   "design", "entertainment", "admin", "social"
 ];
+const endpoint = {
+  summary: "/api/summary",
+  corrections: "/api/corrections",
+  screenshotEvents: "/api/screenshot-events",
+  dailyInsights: "/api/daily-insights"
+};
 const statusBox = document.getElementById("correction-status");
 const summaryButton = document.getElementById("ai-summary-button");
 const summaryStatus = document.getElementById("ai-summary-status");
 const summaryOutput = document.getElementById("ai-summary-output");
+const evidenceLoading = document.getElementById("evidence-loading");
+const evidencePanels = document.getElementById("evidence-panels");
+const screenshotEventsList = document.getElementById("screenshot-events-list");
+const dailyInsightsList = document.getElementById("daily-insights-list");
 
 function showStatus(message, isError = false) {
   if (!statusBox) return;
@@ -163,24 +189,74 @@ function renderSummary(payload) {
     summaryOutput.appendChild(list);
     return;
   }
-  summaryOutput.textContent = "暂无总结。";
+  summaryOutput.textContent = "No summary available.";
+}
+
+function renderEvidenceList(events, listNode) {
+  if (!listNode) return;
+  listNode.replaceChildren();
+  if (!Array.isArray(events) || events.length === 0) {
+    const empty = document.createElement("li");
+    empty.textContent = "暂无可展示证据。";
+    listNode.appendChild(empty);
+    return;
+  }
+  events.forEach((event) => {
+    const li = document.createElement("li");
+    const time = event.time || "";
+    const note = event.note || event.text || event.summary || "";
+    li.textContent = `${time} ${note}`.trim();
+    listNode.appendChild(li);
+  });
+}
+
+async function loadWorkbenchData() {
+  if (!evidenceLoading || !evidencePanels) {
+    return;
+  }
+
+  evidenceLoading.textContent = "Loading screenshot evidence and insights...";
+  try {
+    const [screenshotResponse, insightsResponse] = await Promise.all([
+      fetch(endpoint.screenshotEvents, {method: "GET"}),
+      fetch(endpoint.dailyInsights, {method: "GET"}),
+    ]);
+    const screenshots = await screenshotResponse.json().catch(() => ({}));
+    const insights = await insightsResponse.json().catch(() => ({}));
+
+    if (!screenshotResponse.ok || !insightsResponse.ok) {
+      showSummaryStatus("Workbench data failed to load.", true);
+      return;
+    }
+
+    renderEvidenceList(screenshots.events || screenshots, screenshotEventsList);
+    renderEvidenceList(
+      insights.items || insights.insights || insights,
+      dailyInsightsList
+    );
+    evidencePanels.style.display = "block";
+  } catch (error) {
+    showSummaryStatus(error.message || "Workbench load failed", true);
+  } finally {
+    evidenceLoading.style.display = "none";
+  }
 }
 
 if (summaryButton) {
   summaryButton.addEventListener("click", async () => {
     summaryButton.disabled = true;
-    showSummaryStatus("生成中...");
+    showSummaryStatus("Generating...");
     try {
-      const response = await fetch("/api/summary", {method: "POST"});
+      const response = await fetch(endpoint.summary, {method: "POST"});
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
-        showSummaryStatus(payload.error || "生成失败", true);
+        showSummaryStatus(payload.error || "Generation failed", true);
         return;
       }
       renderSummary(payload);
-      showSummaryStatus("已生成");
+      showSummaryStatus("Done");
     } catch (error) {
-      showSummaryStatus(error.message || "生成失败", true);
+      showSummaryStatus(error.message || "Generation failed", true);
     } finally {
       summaryButton.disabled = false;
     }
@@ -196,7 +272,7 @@ document.querySelectorAll(".timeline-clickable").forEach((item) => {
       showStatus(`Invalid type: ${next}`, true);
       return;
     }
-    const response = await fetch("/api/corrections", {
+    const response = await fetch(endpoint.corrections, {
       method: "POST",
       headers: {"Content-Type": "application/json"},
       body: JSON.stringify({slice_id: item.dataset.sliceId, corrected_type: next})
@@ -212,4 +288,6 @@ document.querySelectorAll(".timeline-clickable").forEach((item) => {
     showStatus(`Saved correction: ${payload.app} -> ${next}`);
   });
 });
+
+loadWorkbenchData();
 """
