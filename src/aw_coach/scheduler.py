@@ -314,6 +314,7 @@ class CoachScheduler:
                 "context_stack": self._context_stack.to_dict(),
             }
             if screenshot_result:
+                self._persist_screenshot_event(now, latest, rule, screenshot_result)
                 payload["screenshot"] = {
                     "diff_ratio": screenshot_result.diff_ratio,
                     "content_type": screenshot_result.content_type,
@@ -376,6 +377,36 @@ class CoachScheduler:
             )
         except Exception:
             logger.debug("Semantic state update failed", exc_info=True)
+
+    def _persist_screenshot_event(self, now, latest, rule, screenshot_result) -> None:
+        if screenshot_result is None:
+            return
+
+        try:
+            timestamp = getattr(screenshot_result, "captured_at", None)
+            app = getattr(screenshot_result, "app", None) or getattr(
+                latest, "primary_app", None
+            )
+            title = getattr(screenshot_result, "title", None) or getattr(
+                latest, "primary_title", None
+            )
+            self.storage.save_screenshot_event(
+                timestamp=(
+                    timestamp.isoformat() if timestamp is not None else now.isoformat()
+                ),
+                app=app,
+                title=title,
+                activity_type=getattr(rule, "activity_type", None),
+                confidence=getattr(rule, "confidence", None),
+                trigger_reason=getattr(screenshot_result, "trigger_reason", None),
+                diff_ratio=getattr(screenshot_result, "diff_ratio", None),
+                content_type=getattr(screenshot_result, "content_type", None),
+                brightness=getattr(screenshot_result, "brightness", None),
+                ocr_text=getattr(screenshot_result, "ocr_text", None),
+                state_snapshot_id=None,
+            )
+        except Exception:
+            logger.debug("Screenshot event persistence failed", exc_info=True)
 
     def _get_state_machine(self) -> CoachAgentStateMachine:
         if self._state_machine is None:
