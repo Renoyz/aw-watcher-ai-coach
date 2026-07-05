@@ -305,6 +305,58 @@ h1 { margin: 0; font-size: 1.55rem; }
 .correction-status.error { color: var(--danger); }
 .evidence-list { margin: 6px 0 0; padding-left: 20px; }
 .evidence-list li { margin-bottom: 4px; }
+.visual-timeline-list {
+  display: flex;
+  flex-direction: column;
+}
+.visual-timeline-item {
+  display: grid;
+  grid-template-columns: 128px 1fr;
+  gap: 18px;
+  min-height: 112px;
+}
+.visual-timeline-marker {
+  position: relative;
+  color: var(--muted);
+  font-weight: 700;
+  font-size: 0.9rem;
+}
+.visual-timeline-marker::before {
+  content: "";
+  position: absolute;
+  top: 22px;
+  right: -10px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--primary);
+}
+.visual-timeline-marker::after {
+  content: "";
+  position: absolute;
+  top: 34px;
+  right: -6px;
+  bottom: 0;
+  width: 2px;
+  background: rgba(16, 185, 129, 0.25);
+}
+.visual-timeline-card {
+  padding: 16px 18px;
+  margin-bottom: 18px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.visual-timeline-summary {
+  color: var(--text);
+  font-weight: 650;
+  line-height: 1.65;
+}
+.visual-timeline-meta {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
 </style>
 </head>
 <body>
@@ -315,6 +367,7 @@ h1 { margin: 0; font-size: 1.55rem; }
     <nav>
       <a href="#overview">工作总览</a>
       <a href="#timeline">时间线</a>
+      <a href="#visual-timeline">视觉时间线</a>
       <a href="#heatmap">时间热力图</a>
       <a href="#evidence-panel">截图证据</a>
       <a href="#suggestions">建议</a>
@@ -374,6 +427,15 @@ h1 { margin: 0; font-size: 1.55rem; }
       {{ correction_panel }}
       <div class="section-body">
         <div class="timeline">{{ timeline_html }}</div>
+      </div>
+    </section>
+
+    <section id="visual-timeline" class="section">
+      <h2>视觉活动时间线</h2>
+      <div class="section-body">
+        <div id="visual-timeline-list" class="visual-timeline-list">
+          <p class="empty">暂无视觉活动时间线</p>
+        </div>
       </div>
     </section>
 

@@ -160,9 +160,23 @@ class CostConfig(BaseModel):
 
 
 class ScreenshotConfig(BaseModel):
-    enabled: bool = False
+    enabled: bool = True
     retention_hours: int = 0
     blocklist_apps: List[str] = ["1password", "keepass", "bank", "password"]
+
+
+class VisionConfig(BaseModel):
+    enabled: bool = True
+    provider: str = "kimi"
+    base_url: str = "https://api.moonshot.cn/v1"
+    model: str = "kimi-k2.7-code"
+    timeout_seconds: int = 30
+    max_tokens: int = 1600
+    temperature: float = 0.1
+    interval_minutes: int = 10
+    max_per_hour: int = 6
+    max_per_day: int = 72
+    min_confidence: float = 0.55
 
 
 class Config(BaseModel):
@@ -174,6 +188,7 @@ class Config(BaseModel):
     ai: AIConfig = AIConfig()
     cost: CostConfig = CostConfig()
     screenshot: ScreenshotConfig = ScreenshotConfig()
+    vision: VisionConfig = VisionConfig()
     context_capture: ContextCaptureConfig = ContextCaptureConfig()
 
     @property

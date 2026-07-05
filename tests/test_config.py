@@ -25,6 +25,11 @@ def test_default_config_no_file():
     assert config.report.hourly_backfill_hours == 168
     assert config.context_capture.enabled is True
     assert config.context_capture.command_args_mode == "summary"
+    assert config.screenshot.enabled is True
+    assert config.vision.enabled is True
+    assert config.vision.interval_minutes == 10
+    assert config.vision.max_per_hour == 6
+    assert config.vision.max_per_day == 72
 
 
 def test_partial_config_merges_with_defaults():
@@ -90,6 +95,13 @@ enabled = true
 interval_seconds = 30
 command_args_mode = "off"
 capture_cwd = false
+
+[vision]
+enabled = true
+interval_minutes = 15
+max_per_hour = 4
+max_per_day = 32
+min_confidence = 0.65
 """
     with tempfile.NamedTemporaryFile(mode="w", suffix=".toml", delete=False) as f:
         f.write(toml_content)
@@ -112,6 +124,10 @@ capture_cwd = false
     assert config.context_capture.interval_seconds == 30
     assert config.context_capture.command_args_mode == "off"
     assert config.context_capture.capture_cwd is False
+    assert config.vision.interval_minutes == 15
+    assert config.vision.max_per_hour == 4
+    assert config.vision.max_per_day == 32
+    assert config.vision.min_confidence == 0.65
 
 
 def test_invalid_backend_raises():

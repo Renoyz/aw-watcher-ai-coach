@@ -116,8 +116,10 @@ def test_interactive_dashboard_has_workbench_markers_and_privacy_cues():
     assert "OCR" in html
     assert 'id="activity-heatmap"' in html
     assert 'id="evidence-panel"' in html
+    assert 'id="visual-timeline"' in html
     assert "/api/screenshot-events" in html
     assert "/api/daily-insights" in html
+    assert "/api/visual-timeline" in html
 
 
 def test_static_dashboard_excludes_interactive_endpoints_and_has_evidence_fallback():
@@ -272,6 +274,13 @@ def test_interactive_server_exposes_screenshot_events_and_daily_insights(tmp_pat
         content_type="scrolling",
         brightness=0.55,
         ocr_text="Traceback failed assertion",
+        vision_json={
+            "category": "开发",
+            "task_label": "实现视觉时间线",
+            "summary": "用户正在查看测试失败信息",
+            "confidence": 0.86,
+        },
+        vision_status="ok",
         state_snapshot_id=None,
     )
     storage.close()
@@ -286,12 +295,16 @@ def test_interactive_server_exposes_screenshot_events_and_daily_insights(tmp_pat
                 screenshot_body = json.loads(response.read().decode("utf-8"))
             with request.urlopen(f"{server.url}api/daily-insights", timeout=5) as response:
                 insights_body = json.loads(response.read().decode("utf-8"))
+            with request.urlopen(f"{server.url}api/visual-timeline", timeout=5) as response:
+                visual_body = json.loads(response.read().decode("utf-8"))
         finally:
             server.stop()
 
     assert screenshot_body["events"][0]["app"] == "Code"
     assert screenshot_body["events"][0]["content_type"] == "scrolling"
     assert "Code / main.py" in screenshot_body["events"][0]["note"]
+    assert visual_body["items"][0]["summary"] == "用户正在查看测试失败信息"
+    assert visual_body["items"][0]["category"] == "开发"
     assert insights_body["items"][0]["kind"] == "screenshot_context"
     assert "Visual context" in insights_body["items"][0]["title"]
 

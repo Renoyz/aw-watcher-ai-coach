@@ -169,6 +169,13 @@ class TestScreenshotEventsStorage:
             content_type="scrolling",
             brightness=0.55,
             ocr_text="Traceback failed assertion",
+            vision_json={
+                "activity": "editing tests",
+                "category": "开发",
+                "summary": "用户正在编辑测试文件",
+                "confidence": 0.86,
+            },
+            vision_status="ok",
             state_snapshot_id=None,
         )
         storage.save_screenshot_event(
@@ -182,6 +189,7 @@ class TestScreenshotEventsStorage:
             content_type="static",
             brightness=0.8,
             ocr_text=None,
+            vision_status="no_api_key",
             state_snapshot_id=None,
         )
 
@@ -197,6 +205,8 @@ class TestScreenshotEventsStorage:
         assert rows[0]["content_type"] == "scrolling"
         assert rows[0]["brightness"] == pytest.approx(0.55)
         assert rows[0]["ocr_text"] == "Traceback failed assertion"
+        assert rows[0]["vision_status"] == "ok"
+        assert rows[0]["vision"]["summary"] == "用户正在编辑测试文件"
         assert "raw_image_path" not in rows[0]
 
 

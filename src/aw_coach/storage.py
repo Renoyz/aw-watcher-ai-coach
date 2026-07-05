@@ -207,6 +207,19 @@ class Storage:
                 PRAGMA user_version = 10;
             """)
 
+        if version < 11:
+            self._add_column_if_missing(
+                "screenshot_events",
+                "vision_json",
+                "TEXT NOT NULL DEFAULT '{}'",
+            )
+            self._add_column_if_missing(
+                "screenshot_events",
+                "vision_status",
+                "TEXT NOT NULL DEFAULT ''",
+            )
+            self._conn.execute("PRAGMA user_version = 11")
+
         self._conn.commit()
 
     def _table_columns(self, table: str) -> set[str]:
@@ -522,12 +535,15 @@ class Storage:
         brightness: Optional[float],
         ocr_text: Optional[str],
         state_snapshot_id: Optional[int],
+        vision_json: Optional[Dict[str, Any]] = None,
+        vision_status: str = "",
     ) -> int:
         cursor = self._conn.execute(
             "INSERT INTO screenshot_events "
             "(timestamp, app, title, activity_type, confidence, trigger_reason, "
-            "diff_ratio, content_type, brightness, ocr_text, state_snapshot_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "diff_ratio, content_type, brightness, ocr_text, state_snapshot_id, "
+            "vision_json, vision_status) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 timestamp,
                 app or "",
@@ -540,6 +556,8 @@ class Storage:
                 brightness,
                 ocr_text,
                 state_snapshot_id,
+                json.dumps(vision_json or {}, ensure_ascii=False),
+                vision_status or "",
             ),
         )
         self._conn.commit()
@@ -549,12 +567,17 @@ class Storage:
         rows = self._conn.execute(
             "SELECT id, timestamp, app, title, activity_type, confidence, "
             "trigger_reason, diff_ratio, content_type, brightness, ocr_text, "
-            "state_snapshot_id, created_at "
+            "state_snapshot_id, vision_json, vision_status, created_at "
             "FROM screenshot_events WHERE substr(timestamp, 1, 10) = ? "
             "ORDER BY timestamp ASC, id ASC LIMIT ?",
             (day, limit),
         ).fetchall()
-        return [dict(row) for row in rows]
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["vision"] = self._safe_json_dict(item.get("vision_json"))
+            result.append(item)
+        return result
 
     # === Daily insights ===
 

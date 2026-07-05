@@ -59,6 +59,7 @@ class CoachScheduler:
         # Screenshot analysis (lightweight visual signal)
         self._screenshot_trigger: Optional["ScreenshotTrigger"] = None
         self._last_screenshot_image = None
+        self._vision_client = None
 
         # Change-only snapshot tracking
         self._last_snapshot_payload: Optional[Dict] = None
@@ -224,6 +225,23 @@ class CoachScheduler:
                         prelim_state,
                         self._screenshot_trigger,
                         self._last_screenshot_image,
+                        scheduled=True,
+                        interval_minutes=getattr(
+                            getattr(self.config, "vision", None),
+                            "interval_minutes",
+                            10,
+                        ),
+                        max_per_hour=getattr(
+                            getattr(self.config, "vision", None),
+                            "max_per_hour",
+                            6,
+                        ),
+                        max_per_day=getattr(
+                            getattr(self.config, "vision", None),
+                            "max_per_day",
+                            72,
+                        ),
+                        vision_analyzer=self._get_vision_client(),
                         rule_skip_screenshot=getattr(rule, "skip_screenshot", False),
                     )
                     if captured_img is not None:
@@ -301,7 +319,12 @@ class CoachScheduler:
             chain_records.append(state)
             chain = self._chain_analyzer.analyze(chain_records)
 
-            state = self._apply_task_perception(state, rule, now)
+            state = self._apply_task_perception(
+                state,
+                rule,
+                now,
+                screenshot_result=screenshot_result,
+            )
 
             payload = {
                 "state": state.to_dict(),
@@ -321,6 +344,12 @@ class CoachScheduler:
                     "brightness": screenshot_result.brightness,
                     "ocr_text": screenshot_result.ocr_text,
                     "trigger_reason": screenshot_result.trigger_reason,
+                    "vision": (
+                        screenshot_result.vision.to_dict()
+                        if screenshot_result.vision is not None
+                        else {}
+                    ),
+                    "vision_status": screenshot_result.vision_status,
                 }
             self._semantic_state_json = json.dumps(payload, ensure_ascii=False)
             self._semantic_payload = payload
@@ -403,10 +432,32 @@ class CoachScheduler:
                 content_type=getattr(screenshot_result, "content_type", None),
                 brightness=getattr(screenshot_result, "brightness", None),
                 ocr_text=getattr(screenshot_result, "ocr_text", None),
+                vision_json=(
+                    screenshot_result.vision.to_dict()
+                    if getattr(screenshot_result, "vision", None) is not None
+                    else {}
+                ),
+                vision_status=getattr(screenshot_result, "vision_status", ""),
                 state_snapshot_id=None,
             )
         except Exception:
             logger.debug("Screenshot event persistence failed", exc_info=True)
+
+    def _get_vision_client(self):
+        vision_config = getattr(self.config, "vision", None)
+        if vision_config is None or not getattr(vision_config, "enabled", False):
+            return None
+        if self._vision_client is None:
+            from aw_coach.vision import KimiVisionClient
+
+            self._vision_client = KimiVisionClient(
+                base_url=getattr(vision_config, "base_url", "https://api.moonshot.cn/v1"),
+                model=getattr(vision_config, "model", "kimi-k2.7-code"),
+                timeout_seconds=getattr(vision_config, "timeout_seconds", 30),
+                max_tokens=getattr(vision_config, "max_tokens", 1600),
+                temperature=getattr(vision_config, "temperature", 0.1),
+            )
+        return self._vision_client
 
     def _get_state_machine(self) -> CoachAgentStateMachine:
         if self._state_machine is None:
@@ -470,7 +521,7 @@ class CoachScheduler:
         if getattr(snapshot, "terminal_action", None):
             state.semantic_action = snapshot.terminal_action
 
-    def _apply_task_perception(self, state, rule, now: datetime):
+    def _apply_task_perception(self, state, rule, now: datetime, screenshot_result=None):
         if not self.config.tasks.enabled:
             return state
         from aw_coach.git_context import GitContext, get_git_context_for_project
@@ -516,7 +567,17 @@ class CoachScheduler:
             project=state.semantic_project,
         )
         task = self._task_fusion.resolve(candidate)
-        evidence = self._task_session_evidence(candidate, task, rule)
+        evidence = self._task_session_evidence(
+            candidate,
+            task,
+            rule,
+            screenshot_result,
+            min_vision_confidence=getattr(
+                getattr(self.config, "vision", None),
+                "min_confidence",
+                0.55,
+            ),
+        )
         source = self._task_session_source(state, rule)
         self._task_tracker.update(
             task,
@@ -568,7 +629,14 @@ class CoachScheduler:
             return None
 
     @staticmethod
-    def _task_session_evidence(candidate, task, rule):
+    def _task_session_evidence(
+        candidate,
+        task,
+        rule,
+        screenshot_result=None,
+        *,
+        min_vision_confidence: float = 0.55,
+    ):
         from aw_coach.task_models import TaskEvidence
 
         evidence = []
@@ -583,6 +651,15 @@ class CoachScheduler:
                 )
             )
         evidence.append(TaskEvidence("rule", rule.activity_type, rule.confidence))
+        vision = getattr(screenshot_result, "vision", None)
+        if (
+            vision is not None
+            and getattr(screenshot_result, "vision_status", "") == "ok"
+            and getattr(vision, "confidence", 0.0) >= min_vision_confidence
+        ):
+            summary = getattr(vision, "summary", "") or getattr(vision, "activity", "")
+            if summary:
+                evidence.append(TaskEvidence("vision", summary, vision.confidence))
         return evidence
 
     @staticmethod

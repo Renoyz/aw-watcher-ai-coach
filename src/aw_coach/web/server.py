@@ -19,6 +19,7 @@ from aw_coach.correction import VALID_ACTIVITY_TYPES
 from aw_coach.rules.engine import RuleEngine
 from aw_coach.storage import Storage
 from aw_coach.time_utils import format_local_timestamp, parse_stored_timestamp
+from aw_coach.vision_timeline import build_visual_timeline
 from aw_coach.web.dashboard import dashboard_html
 from aw_coach.web.helpers import build_slice_timeline
 
@@ -104,6 +105,9 @@ class InteractiveReportServer:
                     return
                 if path == "/api/daily-insights":
                     self._send_json(server.get_daily_insights())
+                    return
+                if path == "/api/visual-timeline":
+                    self._send_json(server.get_visual_timeline())
                     return
                 self.send_error(404)
 
@@ -266,6 +270,25 @@ class InteractiveReportServer:
                     storage.save_daily_insights(day, insights)
                 rows = storage.get_daily_insights(day)
             return {"items": [self._format_daily_insight(row) for row in rows]}
+        finally:
+            storage.close()
+
+    def get_visual_timeline(self) -> dict:
+        storage = Storage(self.config.db_path)
+        try:
+            day = self.target.isoformat()
+            min_confidence = getattr(
+                getattr(self.config, "vision", None),
+                "min_confidence",
+                0.55,
+            )
+            return {
+                "items": build_visual_timeline(
+                    storage.get_task_timeline(day),
+                    storage.get_screenshot_events(day),
+                    min_confidence=min_confidence,
+                )
+            }
         finally:
             storage.close()
 

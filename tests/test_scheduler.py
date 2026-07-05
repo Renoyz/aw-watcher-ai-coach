@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 from aw_coach.scheduler import CoachScheduler
-from aw_coach.screenshot import ScreenshotAnalysisResult
+from aw_coach.screenshot import ScreenshotAnalysisResult, VisionActivityResult
 
 
 def test_persist_screenshot_event_writes_expected_metadata():
@@ -26,6 +26,18 @@ def test_persist_screenshot_event_writes_expected_metadata():
         brightness=0.55,
         ocr_text="auth token",
         trigger_reason="unknown_idle",
+        vision=VisionActivityResult(
+            activity="coding",
+            category="开发",
+            summary="用户正在查看 GitHub 代码",
+            task_label="GitHub 代码审查",
+            project_hint="aw-coach",
+            visible_text=["main.py"],
+            ui_entities=["GitHub"],
+            confidence=0.84,
+            concerns=[],
+        ),
+        vision_status="ok",
     )
 
     scheduler._persist_screenshot_event(now, latest, rule, result)
@@ -41,6 +53,18 @@ def test_persist_screenshot_event_writes_expected_metadata():
         content_type="scrolling",
         brightness=0.55,
         ocr_text="auth token",
+        vision_json={
+            "activity": "coding",
+            "category": "开发",
+            "summary": "用户正在查看 GitHub 代码",
+            "task_label": "GitHub 代码审查",
+            "project_hint": "aw-coach",
+            "visible_text": ["main.py"],
+            "ui_entities": ["GitHub"],
+            "confidence": 0.84,
+            "concerns": [],
+        },
+        vision_status="ok",
         state_snapshot_id=None,
     )
 
@@ -65,3 +89,42 @@ def test_persist_screenshot_event_handles_storage_errors():
     )
 
     scheduler._persist_screenshot_event(now, latest, rule, result)
+
+
+def test_task_session_evidence_includes_high_confidence_vision_summary():
+    candidate = SimpleNamespace(
+        task_id="aw-coach:main",
+        evidence=[],
+    )
+    task = SimpleNamespace(task_id="aw-coach:main", confidence=0.8)
+    rule = SimpleNamespace(activity_type="programming", confidence=0.82)
+    screenshot = ScreenshotAnalysisResult(
+        captured_at=datetime(2026, 7, 5, 9, 58, tzinfo=timezone.utc),
+        app="Code",
+        title="main.py",
+        diff_ratio=0.42,
+        content_type="scrolling",
+        brightness=0.55,
+        ocr_text=None,
+        trigger_reason="periodic_10min",
+        vision=VisionActivityResult(
+            activity="coding",
+            category="开发",
+            summary="用户正在实现视觉活动时间线",
+            confidence=0.84,
+        ),
+        vision_status="ok",
+    )
+
+    evidence = CoachScheduler._task_session_evidence(
+        candidate,
+        task,
+        rule,
+        screenshot,
+        min_vision_confidence=0.55,
+    )
+
+    assert any(
+        item.source == "vision" and item.value == "用户正在实现视觉活动时间线"
+        for item in evidence
+    )

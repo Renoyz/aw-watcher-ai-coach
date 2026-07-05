@@ -29,6 +29,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Set, Tuple
 
+from aw_coach.vision import VisionActivityResult
+
 if TYPE_CHECKING:
     from PIL import Image
 
@@ -93,6 +95,8 @@ class ScreenshotAnalysisResult:
     brightness: float          # 0.0-1.0, average brightness
     ocr_text: Optional[str]    # None if tesseract unavailable or disabled
     trigger_reason: str
+    vision: Optional[VisionActivityResult] = None
+    vision_status: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -326,6 +330,74 @@ class ScreenshotTrigger:
 
         return False, "no_trigger"
 
+    def should_capture_periodic(
+        self,
+        state,
+        now: Optional[datetime] = None,
+        *,
+        interval_minutes: int = 10,
+        max_per_hour: int = MAX_PER_HOUR,
+        max_per_day: int = MAX_PER_DAY,
+        rule_skip_screenshot: bool = False,
+    ) -> Tuple[bool, str]:
+        """Return (should_capture, reason) for low-frequency scheduled capture."""
+        if now is None:
+            now = datetime.now(timezone.utc).astimezone()
+
+        base_ok, base_reason = self._base_capture_allowed(
+            state,
+            now,
+            rule_skip_screenshot=rule_skip_screenshot,
+            max_per_hour=max_per_hour,
+            max_per_day=max_per_day,
+        )
+        if not base_ok:
+            return False, base_reason
+
+        interval_minutes = max(0, int(interval_minutes))
+        if self._last_capture_at and interval_minutes > 0:
+            elapsed = (now - self._last_capture_at).total_seconds()
+            if elapsed < interval_minutes * 60:
+                return False, "periodic_interval"
+
+        return True, f"periodic_{interval_minutes}min"
+
+    def _base_capture_allowed(
+        self,
+        state,
+        now: datetime,
+        *,
+        rule_skip_screenshot: bool,
+        max_per_hour: int,
+        max_per_day: int,
+    ) -> Tuple[bool, str]:
+        if not self.enabled:
+            return False, "disabled"
+
+        if rule_skip_screenshot:
+            return False, "rule_skip"
+
+        app_lower = state.current_app.lower()
+        title_lower = state.current_title.lower()
+        if app_lower in _SENSITIVE_APPS:
+            return False, "sensitive_app"
+        if app_lower in self.blocklist_apps:
+            return False, "blocklist_app"
+        for kw in _SENSITIVE_TITLE_KEYWORDS:
+            if kw.lower() in title_lower:
+                return False, "sensitive_title"
+
+        hour_ago = now - timedelta(hours=1)
+        day_ago = now - timedelta(days=1)
+        captures_last_hour = sum(1 for t, _, _ in self._history if t > hour_ago)
+        captures_last_day = sum(1 for t, _, _ in self._history if t > day_ago)
+        if captures_last_hour >= max_per_hour:
+            return False, "rate_limit_hour"
+        if captures_last_day >= max_per_day:
+            return False, "rate_limit_day"
+
+        return True, "allowed"
+
     def record_capture(self, now: datetime, app: str, title: str) -> None:
         self._last_capture_at = now
         self._history.append((now, app, title))
@@ -367,6 +439,12 @@ def capture_and_analyze(
     trigger: ScreenshotTrigger,
     previous_image: Optional["Image.Image"] = None,
     rule_skip_screenshot: bool = False,
+    *,
+    scheduled: bool = False,
+    interval_minutes: int = 10,
+    max_per_hour: int = MAX_PER_HOUR,
+    max_per_day: int = MAX_PER_DAY,
+    vision_analyzer=None,
 ) -> Tuple[Optional[ScreenshotAnalysisResult], Optional["Image.Image"]]:
     """One-shot: decide, capture, analyze, return result (or None if skipped).
 
@@ -381,9 +459,19 @@ def capture_and_analyze(
     """
     now = datetime.now(timezone.utc).astimezone()
 
-    should, reason = trigger.should_capture(
-        state, now, rule_skip_screenshot=rule_skip_screenshot
-    )
+    if scheduled:
+        should, reason = trigger.should_capture_periodic(
+            state,
+            now,
+            interval_minutes=interval_minutes,
+            max_per_hour=max_per_hour,
+            max_per_day=max_per_day,
+            rule_skip_screenshot=rule_skip_screenshot,
+        )
+    else:
+        should, reason = trigger.should_capture(
+            state, now, rule_skip_screenshot=rule_skip_screenshot
+        )
     if not should:
         logger.debug(f"Screenshot skipped: {reason}")
         return None, None
@@ -404,6 +492,15 @@ def capture_and_analyze(
     # Optional OCR
     ocr_text = extract_text(img)
 
+    vision = None
+    vision_status = ""
+    if vision_analyzer is not None:
+        try:
+            vision = vision_analyzer.analyze_image(img)
+            vision_status = "ok"
+        except Exception as e:
+            vision_status = str(e) or "failed"
+
     trigger.record_capture(now, state.current_app, state.current_title)
 
     # Privacy: discard full-resolution image; keep only a tiny grayscale
@@ -419,5 +516,7 @@ def capture_and_analyze(
         brightness=round(brightness, 2),
         ocr_text=ocr_text,
         trigger_reason=reason,
+        vision=vision,
+        vision_status=vision_status,
     )
     return result, diff_reference

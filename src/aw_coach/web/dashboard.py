@@ -149,7 +149,8 @@ const endpoint = {
   summary: "/api/summary",
   corrections: "/api/corrections",
   screenshotEvents: "/api/screenshot-events",
-  dailyInsights: "/api/daily-insights"
+  dailyInsights: "/api/daily-insights",
+  visualTimeline: "/api/visual-timeline"
 };
 const statusBox = document.getElementById("correction-status");
 const summaryButton = document.getElementById("ai-summary-button");
@@ -159,6 +160,7 @@ const evidenceLoading = document.getElementById("evidence-loading");
 const evidencePanels = document.getElementById("evidence-panels");
 const screenshotEventsList = document.getElementById("screenshot-events-list");
 const dailyInsightsList = document.getElementById("daily-insights-list");
+const visualTimelineList = document.getElementById("visual-timeline-list");
 
 function showStatus(message, isError = false) {
   if (!statusBox) return;
@@ -210,6 +212,45 @@ function renderEvidenceList(events, listNode) {
   });
 }
 
+function renderVisualTimeline(items) {
+  if (!visualTimelineList) return;
+  visualTimelineList.replaceChildren();
+  if (!Array.isArray(items) || items.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "暂无视觉活动时间线";
+    visualTimelineList.appendChild(empty);
+    return;
+  }
+  items.forEach((item) => {
+    const row = document.createElement("div");
+    row.className = "visual-timeline-item";
+
+    const marker = document.createElement("div");
+    marker.className = "visual-timeline-marker";
+    const time = document.createElement("div");
+    time.className = "visual-timeline-time";
+    time.textContent = item.time || item.start || "";
+    marker.appendChild(time);
+
+    const card = document.createElement("div");
+    card.className = "visual-timeline-card";
+    const summary = document.createElement("div");
+    summary.className = "visual-timeline-summary";
+    summary.textContent = item.summary || "";
+    const meta = document.createElement("div");
+    meta.className = "visual-timeline-meta";
+    const confidence = Number(item.confidence || 0).toFixed(2);
+    meta.textContent = `${item.category || "其他"} · confidence ${confidence}`;
+
+    card.appendChild(summary);
+    card.appendChild(meta);
+    row.appendChild(marker);
+    row.appendChild(card);
+    visualTimelineList.appendChild(row);
+  });
+}
+
 async function loadWorkbenchData() {
   if (!evidenceLoading || !evidencePanels) {
     return;
@@ -217,14 +258,16 @@ async function loadWorkbenchData() {
 
   evidenceLoading.textContent = "Loading screenshot evidence and insights...";
   try {
-    const [screenshotResponse, insightsResponse] = await Promise.all([
+    const [screenshotResponse, insightsResponse, visualTimelineResponse] = await Promise.all([
       fetch(endpoint.screenshotEvents, {method: "GET"}),
       fetch(endpoint.dailyInsights, {method: "GET"}),
+      fetch(endpoint.visualTimeline, {method: "GET"}),
     ]);
     const screenshots = await screenshotResponse.json().catch(() => ({}));
     const insights = await insightsResponse.json().catch(() => ({}));
+    const visualTimeline = await visualTimelineResponse.json().catch(() => ({}));
 
-    if (!screenshotResponse.ok || !insightsResponse.ok) {
+    if (!screenshotResponse.ok || !insightsResponse.ok || !visualTimelineResponse.ok) {
       showSummaryStatus("Workbench data failed to load.", true);
       return;
     }
@@ -234,6 +277,7 @@ async function loadWorkbenchData() {
       insights.items || insights.insights || insights,
       dailyInsightsList
     );
+    renderVisualTimeline(visualTimeline.items || visualTimeline);
     evidencePanels.style.display = "block";
   } catch (error) {
     showSummaryStatus(error.message || "Workbench load failed", true);
