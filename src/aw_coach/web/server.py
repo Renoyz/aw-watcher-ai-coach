@@ -18,7 +18,7 @@ from aw_coach.collector import DataCollector
 from aw_coach.correction import VALID_ACTIVITY_TYPES
 from aw_coach.rules.engine import RuleEngine
 from aw_coach.storage import Storage
-from aw_coach.time_utils import format_local_timestamp
+from aw_coach.time_utils import format_local_timestamp, parse_stored_timestamp
 from aw_coach.web.dashboard import dashboard_html
 from aw_coach.web.helpers import build_slice_timeline
 
@@ -98,6 +98,12 @@ class InteractiveReportServer:
                     summary = storage.get_task_daily_summary(day)
                     sessions = storage.get_task_sessions_for_day(day)
                     self._send_json({"summary": summary, "sessions": sessions})
+                    return
+                if path == "/api/screenshot-events":
+                    self._send_json(server.get_screenshot_events())
+                    return
+                if path == "/api/daily-insights":
+                    self._send_json(server.get_daily_insights())
                     return
                 self.send_error(404)
 
@@ -237,6 +243,65 @@ class InteractiveReportServer:
             "ok": True,
             "summary": summary,
         }
+
+    def get_screenshot_events(self) -> dict:
+        storage = Storage(self.config.db_path)
+        try:
+            day = self.target.isoformat()
+            rows = storage.get_screenshot_events(day)
+            return {"events": [self._format_screenshot_event(row) for row in rows]}
+        finally:
+            storage.close()
+
+    def get_daily_insights(self) -> dict:
+        storage = Storage(self.config.db_path)
+        try:
+            day = self.target.isoformat()
+            rows = storage.get_daily_insights(day)
+            if not rows:
+                from aw_coach.daily_insights import generate_daily_insights
+
+                insights = generate_daily_insights(self.target, storage, self._analysis)
+                if insights:
+                    storage.save_daily_insights(day, insights)
+                rows = storage.get_daily_insights(day)
+            return {"items": [self._format_daily_insight(row) for row in rows]}
+        finally:
+            storage.close()
+
+    @staticmethod
+    def _format_screenshot_event(row: dict) -> dict:
+        item = dict(row)
+        timestamp = str(item.get("timestamp") or "")
+        if timestamp:
+            try:
+                item["local_timestamp"] = format_local_timestamp(timestamp)
+                item["time"] = parse_stored_timestamp(timestamp).astimezone().strftime("%H:%M")
+            except (TypeError, ValueError):
+                item["time"] = timestamp[11:16] if len(timestamp) >= 16 else timestamp
+
+        app = item.get("app") or "unknown_app"
+        title = item.get("title") or "unknown_title"
+        note_parts = [f"{app} / {title}"]
+        if item.get("content_type"):
+            note_parts.append(f"[{item['content_type']}]")
+        if item.get("trigger_reason"):
+            note_parts.append(f"trigger={item['trigger_reason']}")
+        if item.get("ocr_text"):
+            text = str(item["ocr_text"]).strip().replace("\n", " ")
+            if len(text) > 120:
+                text = text[:117] + "..."
+            note_parts.append(f"OCR: {text}")
+        item["note"] = " ".join(note_parts)
+        return item
+
+    @staticmethod
+    def _format_daily_insight(row: dict) -> dict:
+        item = dict(row)
+        title = str(item.get("title") or "")
+        body = str(item.get("body") or "")
+        item["summary"] = f"{title}: {body}" if title and body else title or body
+        return item
 
     def stop(self) -> None:
         if self._httpd is not None:

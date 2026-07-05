@@ -156,6 +156,50 @@ class TestDeliveryLog:
         assert issue["status"] == "suppressed"
 
 
+class TestScreenshotEventsStorage:
+    def test_save_and_read_screenshot_events_for_day(self, storage):
+        storage.save_screenshot_event(
+            timestamp="2026-07-05T09:58:00+08:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.82,
+            trigger_reason="unknown_15min",
+            diff_ratio=0.42,
+            content_type="scrolling",
+            brightness=0.55,
+            ocr_text="Traceback failed assertion",
+            state_snapshot_id=None,
+        )
+        storage.save_screenshot_event(
+            timestamp="2026-07-06T09:58:00+08:00",
+            app="Chrome",
+            title="docs",
+            activity_type="research",
+            confidence=0.7,
+            trigger_reason="same_title_30min",
+            diff_ratio=0.01,
+            content_type="static",
+            brightness=0.8,
+            ocr_text=None,
+            state_snapshot_id=None,
+        )
+
+        rows = storage.get_screenshot_events("2026-07-05")
+
+        assert len(rows) == 1
+        assert rows[0]["app"] == "Code"
+        assert rows[0]["title"] == "main.py"
+        assert rows[0]["activity_type"] == "programming"
+        assert rows[0]["confidence"] == pytest.approx(0.82)
+        assert rows[0]["trigger_reason"] == "unknown_15min"
+        assert rows[0]["diff_ratio"] == pytest.approx(0.42)
+        assert rows[0]["content_type"] == "scrolling"
+        assert rows[0]["brightness"] == pytest.approx(0.55)
+        assert rows[0]["ocr_text"] == "Traceback failed assertion"
+        assert "raw_image_path" not in rows[0]
+
+
 class TestTaskSessionLedger:
     def test_upsert_active_session_is_idempotent(self, storage):
         start = datetime(2026, 6, 23, 9, 0)

@@ -12,6 +12,7 @@ from aw_coach.analyzer import AnalysisResult
 from aw_coach.collector import ActivitySlice, DataCollector
 from aw_coach.config import AIConfig, AnalysisConfig, CostConfig, OpenAIConfig
 from aw_coach.rules.engine import RuleResult
+from aw_coach.storage import Storage
 from aw_coach.web.helpers import (
     build_activity_heatmap,
     build_daily_overview,
@@ -251,6 +252,48 @@ def test_interactive_server_correction_api_records_to_storage(tmp_path):
     assert row["app"] == "chrome"
     assert row["original_type"] == "research"
     assert row["corrected_type"] == "programming"
+
+
+def test_interactive_server_exposes_screenshot_events_and_daily_insights(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path,
+        analysis=AnalysisConfig(),
+    )
+    storage = Storage(cfg.db_path)
+    storage.save_screenshot_event(
+        timestamp="2026-05-30T09:58:00+08:00",
+        app="Code",
+        title="main.py",
+        activity_type="programming",
+        confidence=0.82,
+        trigger_reason="unknown_15min",
+        diff_ratio=0.42,
+        content_type="scrolling",
+        brightness=0.55,
+        ocr_text="Traceback failed assertion",
+        state_snapshot_id=None,
+    )
+    storage.close()
+    slices = [_slice()]
+
+    with patch.object(DataCollector, "__init__", lambda self, **kw: None), \
+         patch.object(DataCollector, "fetch_range", return_value=slices):
+        server = InteractiveReportServer(cfg, date(2026, 5, 30), port=0)
+        server.start()
+        try:
+            with request.urlopen(f"{server.url}api/screenshot-events", timeout=5) as response:
+                screenshot_body = json.loads(response.read().decode("utf-8"))
+            with request.urlopen(f"{server.url}api/daily-insights", timeout=5) as response:
+                insights_body = json.loads(response.read().decode("utf-8"))
+        finally:
+            server.stop()
+
+    assert screenshot_body["events"][0]["app"] == "Code"
+    assert screenshot_body["events"][0]["content_type"] == "scrolling"
+    assert "Code / main.py" in screenshot_body["events"][0]["note"]
+    assert insights_body["items"][0]["kind"] == "screenshot_context"
+    assert "Visual context" in insights_body["items"][0]["title"]
 
 
 def test_interactive_server_summary_api_calls_llm_once(tmp_path):

@@ -185,6 +185,28 @@ class Storage:
                 PRAGMA user_version = 9;
             """)
 
+        if version < 10:
+            self._conn.executescript("""
+                CREATE TABLE IF NOT EXISTS screenshot_events (
+                    id INTEGER PRIMARY KEY,
+                    timestamp TEXT NOT NULL,
+                    app TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL DEFAULT '',
+                    activity_type TEXT,
+                    confidence REAL,
+                    trigger_reason TEXT,
+                    diff_ratio REAL,
+                    content_type TEXT,
+                    brightness REAL,
+                    ocr_text TEXT,
+                    state_snapshot_id INTEGER,
+                    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                );
+                CREATE INDEX IF NOT EXISTS idx_screenshot_events_time
+                    ON screenshot_events(timestamp);
+                PRAGMA user_version = 10;
+            """)
+
         self._conn.commit()
 
     def _table_columns(self, table: str) -> set[str]:
@@ -484,6 +506,55 @@ class Storage:
             "ORDER BY id DESC LIMIT 1"
         ).fetchone()
         return dict(row) if row else None
+
+    # === Screenshot events ===
+
+    def save_screenshot_event(
+        self,
+        timestamp: str,
+        app: Optional[str],
+        title: Optional[str],
+        activity_type: Optional[str],
+        confidence: Optional[float],
+        trigger_reason: Optional[str],
+        diff_ratio: Optional[float],
+        content_type: Optional[str],
+        brightness: Optional[float],
+        ocr_text: Optional[str],
+        state_snapshot_id: Optional[int],
+    ) -> int:
+        cursor = self._conn.execute(
+            "INSERT INTO screenshot_events "
+            "(timestamp, app, title, activity_type, confidence, trigger_reason, "
+            "diff_ratio, content_type, brightness, ocr_text, state_snapshot_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                timestamp,
+                app or "",
+                title or "",
+                activity_type,
+                confidence,
+                trigger_reason,
+                diff_ratio,
+                content_type,
+                brightness,
+                ocr_text,
+                state_snapshot_id,
+            ),
+        )
+        self._conn.commit()
+        return cursor.lastrowid
+
+    def get_screenshot_events(self, day: str, limit: int = 100) -> List[Dict]:
+        rows = self._conn.execute(
+            "SELECT id, timestamp, app, title, activity_type, confidence, "
+            "trigger_reason, diff_ratio, content_type, brightness, ocr_text, "
+            "state_snapshot_id, created_at "
+            "FROM screenshot_events WHERE substr(timestamp, 1, 10) = ? "
+            "ORDER BY timestamp ASC, id ASC LIMIT ?",
+            (day, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
     # === Daily insights ===
 
