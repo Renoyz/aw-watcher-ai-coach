@@ -251,6 +251,7 @@ class LocalLLMConfig(BaseModel):
 
 class AIConfig(BaseModel):
     backend: str = "hybrid"
+    max_remote_classifications_per_hour: int = 8
     openai: OpenAIConfig = OpenAIConfig()
     local: LocalLLMConfig = LocalLLMConfig()
 
@@ -259,6 +260,13 @@ class AIConfig(BaseModel):
     def validate_backend(cls, v: str) -> str:
         if v not in VALID_BACKENDS:
             raise ValueError(f"Invalid backend '{v}'. Must be one of: {VALID_BACKENDS}")
+        return v
+
+    @field_validator("max_remote_classifications_per_hour")
+    @classmethod
+    def validate_remote_classification_limit(cls, v: int) -> int:
+        if v < 0 or v > 64:
+            raise ValueError("max_remote_classifications_per_hour must be between 0 and 64")
         return v
 
 

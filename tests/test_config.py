@@ -15,6 +15,7 @@ def test_default_config_no_file():
     config = load_config(config_path=Path("/nonexistent/path.toml"))
     assert isinstance(config, Config)
     assert config.ai.backend == "hybrid"
+    assert config.ai.max_remote_classifications_per_hour == 8
     assert config.cost.monthly_budget_usd == 2.86
     assert config.analysis.deep_work_threshold_minutes == 15
     assert config.report.daily_report_time == "21:00"

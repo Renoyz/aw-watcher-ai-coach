@@ -7,12 +7,15 @@ import json
 import logging
 import signal
 import time
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
+from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from functools import partial
+from threading import Lock
 from typing import (
     TYPE_CHECKING,
+    Any,
     Callable,
     Dict,
     List,
@@ -61,6 +64,15 @@ class _PendingSummaryDelivery(TypedDict):
     submitted_at: datetime
     timeout_seconds: int
     on_success: Optional[Callable[[], None]]
+    on_result: Optional[Callable[[str, bool], None]]
+
+
+class _PendingHourlyAnalysis(TypedDict):
+    future: Future[List[Any]]
+    slices: List[Any]
+    hour_start: datetime
+    hour_end: datetime
+    submitted_at: datetime
 
 
 class _HasTotalSeconds(Protocol):
@@ -98,6 +110,16 @@ class CoachScheduler:
 
         # Change-only snapshot tracking
         self._last_snapshot_payload: Optional[Dict] = None
+        self._snapshot_candidate: Optional[tuple] = None
+        self._snapshot_candidate_count = 0
+
+        # Classification results contain window titles and URLs, so the cache is
+        # deliberately bounded and process-local instead of persisted.
+        self._classification_cache: OrderedDict[tuple, Any] = OrderedDict()
+        self._classification_cache_lock = Lock()
+        self._classification_cache_max = 4096
+        self._last_classification_diagnostics: Dict[str, Any] = {}
+        self._component_error_state: Dict[str, Dict[str, Any]] = {}
 
         # Phase 2: policy engine for event-driven actions
         self._policy_engine: Optional["PolicyEngine"] = None
@@ -128,6 +150,10 @@ class CoachScheduler:
         )
         self._summary_future: Optional[Future[Optional[str]]] = None
         self._pending_summary_delivery: Optional[_PendingSummaryDelivery] = None
+        self._hourly_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="aw-coach-classify"
+        )
+        self._pending_hourly_analysis: Optional[_PendingHourlyAnalysis] = None
         self._last_morning_brief_date: Optional[date] = None
         self._semantic_payload: Optional[Dict] = None
         from aw_coach.cron_runner import CronRunner
@@ -143,15 +169,185 @@ class CoachScheduler:
             self._storage = Storage(self.config.db_path)
         return self._storage
 
-    def _classify_slices(self, slices, *, allow_llm: bool = True):
-        """Classify slices using either RuleEngine or HybridBackend."""
-        if not allow_llm:
-            engine = self._get_rule_engine()
-            return [
-                engine.classify(s.primary_app, s.primary_title, s.web_url)
-                for s in slices
-            ]
-        return self.classifier.batch_classify(slices)
+    @staticmethod
+    def _classification_key(slice_) -> tuple:
+        return (
+            str(slice_.primary_app).strip().casefold(),
+            str(slice_.primary_title).strip(),
+            str(slice_.web_url or "").strip(),
+            bool(getattr(slice_, "is_afk", False)),
+        )
+
+    @staticmethod
+    def _cacheable_classification(result: Any, slice_) -> bool:
+        method = str(getattr(result, "method", ""))
+        confidence = float(getattr(result, "confidence", 0.0) or 0.0)
+        return (
+            not method.startswith("rule")
+            or confidence >= 0.85
+            or bool(getattr(result, "skip_analysis", False))
+            or bool(getattr(result, "skip_screenshot", False))
+            or getattr(result, "activity_type", None) == "sensitive"
+            or bool(getattr(slice_, "is_afk", False))
+        )
+
+    def _cache_get(self, key: tuple) -> Optional[Any]:
+        if not hasattr(self, "_classification_cache_lock"):
+            self._classification_cache_lock = Lock()
+            self._classification_cache = OrderedDict()
+            self._classification_cache_max = 4096
+            self._last_classification_diagnostics = {}
+        with self._classification_cache_lock:
+            result = self._classification_cache.get(key)
+            if result is None:
+                return None
+            self._classification_cache.move_to_end(key)
+            return deepcopy(result)
+
+    def _cache_put(self, key: tuple, result: Any) -> None:
+        if not hasattr(self, "_classification_cache_lock"):
+            self._classification_cache_lock = Lock()
+            self._classification_cache = OrderedDict()
+            self._classification_cache_max = 4096
+            self._last_classification_diagnostics = {}
+        with self._classification_cache_lock:
+            self._classification_cache[key] = deepcopy(result)
+            self._classification_cache.move_to_end(key)
+            while len(self._classification_cache) > self._classification_cache_max:
+                self._classification_cache.popitem(last=False)
+
+    def _classify_slices(
+        self,
+        slices,
+        *,
+        allow_llm: bool = True,
+        remote_limit: Optional[int] = None,
+    ):
+        """Classify unique fingerprints, reusing a process-local bounded cache."""
+        started = time.monotonic()
+        if not slices:
+            return []
+
+        engine = self._get_rule_engine()
+        results: List[Optional[Any]] = [None] * len(slices)
+        groups: OrderedDict[tuple, List[int]] = OrderedDict()
+        cache_hits = 0
+        for index, slice_ in enumerate(slices):
+            key = self._classification_key(slice_)
+            cached = self._cache_get(key)
+            if cached is not None:
+                results[index] = cached
+                cache_hits += 1
+            else:
+                groups.setdefault(key, []).append(index)
+
+        candidates = []
+        for key, indices in groups.items():
+            representative = slices[indices[0]]
+            local = engine.classify(
+                representative.primary_app,
+                representative.primary_title,
+                representative.web_url,
+            )
+            for index in indices:
+                results[index] = deepcopy(local)
+            if self._cacheable_classification(local, representative):
+                self._cache_put(key, local)
+            if (
+                allow_llm
+                and local.confidence < 0.85
+                and not getattr(representative, "is_afk", False)
+                and not local.skip_analysis
+                and not local.skip_screenshot
+                and local.activity_type != "sensitive"
+            ):
+                duration = sum(
+                    float(getattr(slices[index], "duration", 0.0)) for index in indices
+                )
+                candidates.append((duration, key, indices, representative))
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        if remote_limit is not None:
+            candidates = candidates[:remote_limit]
+        if candidates:
+            remote_slices = [item[3] for item in candidates]
+            try:
+                remote_results = self.classifier.batch_classify(remote_slices)
+            except Exception:
+                logger.warning("Remote classification failed; keeping local rules", exc_info=True)
+                remote_results = []
+            if len(remote_results) == len(candidates):
+                for remote, (_, key, indices, representative) in zip(
+                    remote_results, candidates
+                ):
+                    for index in indices:
+                        results[index] = deepcopy(remote)
+                    if self._cacheable_classification(remote, representative):
+                        self._cache_put(key, remote)
+            elif remote_results:
+                logger.warning(
+                    "Classifier returned %s results for %s fingerprints; keeping local rules",
+                    len(remote_results),
+                    len(candidates),
+                )
+
+        diagnostics = {
+            "timestamp": datetime.now().astimezone().isoformat(),
+            "duration_ms": round((time.monotonic() - started) * 1000),
+            "slice_count": len(slices),
+            "cache_hits": cache_hits,
+            "cache_misses": len(groups),
+            "remote_classifications": len(candidates),
+        }
+        with self._classification_cache_lock:
+            self._last_classification_diagnostics = diagnostics
+        return [cast(Any, result) for result in results]
+
+    def _record_scheduler_diagnostic(
+        self, component: str, payload: Dict[str, Any]
+    ) -> None:
+        try:
+            safe = {
+                "component": component,
+                "timestamp": datetime.now().astimezone().isoformat(),
+                **payload,
+            }
+            self.storage.set_scheduler_state(
+                f"diagnostic:{component}", json.dumps(safe, ensure_ascii=False)
+            )
+        except Exception:
+            logger.debug("Failed to persist %s diagnostics", component, exc_info=True)
+
+    def _record_component_error(self, component: str, error: Exception) -> None:
+        now = datetime.now().astimezone()
+        state = self._component_error_state.setdefault(
+            component, {"count": 0, "last_warning": None}
+        )
+        state["count"] = int(state["count"]) + 1
+        last_warning = state.get("last_warning")
+        if not isinstance(last_warning, datetime) or (
+            now - last_warning
+        ).total_seconds() >= 600:
+            logger.warning("%s failed: %s", component, type(error).__name__)
+            state["last_warning"] = now
+        self._record_scheduler_diagnostic(
+            "last_error",
+            {
+                "failed_component": component,
+                "error_type": type(error).__name__,
+                "consecutive_failures": state["count"],
+            },
+        )
+
+    def _record_component_success(self, component: str) -> None:
+        state = self._component_error_state.get(component)
+        if state and int(state.get("count", 0)) > 0:
+            logger.info("%s recovered", component)
+            try:
+                self.storage.set_scheduler_state("diagnostic:last_error", "{}")
+            except Exception:
+                logger.debug("Failed to clear scheduler error diagnostics", exc_info=True)
+        self._component_error_state.pop(component, None)
 
     # ------------------------------------------------------------------
     # Phase 1: semantic enrichment (per-minute state update)
@@ -368,7 +564,7 @@ class CoachScheduler:
 
             # Change-only snapshot: persist only when state meaningfully changes
             change_reason = self._detect_change(self._last_snapshot_payload, payload)
-            if change_reason:
+            if change_reason and self._snapshot_change_ready(change_reason, payload):
                 try:
                     self.storage.save_state_snapshot(
                         self._semantic_state_json, change_reason
@@ -381,6 +577,9 @@ class CoachScheduler:
                     )
                 except Exception:
                     logger.debug("State snapshot save failed", exc_info=True)
+            elif not change_reason:
+                self._snapshot_candidate = None
+                self._snapshot_candidate_count = 0
 
             # Phase 2+3: state machine + policy-driven action from detected signals
             self._restore_notification_gate()
@@ -420,8 +619,10 @@ class CoachScheduler:
                 f"cs_minutes={cs_minutes}"
                 + (f", interrupt={interrupt}" if interrupt else "")
             )
-        except Exception:
+            self._record_component_success("semantic_state")
+        except Exception as error:
             logger.debug("Semantic state update failed", exc_info=True)
+            self._record_component_error("semantic_state", error)
 
     def _get_state_machine(self) -> CoachAgentStateMachine:
         if self._state_machine is None:
@@ -1271,14 +1472,16 @@ class CoachScheduler:
             return "first_run"
         ps = prev.get("state", {})
         cs = curr.get("state", {})
+        if ps.get("detected_signal") != cs.get("detected_signal"):
+            return "signal_change"
+        if ps.get("risk_level") != cs.get("risk_level"):
+            return "risk_change"
         if ps.get("likely_mode") != cs.get("likely_mode"):
             return "mode_change"
         if ps.get("semantic_project") != cs.get("semantic_project"):
             return "project_change"
         if ps.get("task_id") != cs.get("task_id"):
             return "task_change"
-        if ps.get("risk_level") != cs.get("risk_level"):
-            return "risk_change"
         p_cs = prev.get("context_stack", {})
         c_cs = curr.get("context_stack", {})
         if p_cs.get("depth") != c_cs.get("depth"):
@@ -1290,6 +1493,35 @@ class CoachScheduler:
         ):
             return "screenshot_trigger"
         return None
+
+    def _snapshot_change_ready(self, reason: str, payload: Dict) -> bool:
+        immediate = {"first_run", "risk_change", "signal_change", "screenshot_trigger"}
+        if reason in immediate:
+            self._snapshot_candidate = None
+            self._snapshot_candidate_count = 0
+            return True
+
+        state = payload.get("state", {})
+        stack = payload.get("context_stack", {})
+        candidate = (
+            reason,
+            state.get("likely_mode"),
+            state.get("semantic_project"),
+            state.get("task_id"),
+            stack.get("depth"),
+        )
+        if candidate == getattr(self, "_snapshot_candidate", None):
+            self._snapshot_candidate_count = getattr(
+                self, "_snapshot_candidate_count", 0
+            ) + 1
+        else:
+            self._snapshot_candidate = candidate
+            self._snapshot_candidate_count = 1
+        if self._snapshot_candidate_count < 2:
+            return False
+        self._snapshot_candidate = None
+        self._snapshot_candidate_count = 0
+        return True
 
     @property
     def collector(self) -> DataCollector:
@@ -1472,10 +1704,15 @@ class CoachScheduler:
                 logger.debug("Semantic state update error in loop", exc_info=True)
 
             # Hourly analysis - aligned to clock hours
+            completed_hour = self._poll_hourly_analysis(now)
+            if completed_hour is not None and completed_hour > last_hourly:
+                last_hourly = completed_hour
+                self._save_last_hourly(last_hourly)
             next_hour = last_hourly + timedelta(hours=1)
-            if now >= next_hour:
-                if self._hourly_analyze(last_hourly, next_hour):
-                    last_hourly = next_hour
+            if now >= next_hour and self._pending_hourly_analysis is None:
+                immediate = self._start_hourly_analysis(last_hourly, next_hour)
+                if immediate is not None:
+                    last_hourly = immediate
                     self._save_last_hourly(last_hourly)
 
             # Instant summary
@@ -1546,6 +1783,10 @@ class CoachScheduler:
             self._summary_executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
+        try:
+            self._hourly_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
         storage = getattr(self, "_storage", None)
         if storage is not None:
             try:
@@ -1597,6 +1838,79 @@ class CoachScheduler:
                     return
             current = next_hour
 
+    def _start_hourly_analysis(
+        self, hour_start: datetime, hour_end: datetime
+    ) -> Optional[datetime]:
+        """Start one bounded remote classification without blocking the main loop."""
+        if self._pending_hourly_analysis is not None:
+            return None
+        try:
+            slices = self.collector.fetch_range(hour_start, hour_end)
+        except Exception as error:
+            logger.warning("Failed to fetch hourly data: %s", error)
+            return None
+        if not slices:
+            return hour_end
+
+        future = self._hourly_executor.submit(
+            self._classify_slices,
+            slices,
+            allow_llm=True,
+            remote_limit=self.config.ai.max_remote_classifications_per_hour,
+        )
+        self._pending_hourly_analysis = {
+            "future": future,
+            "slices": slices,
+            "hour_start": hour_start,
+            "hour_end": hour_end,
+            "submitted_at": datetime.now(),
+        }
+        return None
+
+    def _poll_hourly_analysis(self, now: datetime) -> Optional[datetime]:
+        pending = self._pending_hourly_analysis
+        if pending is None:
+            return None
+
+        future = pending["future"]
+        timed_out = (now - pending["submitted_at"]).total_seconds() >= 60
+        if not future.done() and not timed_out:
+            return None
+
+        if timed_out and not future.done():
+            logger.warning("Hourly remote classification timed out; using local rules")
+            future.cancel()
+            self._hourly_executor.shutdown(wait=False, cancel_futures=True)
+            self._hourly_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="aw-coach-classify"
+            )
+            rules = self._classify_slices(pending["slices"], allow_llm=False)
+        else:
+            try:
+                rules = future.result()
+            except Exception:
+                logger.warning(
+                    "Hourly remote classification failed; using local rules",
+                    exc_info=True,
+                )
+                rules = self._classify_slices(pending["slices"], allow_llm=False)
+
+        self._pending_hourly_analysis = None
+        succeeded = self._finalize_hourly_analysis(
+            pending["slices"],
+            rules,
+            pending["hour_start"],
+            pending["hour_end"],
+            event_type="hourly_analysis",
+        )
+        with self._classification_cache_lock:
+            diagnostics = dict(self._last_classification_diagnostics)
+        diagnostics["status"] = "ok" if succeeded else "write_failed"
+        self._record_scheduler_diagnostic("hourly_classification", diagnostics)
+        if succeeded:
+            self._record_component_success("hourly_analysis")
+        return pending["hour_end"] if succeeded else None
+
     def _hourly_analyze(
         self,
         hour_start: datetime,
@@ -1614,7 +1928,28 @@ class CoachScheduler:
         if not slices:
             return True
 
-        rules = self._classify_slices(slices, allow_llm=allow_llm)
+        rules = self._classify_slices(
+            slices,
+            allow_llm=allow_llm,
+            remote_limit=(
+                self.config.ai.max_remote_classifications_per_hour
+                if allow_llm
+                else None
+            ),
+        )
+        return self._finalize_hourly_analysis(
+            slices, rules, hour_start, hour_end, event_type=event_type
+        )
+
+    def _finalize_hourly_analysis(
+        self,
+        slices,
+        rules,
+        hour_start: datetime,
+        hour_end: datetime,
+        *,
+        event_type: str,
+    ) -> bool:
         self._annotate_task_slices(slices, rules)
         analysis = self.analyzer.analyze(slices, rules)
 
@@ -1810,6 +2145,7 @@ class CoachScheduler:
         silent_on_failure: bool = False,
         prefer_notify_fallback: Optional[bool] = None,
         on_success: Optional[Callable[[], None]] = None,
+        on_result: Optional[Callable[[str, bool], None]] = None,
     ) -> bool:
         if not self.config.report.background_ai_summary:
             delivered = self._deliver_summary(
@@ -1821,6 +2157,7 @@ class CoachScheduler:
                 prefer_notify=prefer_notify_fallback,
             )
             succeeded = delivered is not False
+            self._invoke_summary_result(on_result, fallback_body, False)
             if succeeded:
                 self._invoke_summary_completion(on_success)
             return succeeded
@@ -1861,6 +2198,7 @@ class CoachScheduler:
                 kind, title, fallback_body, now=now, detail_url=detail_url, prefer_notify=False
             )
             succeeded = delivered is not False
+            self._invoke_summary_result(on_result, fallback_body, False)
             if succeeded:
                 self._invoke_summary_completion(on_success)
             return succeeded
@@ -1877,6 +2215,7 @@ class CoachScheduler:
             "submitted_at": datetime.now(),
             "timeout_seconds": self.config.report.llm_timeout_seconds,
             "on_success": on_success,
+            "on_result": on_result,
         }
         return False
 
@@ -1888,6 +2227,17 @@ class CoachScheduler:
             callback()
         except Exception:
             logger.debug("Summary completion marker failed", exc_info=True)
+
+    @staticmethod
+    def _invoke_summary_result(
+        callback: Optional[Callable[[str, bool], None]], body: str, used_ai: bool
+    ) -> None:
+        if callback is None:
+            return
+        try:
+            callback(body, used_ai)
+        except Exception:
+            logger.debug("Summary result callback failed", exc_info=True)
 
     def _poll_summary_future(self) -> None:
         pending = getattr(self, "_pending_summary_delivery", None)
@@ -1927,6 +2277,9 @@ class CoachScheduler:
                         prefer_notify=pending.get("prefer_notify", True),
                     )
                     completed = delivered is not False
+                    self._invoke_summary_result(
+                        pending.get("on_result"), pending["fallback_body"], False
+                    )
                 if completed:
                     self._invoke_summary_completion(pending.get("on_success"))
                 self._pending_summary_delivery = None
@@ -1946,6 +2299,9 @@ class CoachScheduler:
             return
         body = ai_text or pending["fallback_body"]
         if ai_text is None and pending.get("silent"):
+            self._invoke_summary_result(
+                pending.get("on_result"), pending["fallback_body"], False
+            )
             self._invoke_summary_completion(pending.get("on_success"))
             self._pending_summary_delivery = None
             return
@@ -1957,6 +2313,7 @@ class CoachScheduler:
             detail_url=pending.get("detail_url"),
             prefer_notify=pending.get("prefer_notify", True),
         )
+        self._invoke_summary_result(pending.get("on_result"), body, ai_text is not None)
         if delivered is not False:
             self._invoke_summary_completion(pending.get("on_success"))
         self._pending_summary_delivery = None
@@ -2010,6 +2367,7 @@ class CoachScheduler:
             executor.shutdown(wait=False, cancel_futures=True)
 
     def _send_instant_summary(self, now: datetime) -> bool:
+        prepare_started = time.monotonic()
         pending = getattr(self, "_pending_summary_delivery", None)
         if pending and pending.get("kind") == "summary":
             return False
@@ -2024,7 +2382,7 @@ class CoachScheduler:
         if not slices:
             return False
 
-        rules = self._classify_slices(slices)
+        rules = self._classify_slices(slices, allow_llm=False)
         self._annotate_task_slices(slices, rules)
         analysis = self.analyzer.analyze(slices, rules)
 
@@ -2034,6 +2392,22 @@ class CoachScheduler:
             detail_url = self.dashboard_url
         except Exception:
             logger.debug("Dashboard generation failed", exc_info=True)
+
+        with self._classification_cache_lock:
+            classification = dict(self._last_classification_diagnostics)
+        self._record_scheduler_diagnostic(
+            "summary_prepare",
+            {
+                "duration_ms": round((time.monotonic() - prepare_started) * 1000),
+                "slice_count": len(slices),
+                "cache_hits": classification.get("cache_hits", 0),
+                "cache_misses": classification.get("cache_misses", 0),
+                "remote_classifications": classification.get(
+                    "remote_classifications", 0
+                ),
+                "status": "ok",
+            },
+        )
 
         from aw_coach.background_summary import should_silent_summary
 
@@ -2089,7 +2463,7 @@ class CoachScheduler:
             return False
         if not slices:
             return False
-        rules = self._classify_slices(slices)
+        rules = self._classify_slices(slices, allow_llm=False)
         self._annotate_task_slices(slices, rules)
         analysis = self.analyzer.analyze(slices, rules)
         fallback = self._build_rule_summary_body(analysis, (now - start).total_seconds() / 3600)
@@ -2105,6 +2479,9 @@ class CoachScheduler:
 
     def _generate_daily_report(self, report_date: date) -> bool:
         """Generate the daily report; True on success (marks the day done)."""
+        pending = getattr(self, "_pending_summary_delivery", None)
+        if pending and pending.get("kind") == "daily_report":
+            return False
         start = datetime.combine(report_date, datetime.min.time())
         end = datetime.combine(report_date, datetime.max.time())
 
@@ -2117,7 +2494,7 @@ class CoachScheduler:
         if not slices:
             return False
 
-        rules = self._classify_slices(slices)
+        rules = self._classify_slices(slices, allow_llm=False)
         self._annotate_task_slices(slices, rules)
         analysis = self.analyzer.analyze(slices, rules)
 
@@ -2139,17 +2516,11 @@ class CoachScheduler:
         report_text = self.reporter.generate_daily(
             report_date,
             analysis,
-            use_ai=use_ai,
+            use_ai=False,
             project_breakdown=task_breakdown,
             inbox_items=inbox_items,
             daily_insights=daily_insights,
         )
-
-        ai_summary = None
-        if use_ai:
-            ai_summary = self._generate_ai_summary_with_timeout(analysis)
-            if ai_summary:
-                report_text += f"\n\n## AI 总结\n\n{ai_summary}\n"
 
         # Save report to file
         reports_dir = self.config.reports_dir / "daily"
@@ -2189,20 +2560,38 @@ class CoachScheduler:
         except Exception:
             pass
 
-        notify_body = ai_summary or (
+        fallback_body = (
             f"有效工作 {analysis.effective_hours:.1f}h | "
             f"专注度 {analysis.focus_score}/100 | "
             f"任务切换 {analysis.task_switch_count or analysis.switch_count} 次"
         )
-        self._deliver_summary(
+        title = f"AI Coach 日报 - {report_date.isoformat()}"
+        if use_ai:
+            def update_report(body: str, used_ai: bool) -> None:
+                if used_ai:
+                    report_path.write_text(
+                        report_text + f"\n\n## AI 总结\n\n{body}\n", encoding="utf-8"
+                    )
+
+            return self._submit_background_summary(
+                analysis,
+                kind="daily_report",
+                title=title,
+                fallback_body=fallback_body,
+                now=datetime.now(),
+                detail_url=detail_url,
+                on_result=update_report,
+                on_success=partial(self._mark_daily_report_done, report_date),
+            )
+
+        return self._deliver_summary(
             "daily_report",
-            f"AI Coach 日报 - {report_date.isoformat()}",
-            notify_body,
+            title,
+            fallback_body,
             now=datetime.now(),
             detail_url=detail_url,
             delivery=self.config.report.delivery.daily_report,
         )
-        return True
 
     def _get_or_generate_daily_insights(self, report_date: date, analysis) -> List[Dict]:
         try:
@@ -2267,7 +2656,7 @@ class CoachScheduler:
                 if not slices:
                     self._mark_cron_run(job, now)
                     continue
-                rules = self._classify_slices(slices)
+                rules = self._classify_slices(slices, allow_llm=False)
                 self._annotate_task_slices(slices, rules)
                 analysis = self.analyzer.analyze(slices, rules)
                 fallback = self._build_rule_summary_body(analysis, 4)

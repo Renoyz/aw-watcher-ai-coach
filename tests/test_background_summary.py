@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 import json
-from concurrent.futures import Future
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timedelta
+from threading import Lock
 from types import SimpleNamespace
 from typing import Optional
 
+from aw_coach.ai.base import ClassificationResult
 from aw_coach.analyzer import AnalysisResult
 from aw_coach.background_summary import (
     build_background_summary_prompt,
     build_period_diagnostic,
     should_silent_summary,
 )
+from aw_coach.collector import ActivitySlice
 from aw_coach.config import (
     Config,
     ContextCaptureConfig,
@@ -27,6 +30,7 @@ from aw_coach.daily_insights import SOURCE_VERSION, DailyInsight
 from aw_coach.detectors import AgentSignal
 from aw_coach.notification_gate import NotificationGate
 from aw_coach.policy import ActionDecision
+from aw_coach.rules.engine import RuleResult
 from aw_coach.scheduler import CoachScheduler
 from aw_coach.state import AgentState, CoachAgentStateMachine
 from aw_coach.storage import Storage
@@ -270,6 +274,103 @@ class TestBackgroundSummary:
         results = scheduler._classify_slices(slices, allow_llm=False)
 
         assert results[0].activity_type == "programming"
+
+    def test_classification_cache_deduplicates_and_summary_reuses_llm_result(
+        self, tmp_path
+    ):
+        scheduler = _scheduler_for_delivery(tmp_path)
+        calls = []
+        scheduler._rule_engine = SimpleNamespace(
+            classify=lambda app, title, url: RuleResult("unknown", 0.0, "rule_miss")
+        )
+        scheduler.classifier = SimpleNamespace(
+            batch_classify=lambda slices: calls.append(list(slices))
+            or [ClassificationResult("programming", 0.9, "llm_batch") for _ in slices]
+        )
+        start = datetime(2026, 6, 17, 10, 0)
+        slices = [
+            ActivitySlice(start, start + timedelta(minutes=1), 60, False, "App", "same"),
+            ActivitySlice(
+                start + timedelta(minutes=1),
+                start + timedelta(minutes=2),
+                60,
+                False,
+                "App",
+                "same",
+            ),
+        ]
+
+        first = scheduler._classify_slices(slices, remote_limit=8)
+        second = scheduler._classify_slices(slices, allow_llm=False)
+
+        assert len(calls) == 1
+        assert len(calls[0]) == 1
+        assert [item.method for item in first] == ["llm_batch", "llm_batch"]
+        assert [item.method for item in second] == ["llm_batch", "llm_batch"]
+
+    def test_snapshot_changes_debounce_modes_but_not_risk(self, tmp_path):
+        scheduler = _scheduler_for_delivery(tmp_path)
+        payload = {
+            "state": {
+                "likely_mode": "coding",
+                "semantic_project": "aw-coach",
+                "task_id": "task:1",
+            },
+            "context_stack": {"depth": 1},
+        }
+
+        assert scheduler._snapshot_change_ready("mode_change", payload) is False
+        assert scheduler._snapshot_change_ready("mode_change", payload) is True
+        assert scheduler._snapshot_change_ready("risk_change", payload) is True
+
+    def test_detect_change_prioritizes_signal_over_mode(self, tmp_path):
+        scheduler = _scheduler_for_delivery(tmp_path)
+        previous = {
+            "state": {
+                "detected_signal": None,
+                "risk_level": "normal",
+                "likely_mode": "coding",
+            }
+        }
+        current = {
+            "state": {
+                "detected_signal": "stuck",
+                "risk_level": "stuck",
+                "likely_mode": "browsing",
+            }
+        }
+
+        assert scheduler._detect_change(previous, current) == "signal_change"
+
+    def test_hourly_remote_classification_is_polled_from_worker(self, tmp_path):
+        scheduler = _scheduler_for_delivery(tmp_path)
+        scheduler.config.ai = SimpleNamespace(max_remote_classifications_per_hour=8)
+        scheduler._hourly_executor = ThreadPoolExecutor(max_workers=1)
+        scheduler._pending_hourly_analysis = None
+        start = datetime(2026, 6, 17, 9, 0)
+        end = start + timedelta(hours=1)
+        slices = [
+            ActivitySlice(start, end, 3600, False, "Code", "main.py")
+        ]
+        scheduler._collector = SimpleNamespace(fetch_range=lambda begin, finish: slices)
+        calls = []
+        scheduler._classify_slices = lambda values, **kwargs: calls.append(kwargs) or [
+            RuleResult("programming", 1.0, "rule_app_exact")
+        ]
+        scheduler._finalize_hourly_analysis = lambda *args, **kwargs: True
+        scheduler._record_scheduler_diagnostic = lambda *args, **kwargs: None
+        scheduler._record_component_success = lambda *args, **kwargs: None
+        scheduler._classification_cache_lock = Lock()
+        scheduler._last_classification_diagnostics = {}
+
+        try:
+            assert scheduler._start_hourly_analysis(start, end) is None
+            scheduler._pending_hourly_analysis["future"].result(timeout=2)
+            assert scheduler._poll_hourly_analysis(start + timedelta(seconds=1)) == end
+        finally:
+            scheduler._hourly_executor.shutdown(wait=True)
+
+        assert calls == [{"allow_llm": True, "remote_limit": 8}]
 
     def test_task_confirm_requires_duration_and_daily_budget(self, tmp_path):
         delivery = DeliveryConfig(task_confirm_min_minutes=10, task_confirm_daily_limit=1)
