@@ -93,6 +93,7 @@ PYTHONPATH=src .venv/bin/python -m aw_coach.daemon
 ```toml
 [ai]
 backend = "hybrid"   # rule_only | hybrid | openai
+max_remote_classifications_per_hour = 8  # 设为 0 可关闭小时远程细化
 
 [ai.openai]
 api_key = "${DEEPSEEK_API_KEY}"

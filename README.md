@@ -96,6 +96,7 @@ Example:
 ```toml
 [ai]
 backend = "hybrid"   # rule_only | hybrid | openai
+max_remote_classifications_per_hour = 8  # 0 disables remote hourly refinement
 
 [ai.openai]
 api_key = "${DEEPSEEK_API_KEY}"
