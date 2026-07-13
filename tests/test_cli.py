@@ -525,6 +525,26 @@ def test_health_command_reads_local_state(tmp_path):
     assert "last_summary:" in result.output
     assert "last_delivery:" in result.output
     assert "summary=notify" in result.output
+    assert "inbox:" in result.output
+    assert "scheduler_error: none" in result.output
+
+
+def test_inbox_accept_records_distinct_terminal_state(tmp_path):
+    cfg = SimpleNamespace(db_path=tmp_path / "coach.db")
+    with Storage(cfg.db_path) as storage:
+        item_id = storage.add_inbox_item("task_confirm", 0.5, evidence="confirm me")
+
+    with patch("aw_coach.cli.load_config", return_value=cfg):
+        runner = CliRunner()
+        accepted = runner.invoke(main, ["inbox", "accept", str(item_id)])
+        repeated = runner.invoke(main, ["inbox", "accept", str(item_id)])
+        conflict = runner.invoke(main, ["inbox", "dismiss", str(item_id)])
+
+    assert accepted.exit_code == 0
+    assert repeated.exit_code == 0
+    assert conflict.exit_code != 0
+    with Storage(cfg.db_path) as storage:
+        assert storage.get_inbox_item(item_id)["status"] == "accepted"
 
 
 def test_config_path_command(monkeypatch, tmp_path):

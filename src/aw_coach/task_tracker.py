@@ -12,7 +12,7 @@ from aw_coach.task_models import TaskEvidence, TaskSession, WorkTask, task_local
 MERGE_GAP_SEC = 300
 ORPHAN_SEC = 120
 _BLOCKING_SIGNALS = frozenset({"stuck", "search_loop", "ai_loop"})
-_BLOCKING_RISK_LEVELS = frozenset({"stuck", "distracted", "fragmented"})
+_BLOCKING_RISK_LEVELS = frozenset({"stuck"})
 
 
 def _as_utc(value: datetime) -> datetime:

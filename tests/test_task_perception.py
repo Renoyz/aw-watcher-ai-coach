@@ -302,6 +302,27 @@ class TestTaskTracker:
 
         assert session.blockers == []
 
+    def test_quality_risks_are_not_blockers_but_stuck_is(self):
+        from aw_coach.task_models import WorkTask
+
+        task = WorkTask("aw-coach:main.py", "main.py", "aw-coach", "implement", 0.7)
+        for risk in ("fragmented", "distracted"):
+            tracker = TaskSessionTracker()
+            session = tracker.update(
+                task,
+                _state(detected_signal=None, risk_level=risk),
+                datetime(2026, 6, 11, 10, 0),
+            )
+            assert session.blockers == []
+
+        tracker = TaskSessionTracker()
+        stuck = tracker.update(
+            task,
+            _state(detected_signal=None, risk_level="stuck"),
+            datetime(2026, 6, 11, 10, 0),
+        )
+        assert stuck.blockers == ["stuck"]
+
     def test_tracker_handles_aware_restore_and_naive_live_time(self):
         from aw_coach.task_models import TaskSession, WorkTask
 

@@ -10,6 +10,7 @@ import pytest
 from aw_coach.daily_insights import DailyInsight
 from aw_coach.storage import Storage
 from aw_coach.task_models import TaskEvidence, TaskSession, stable_session_uid
+from aw_coach.time_utils import parse_stored_timestamp
 
 
 def test_session_uid_is_canonical_across_offsets():
@@ -57,29 +58,6 @@ class TestCostLog:
         breakdown = storage.get_cost_breakdown()
         assert breakdown["batch_classify"] == pytest.approx(0.08)
         assert breakdown["generate_report"] == pytest.approx(0.02)
-
-
-class TestBatchQueue:
-    def test_enqueue_and_get_pending(self, storage):
-        storage.enqueue_batch_item("09:00", "09:15", "chrome", "HN", None, 0.50)
-        storage.enqueue_batch_item("09:15", "09:30", "unknown", "Win", None, 0.0)
-        pending = storage.get_pending_batch(limit=10)
-        assert len(pending) == 2
-        assert pending[0]["app"] == "chrome"
-
-    def test_get_pending_respects_limit(self, storage):
-        for i in range(20):
-            storage.enqueue_batch_item(f"{i}", f"{i+1}", "app", "t", None, 0.3)
-        pending = storage.get_pending_batch(limit=8)
-        assert len(pending) == 8
-
-    def test_mark_processed(self, storage):
-        storage.enqueue_batch_item("09:00", "09:15", "chrome", "HN", None, 0.50)
-        pending = storage.get_pending_batch(limit=10)
-        assert len(pending) == 1
-        storage.mark_batch_processed([pending[0]["id"]])
-        pending2 = storage.get_pending_batch(limit=10)
-        assert len(pending2) == 0
 
 
 class TestCorrections:
@@ -156,8 +134,8 @@ class TestStorageInit:
         storage = Storage(db_path)
         # Should not raise
         storage.record_cost("m", 0, 0, 0, "op")
-        storage.enqueue_batch_item("a", "b", "c", "d", None, 0.5)
         storage.add_correction("ts", "app", "t", "old", "new")
+        assert not storage._table_exists("batch_queue")
 
     def test_idempotent_migrate(self, tmp_path):
         db_path = tmp_path / "idem.db"
@@ -183,6 +161,17 @@ class TestStorageInit:
                 timestamp TEXT NOT NULL,
                 ocr_text TEXT,
                 vision_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE batch_queue (
+                id INTEGER PRIMARY KEY,
+                slice_start TEXT NOT NULL,
+                slice_end TEXT NOT NULL,
+                app TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT,
+                rule_confidence REAL NOT NULL,
+                processed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
             );
             DROP INDEX idx_corrections_slice_key;
         """)
@@ -226,7 +215,7 @@ class TestStorageInit:
 
         migrated = Storage(db_path)
 
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 13
         backups = list(tmp_path.glob("legacy-v11.db.bak-v11-*"))
         assert len(backups) == 1
         assert backups[0].stat().st_mode & 0o777 == 0o600
@@ -240,9 +229,7 @@ class TestStorageInit:
         assert len(corrections) == 1
         assert corrections[0]["corrected_type"] == "programming"
         assert corrections[0]["slice_key"]
-        assert migrated._conn.execute(
-            "SELECT COUNT(*) FROM batch_queue"
-        ).fetchone()[0] == 1
+        assert not migrated._table_exists("batch_queue")
         snapshots = migrated.get_state_snapshots()
         assert len(snapshots) == 1
         assert "secret" not in snapshots[0]["state_json"]
@@ -259,7 +246,7 @@ class TestStorageInit:
     def test_rejects_unknown_newer_schema_without_backup(self, tmp_path):
         db_path = tmp_path / "future.db"
         with closing(sqlite3.connect(db_path)) as conn:
-            conn.execute("PRAGMA user_version = 13")
+            conn.execute("PRAGMA user_version = 14")
 
         with pytest.raises(RuntimeError, match="newer than supported"):
             Storage(db_path)
@@ -275,7 +262,7 @@ class TestStorageInit:
 
         storage = Storage(db_path)
 
-        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 12
+        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 13
         backups = list(tmp_path.glob("version-zero.db.bak-v0-*"))
         assert len(backups) == 1
         with closing(sqlite3.connect(backups[0])) as backup:
@@ -323,6 +310,95 @@ class TestStorageInit:
 
         assert maintained.get_recent_delivery_logs() == []
         assert maintained.get_state_snapshots() == []
+
+    def test_v13_repairs_tasks_expires_inbox_and_drops_batch_queue(self, tmp_path):
+        db_path = tmp_path / "legacy-v12.db"
+        storage = Storage(db_path)
+        session = TaskSession(
+            task_id="task:legacy",
+            label="Legacy task",
+            project=None,
+            intent="unknown",
+            started_at=datetime.now() - timedelta(hours=1),
+            ended_at=datetime.now(),
+            accumulated_sec=1200,
+            blockers=["fragmented", "distracted"],
+            outcome="blocked",
+        )
+        storage.upsert_task_session(session)
+        inbox_id = storage.add_inbox_item("task_confirm", 0.5)
+        old = (datetime.now() - timedelta(days=10)).astimezone().isoformat()
+        storage._conn.execute(
+            "UPDATE inbox SET timestamp = ?, expires_at = NULL WHERE id = ?",
+            (old, inbox_id),
+        )
+        storage._conn.executescript("""
+            CREATE TABLE batch_queue (
+                id INTEGER PRIMARY KEY,
+                slice_start TEXT NOT NULL,
+                slice_end TEXT NOT NULL,
+                app TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT,
+                rule_confidence REAL NOT NULL,
+                processed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO batch_queue
+                (slice_start, slice_end, app, title, rule_confidence)
+                VALUES ('a', 'b', 'Code', 'main.py', 0.1);
+            PRAGMA user_version = 12;
+        """)
+        storage._conn.commit()
+        storage.close()
+
+        migrated = Storage(db_path)
+
+        row = migrated._conn.execute(
+            "SELECT blockers_json, outcome FROM task_sessions "
+            "WHERE task_id = 'task:legacy'"
+        ).fetchone()
+        assert json.loads(row["blockers_json"]) == []
+        assert row["outcome"] == "progressed"
+        assert migrated.get_inbox_item(inbox_id)["status"] == "expired"
+        assert not migrated._table_exists("batch_queue")
+        assert len(list(tmp_path.glob("legacy-v12.db.bak-v12-*"))) == 1
+
+
+class TestInboxLifecycle:
+    def test_accept_is_idempotent_and_conflicting_response_is_rejected(self, storage):
+        item_id = storage.add_inbox_item("task_confirm", 0.5)
+
+        assert storage.resolve_inbox_item(item_id, "accepted") == "updated"
+        assert storage.resolve_inbox_item(item_id, "accepted") == "unchanged"
+        assert storage.resolve_inbox_item(item_id, "dismissed") == "conflict"
+        assert storage.get_inbox_item(item_id)["status"] == "accepted"
+
+    def test_expiry_depends_on_signal_type(self, storage):
+        task_id = storage.add_inbox_item("task_confirm", 0.5)
+        summary_id = storage.add_inbox_item("summary", 0.5)
+        task = storage.get_inbox_item(task_id)
+        summary = storage.get_inbox_item(summary_id)
+
+        task_days = (
+            parse_stored_timestamp(task["expires_at"])
+            - parse_stored_timestamp(task["timestamp"])
+        ).days
+        summary_days = (
+            parse_stored_timestamp(summary["expires_at"])
+            - parse_stored_timestamp(summary["timestamp"])
+        ).days
+
+        assert task_days == 7
+        assert summary_days == 30
+
+    def test_expired_items_are_hidden_from_default_query(self, storage):
+        item_id = storage.add_inbox_item("stuck", 0.8)
+        future = datetime.now().astimezone() + timedelta(days=15)
+
+        assert storage.expire_inbox_items(future) == 1
+        assert storage.get_inbox_items() == []
+        assert storage.get_inbox_item(item_id)["status"] == "expired"
 
 
 class TestDeliveryLog:

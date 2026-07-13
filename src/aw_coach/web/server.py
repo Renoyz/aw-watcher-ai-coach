@@ -141,7 +141,7 @@ class InteractiveReportServer:
                 if path == "/api/inbox":
                     storage = Storage(server.config.db_path)
                     try:
-                        items = storage.get_inbox_items(dismissed=False, limit=50)
+                        items = storage.get_inbox_items(limit=50)
                         for item in items:
                             item["local_timestamp"] = format_local_timestamp(
                                 item["timestamp"]
@@ -184,20 +184,37 @@ class InteractiveReportServer:
                     self._send_json(response)
                     return
 
-                if path == "/api/inbox/dismiss":
+                if path in {"/api/inbox/respond", "/api/inbox/dismiss"}:
                     try:
                         item_id = int(payload.get("id", 0))
                         if item_id <= 0:
                             raise ValueError("id must be a positive integer")
+                        action = (
+                            "dismissed"
+                            if path == "/api/inbox/dismiss"
+                            else str(payload.get("action", "")).strip().lower()
+                        )
+                        action = {"accept": "accepted", "dismiss": "dismissed"}.get(
+                            action, action
+                        )
+                        if action not in {"accepted", "dismissed"}:
+                            raise ValueError("action must be accept or dismiss")
                         storage = Storage(server.config.db_path)
                         try:
-                            dismissed = storage.dismiss_inbox_item(item_id)
+                            result = storage.resolve_inbox_item(item_id, action)
                         finally:
                             storage.close()
-                        if not dismissed:
+                        if result == "not_found":
                             self._send_json({"error": "Inbox item not found"}, status=404)
                             return
-                        self._send_json({"ok": True, "id": item_id})
+                        if result == "conflict":
+                            self._send_json(
+                                {"error": "Inbox item is already resolved"}, status=409
+                            )
+                            return
+                        self._send_json(
+                            {"ok": True, "id": item_id, "status": action}
+                        )
                     except (ValueError, TypeError) as e:
                         self._send_json({"error": str(e)}, status=400)
                     except Exception:

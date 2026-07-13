@@ -18,6 +18,7 @@ from aw_coach.analyzer import AnalysisResult
 from aw_coach.collector import ActivitySlice, DataCollector
 from aw_coach.config import AIConfig, AnalysisConfig, CostConfig, OpenAIConfig
 from aw_coach.rules.engine import RuleResult
+from aw_coach.storage import Storage
 from aw_coach.web.dashboard import dashboard_html, generate_html_dashboard
 from aw_coach.web.server import InteractiveReportServer
 from aw_coach.webserver import ReportServer
@@ -307,6 +308,49 @@ def test_interactive_bootstrap_token_is_consumed_atomically(tmp_path):
             assert sorted(results) == [200, 401]
         finally:
             server.stop()
+
+
+def test_interactive_server_inbox_response_lifecycle(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path,
+        analysis=AnalysisConfig(),
+    )
+    with Storage(cfg.db_path) as storage:
+        item_id = storage.add_inbox_item("task_confirm", 0.5)
+
+    with patch.object(DataCollector, "__init__", lambda self, **kw: None), \
+         patch.object(DataCollector, "fetch_range", return_value=[_slice()]):
+        server = InteractiveReportServer(cfg, date(2026, 5, 30), port=0)
+        server.start()
+        try:
+            opener, origin = _authenticated_opener(server)
+            payload = json.dumps({"id": item_id, "action": "accept"}).encode()
+            req = request.Request(
+                f"{server.url}api/inbox/respond",
+                data=payload,
+                headers={"Content-Type": "application/json", "Origin": origin},
+                method="POST",
+            )
+            with opener.open(req, timeout=5) as response:
+                body = json.loads(response.read())
+                assert body["status"] == "accepted"
+
+            conflict_req = request.Request(
+                f"{server.url}api/inbox/respond",
+                data=json.dumps({"id": item_id, "action": "dismiss"}).encode(),
+                headers={"Content-Type": "application/json", "Origin": origin},
+                method="POST",
+            )
+            with pytest.raises(error.HTTPError) as conflict:
+                opener.open(conflict_req, timeout=5)
+            with closing(conflict.value) as response:
+                assert response.code == 409
+        finally:
+            server.stop()
+
+    with Storage(cfg.db_path) as storage:
+        assert storage.get_inbox_item(item_id)["status"] == "accepted"
 
 
 def test_interactive_server_security_headers_and_body_limit(tmp_path):

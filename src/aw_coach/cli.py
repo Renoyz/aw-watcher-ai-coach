@@ -1503,6 +1503,26 @@ def health() -> None:
         recent_delivery = storage.get_recent_delivery_logs(limit=1)
         recent_issue = storage.get_recent_delivery_issue()
         total_cost = storage.get_monthly_cost()
+        summary_diagnostic = storage.get_scheduler_state(
+            "diagnostic:summary_prepare"
+        )
+        hourly_diagnostic = storage.get_scheduler_state(
+            "diagnostic:hourly_classification"
+        )
+        scheduler_error = storage.get_scheduler_state("diagnostic:last_error")
+        inbox_health = storage.get_inbox_health()
+        insight_count = len(storage.get_daily_insights(date_type.today().isoformat()))
+
+    def _diagnostic(raw: Optional[str]) -> dict:
+        try:
+            value = json.loads(raw or "{}")
+            return value if isinstance(value, dict) else {}
+        except (TypeError, json.JSONDecodeError):
+            return {}
+
+    summary_diag = _diagnostic(summary_diagnostic)
+    hourly_diag = _diagnostic(hourly_diagnostic)
+    error_diag = _diagnostic(scheduler_error)
 
     next_summary = "unknown"
     if last_summary and last_summary != "unknown":
@@ -1526,6 +1546,43 @@ def health() -> None:
     click.echo(
         f"cost:           ${total_cost:.2f}/${config.cost.monthly_budget_usd:.2f}"
     )
+    click.echo(
+        "summary_prepare: "
+        f"{float(summary_diag.get('duration_ms', 0)) / 1000:.1f}s "
+        f"cache={summary_diag.get('cache_hits', 0)}/"
+        f"{summary_diag.get('cache_misses', 0)} "
+        f"remote={summary_diag.get('remote_classifications', 0)}"
+    )
+    click.echo(
+        "hourly_classify: "
+        f"{float(hourly_diag.get('duration_ms', 0)) / 1000:.1f}s "
+        f"remote={hourly_diag.get('remote_classifications', 0)} "
+        f"status={hourly_diag.get('status', 'unknown')}"
+    )
+    counts = inbox_health["counts"]
+    click.echo(
+        "inbox:          "
+        f"open={counts['open']} accepted={counts['accepted']} "
+        f"dismissed={counts['dismissed']} expired={counts['expired']}"
+    )
+    click.echo(
+        "oldest_open:    "
+        + (
+            format_local_timestamp(inbox_health["oldest_open"])
+            if inbox_health["oldest_open"]
+            else "none"
+        )
+    )
+    click.echo(f"daily_insights: {insight_count}")
+    if error_diag:
+        click.echo(
+            "scheduler_error: "
+            f"{error_diag.get('failed_component', 'unknown')}/"
+            f"{error_diag.get('error_type', 'unknown')} "
+            f"count={error_diag.get('consecutive_failures', 0)}"
+        )
+    else:
+        click.echo("scheduler_error: none")
 
     if recent_delivery:
         item = recent_delivery[0]
@@ -2069,7 +2126,7 @@ def inbox() -> None:
 
 
 @inbox.command("list")
-@click.option("--all", "show_all", is_flag=True, help="Include dismissed items")
+@click.option("--all", "show_all", is_flag=True, help="Include resolved items")
 @click.option("--limit", default=20, show_default=True)
 def inbox_list(show_all: bool, limit: int) -> None:
     """List inbox messages from the background agent."""
@@ -2078,22 +2135,19 @@ def inbox_list(show_all: bool, limit: int) -> None:
     config = load_config()
     with Storage(config.db_path) as storage:
         if show_all:
-            open_items = storage.get_inbox_items(dismissed=False, limit=limit)
-            done_items = storage.get_inbox_items(dismissed=True, limit=limit)
-            items = sorted(
-                open_items + done_items,
-                key=lambda x: parse_stored_timestamp(x["timestamp"]),
-                reverse=True,
-            )[:limit]
+            items = storage.get_inbox_items(
+                limit=limit,
+                statuses=["open", "accepted", "dismissed", "expired"],
+            )
         else:
-            items = storage.get_inbox_items(dismissed=False, limit=limit)
+            items = storage.get_inbox_items(limit=limit)
 
     if not items:
         click.echo("Inbox 为空。")
         return
 
     for item in items:
-        status = "dismissed" if item.get("dismissed") else "open"
+        status = item.get("status", "open")
         click.echo(
             f"[{item['id']}] {format_local_timestamp(item['timestamp'])} "
             f"| {item['signal_type']} "
@@ -2116,14 +2170,18 @@ def inbox_dismiss(item_id: int) -> None:
         item = storage.get_inbox_item(item_id)
         if item is None:
             raise click.ClickException(f"Inbox item {item_id} not found")
-        storage.dismiss_inbox_item(item_id)
+        result = storage.resolve_inbox_item(item_id, "dismissed")
+        if result == "conflict":
+            raise click.ClickException(
+                f"Inbox item {item_id} is already {item.get('status')}"
+            )
     click.echo(f"已忽略 inbox #{item_id}")
 
 
 @inbox.command("accept")
 @click.argument("item_id", type=int)
 def inbox_accept(item_id: int) -> None:
-    """Acknowledge an inbox item (dismiss after logging)."""
+    """Accept an inbox item by id."""
     from aw_coach.storage import Storage
 
     config = load_config()
@@ -2131,7 +2189,11 @@ def inbox_accept(item_id: int) -> None:
         item = storage.get_inbox_item(item_id)
         if item is None:
             raise click.ClickException(f"Inbox item {item_id} not found")
-        storage.dismiss_inbox_item(item_id)
+        result = storage.resolve_inbox_item(item_id, "accepted")
+        if result == "conflict":
+            raise click.ClickException(
+                f"Inbox item {item_id} is already {item.get('status')}"
+            )
     click.echo(f"已确认 inbox #{item_id}: {item.get('evidence', '')}")
 
 

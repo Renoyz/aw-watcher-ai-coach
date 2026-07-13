@@ -551,7 +551,7 @@ class TestHybridBackend:
         assert [len(call.args[0]) for call in mock_llm.batch_classify.call_args_list] == [8, 8, 1]
         assert all(result.activity_type == "admin" for result in results)
 
-    def test_hybrid_does_not_append_to_legacy_batch_queue(self, storage):
+    def test_hybrid_does_not_require_legacy_batch_queue(self, storage):
         rule_engine = RuleEngine.with_builtin_rules()
         mock_llm = MagicMock(spec=AIBackend)
         mock_llm.model = "gpt-4o-mini"
@@ -564,4 +564,4 @@ class TestHybridBackend:
 
         hybrid.batch_classify([_slice("unknown-app", "window")])
 
-        assert storage.get_pending_batch() == []
+        assert not storage._table_exists("batch_queue")

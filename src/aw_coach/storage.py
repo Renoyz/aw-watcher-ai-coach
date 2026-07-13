@@ -14,7 +14,15 @@ from typing import Any, Dict, List, Optional, Tuple
 from aw_coach.task_models import TaskSession, stable_session_uid, task_local_date
 from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
 
-SCHEMA_VERSION = 12
+SCHEMA_VERSION = 13
+
+INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
+INBOX_EXPIRY_DAYS = {
+    "task_confirm": 7,
+    "summary": 30,
+    "morning_brief": 30,
+    "daily_report": 30,
+}
 
 
 class Storage:
@@ -230,6 +238,25 @@ class Storage:
                 self._conn.rollback()
                 raise
 
+        if version < 13:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 13:
+                    self._migrate_runtime_stability()
+                    self._conn.execute("PRAGMA user_version = 13")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
         self._conn.commit()
 
     def _backup_before_migration(self, version: int) -> None:
@@ -345,6 +372,80 @@ class Storage:
             "CREATE INDEX IF NOT EXISTS idx_task_sessions_outcome "
             "ON task_sessions(outcome, started_at)"
         )
+
+    @staticmethod
+    def _inbox_expiry_days(signal_type: str) -> int:
+        return INBOX_EXPIRY_DAYS.get(signal_type, 14)
+
+    def _migrate_runtime_stability(self) -> None:
+        self._add_column_if_missing(
+            "inbox", "status", "TEXT NOT NULL DEFAULT 'open'"
+        )
+        self._add_column_if_missing("inbox", "resolved_at", "TEXT")
+        self._add_column_if_missing("inbox", "expires_at", "TEXT")
+
+        now = datetime.now().astimezone()
+        rows = self._conn.execute(
+            "SELECT id, timestamp, signal_type, dismissed FROM inbox"
+        ).fetchall()
+        for row in rows:
+            try:
+                created = parse_stored_timestamp(str(row["timestamp"]))
+            except (TypeError, ValueError):
+                created = now
+            expires = created + timedelta(
+                days=self._inbox_expiry_days(str(row["signal_type"]))
+            )
+            if bool(row["dismissed"]):
+                status = "dismissed"
+                resolved_at = str(row["timestamp"])
+            elif expires <= now:
+                status = "expired"
+                resolved_at = expires.isoformat()
+            else:
+                status = "open"
+                resolved_at = None
+            self._conn.execute(
+                "UPDATE inbox SET status = ?, resolved_at = ?, expires_at = ?, "
+                "dismissed = ? WHERE id = ?",
+                (
+                    status,
+                    resolved_at,
+                    expires.isoformat(),
+                    0 if status == "open" else 1,
+                    row["id"],
+                ),
+            )
+
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_inbox_status_expiry "
+            "ON inbox(status, expires_at)"
+        )
+
+        task_rows = self._conn.execute(
+            "SELECT id, ended_at, accumulated_sec, blockers_json, outcome "
+            "FROM task_sessions"
+        ).fetchall()
+        for row in task_rows:
+            blockers = [
+                item
+                for item in self._safe_json_list(row["blockers_json"])
+                if item not in {"fragmented", "distracted"}
+            ]
+            outcome = str(row["outcome"])
+            if row["ended_at"] is not None and outcome == "blocked" and not blockers:
+                outcome = (
+                    "progressed"
+                    if float(row["accumulated_sec"] or 0.0) >= 600
+                    else "abandoned"
+                )
+            self._conn.execute(
+                "UPDATE task_sessions SET blockers_json = ?, outcome = ? WHERE id = ?",
+                (json.dumps(blockers, ensure_ascii=False), outcome, row["id"]),
+            )
+        self._rebuild_all_task_summaries_no_commit()
+
+        self._conn.execute("DROP TABLE IF EXISTS batch_queue")
 
     def _deduplicate_task_sessions(self) -> None:
         """Collapse replayed legacy rows without double-counting their duration."""
@@ -820,14 +921,25 @@ class Storage:
         state_snapshot_days: int = 30,
         delivery_log_days: int = 90,
     ) -> Dict[str, int]:
-        processed = self._conn.execute(
-            "DELETE FROM batch_queue WHERE processed = 1"
-        ).rowcount
-        stale_pending = self._conn.execute(
-            "DELETE FROM batch_queue WHERE processed = 0 "
-            "AND datetime(created_at) < datetime('now', ?)",
-            (f"-{pending_batch_days} days",),
-        ).rowcount
+        processed = 0
+        stale_pending = 0
+        if self._table_exists("batch_queue"):
+            processed = self._conn.execute(
+                "DELETE FROM batch_queue WHERE processed = 1"
+            ).rowcount
+            stale_pending = self._conn.execute(
+                "DELETE FROM batch_queue WHERE processed = 0 "
+                "AND datetime(created_at) < datetime('now', ?)",
+                (f"-{pending_batch_days} days",),
+            ).rowcount
+        stale_inbox = 0
+        if "status" in self._table_columns("inbox"):
+            self._expire_inbox_items_no_commit(datetime.now().astimezone())
+            stale_inbox = self._conn.execute(
+                "DELETE FROM inbox WHERE status != 'open' "
+                "AND datetime(COALESCE(resolved_at, timestamp)) "
+                "< datetime('now', '-90 days')"
+            ).rowcount
         stale_snapshots = self._conn.execute(
             "DELETE FROM state_snapshots "
             "WHERE datetime(timestamp) < datetime('now', ?)",
@@ -843,6 +955,7 @@ class Storage:
             "stale_pending_batch_items": stale_pending,
             "stale_state_snapshots": stale_snapshots,
             "stale_delivery_logs": stale_delivery_logs,
+            "stale_inbox_items": stale_inbox,
         }
 
     def _run_startup_maintenance(self) -> None:
@@ -968,42 +1081,6 @@ class Storage:
         ).fetchall()
         return {row["operation"]: row["total"] for row in rows}
 
-    # === Batch Queue ===
-
-    def enqueue_batch_item(
-        self,
-        slice_start: str,
-        slice_end: str,
-        app: str,
-        title: str,
-        url: Optional[str],
-        rule_confidence: float,
-    ) -> int:
-        cursor = self._conn.execute(
-            "INSERT INTO batch_queue (slice_start, slice_end, app, title, url, rule_confidence) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (slice_start, slice_end, app, title, url, rule_confidence),
-        )
-        self._conn.commit()
-        return int(cursor.lastrowid or 0)
-
-    def get_pending_batch(self, limit: int = 8) -> List[Dict]:
-        rows = self._conn.execute(
-            "SELECT id, slice_start, slice_end, app, title, url, rule_confidence "
-            "FROM batch_queue WHERE processed = 0 ORDER BY created_at LIMIT ?",
-            (limit,),
-        ).fetchall()
-        return [dict(row) for row in rows]
-
-    def mark_batch_processed(self, ids: List[int]) -> None:
-        if not ids:
-            return
-        placeholders = ",".join("?" * len(ids))
-        self._conn.execute(
-            f"DELETE FROM batch_queue WHERE id IN ({placeholders})", ids
-        )
-        self._conn.commit()
-
     def cleanup_retention(
         self,
         *,
@@ -1128,17 +1205,24 @@ class Storage:
         reason: str = "",
         dedupe_key: Optional[str] = None,
     ) -> int:
+        timestamp = now_local_iso()
+        expires_at = (
+            parse_stored_timestamp(timestamp)
+            + timedelta(days=self._inbox_expiry_days(signal_type))
+        ).isoformat()
         cursor = self._conn.execute(
             "INSERT OR IGNORE INTO inbox "
-            "(timestamp, signal_type, severity, evidence, reason, dedupe_key) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "(timestamp, signal_type, severity, evidence, reason, dedupe_key, "
+            "status, expires_at, dismissed) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'open', ?, 0)",
             (
-                now_local_iso(),
+                timestamp,
                 signal_type,
                 severity,
                 evidence,
                 reason,
                 dedupe_key,
+                expires_at,
             ),
         )
         self._conn.commit()
@@ -1149,30 +1233,101 @@ class Storage:
         ).fetchone()
         return int(row["id"]) if row else 0
 
-    def get_inbox_items(self, dismissed: bool = False, limit: int = 50) -> List[Dict]:
+    def _expire_inbox_items_no_commit(self, now: datetime) -> int:
+        cursor = self._conn.execute(
+            "UPDATE inbox SET status = 'expired', dismissed = 1, "
+            "resolved_at = COALESCE(resolved_at, expires_at) "
+            "WHERE status = 'open' AND expires_at IS NOT NULL "
+            "AND datetime(expires_at) <= datetime(?)",
+            (now.isoformat(),),
+        )
+        return cursor.rowcount
+
+    def expire_inbox_items(self, now: Optional[datetime] = None) -> int:
+        count = self._expire_inbox_items_no_commit(now or datetime.now().astimezone())
+        self._conn.commit()
+        return count
+
+    def get_inbox_items(
+        self,
+        dismissed: Optional[bool] = None,
+        limit: int = 50,
+        *,
+        statuses: Optional[List[str]] = None,
+    ) -> List[Dict]:
+        self.expire_inbox_items()
+        if statuses is None:
+            statuses = (
+                ["accepted", "dismissed", "expired"]
+                if dismissed is True
+                else ["open"]
+            )
+        invalid = set(statuses) - INBOX_STATUSES
+        if invalid:
+            raise ValueError(f"Invalid inbox status: {sorted(invalid)[0]}")
+        if not statuses:
+            return []
+        placeholders = ",".join("?" for _ in statuses)
         rows = self._conn.execute(
             "SELECT id, timestamp, signal_type, severity, evidence, reason, dismissed, "
-            "dedupe_key "
-            "FROM inbox WHERE dismissed = ? ORDER BY id DESC LIMIT ?",
-            (1 if dismissed else 0, limit),
+            "dedupe_key, status, resolved_at, expires_at "
+            f"FROM inbox WHERE status IN ({placeholders}) ORDER BY id DESC LIMIT ?",
+            (*statuses, limit),
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def dismiss_inbox_item(self, item_id: int) -> bool:
-        cursor = self._conn.execute(
-            "UPDATE inbox SET dismissed = 1 WHERE id = ?", (item_id,)
+    def resolve_inbox_item(self, item_id: int, status: str) -> str:
+        if status not in {"accepted", "dismissed"}:
+            raise ValueError("Inbox response must be accepted or dismissed")
+        self._expire_inbox_items_no_commit(datetime.now().astimezone())
+        row = self._conn.execute(
+            "SELECT status FROM inbox WHERE id = ?", (item_id,)
+        ).fetchone()
+        if row is None:
+            self._conn.commit()
+            return "not_found"
+        current = str(row["status"])
+        if current == status:
+            self._conn.commit()
+            return "unchanged"
+        if current != "open":
+            self._conn.commit()
+            return "conflict"
+        self._conn.execute(
+            "UPDATE inbox SET status = ?, dismissed = 1, resolved_at = ? WHERE id = ?",
+            (status, now_local_iso(), item_id),
         )
         self._conn.commit()
-        return cursor.rowcount > 0
+        return "updated"
+
+    def dismiss_inbox_item(self, item_id: int) -> bool:
+        return self.resolve_inbox_item(item_id, "dismissed") in {
+            "updated",
+            "unchanged",
+        }
 
     def get_inbox_item(self, item_id: int) -> Optional[Dict]:
         row = self._conn.execute(
             "SELECT id, timestamp, signal_type, severity, evidence, reason, dismissed, "
-            "dedupe_key "
+            "dedupe_key, status, resolved_at, expires_at "
             "FROM inbox WHERE id = ?",
             (item_id,),
         ).fetchone()
         return dict(row) if row else None
+
+    def get_inbox_health(self) -> Dict[str, Any]:
+        self.expire_inbox_items()
+        counts = {status: 0 for status in INBOX_STATUSES}
+        rows = self._conn.execute(
+            "SELECT status, COUNT(*) AS count FROM inbox GROUP BY status"
+        ).fetchall()
+        for row in rows:
+            counts[str(row["status"])] = int(row["count"])
+        oldest = self._conn.execute(
+            "SELECT timestamp FROM inbox WHERE status = 'open' "
+            "ORDER BY datetime(timestamp) LIMIT 1"
+        ).fetchone()
+        return {"counts": counts, "oldest_open": oldest["timestamp"] if oldest else None}
 
     # === Delivery Log ===
 
