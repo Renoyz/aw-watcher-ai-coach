@@ -37,7 +37,7 @@ class TestWebBucketIntegration:
         assert slices[0].web_url == "https://github.com/org/repo"
 
     def test_multiple_urls_during_browser_session(self):
-        """Multiple web events during a browser session: slice gets the longest URL."""
+        """Web event boundaries remain distinct for accurate classification."""
         t0 = datetime(2026, 5, 30, 9, 0)
         windows = [_make_window_event(t0, 600, "chrome", "tabs")]
         afk = [{"timestamp": t0, "duration": timedelta(seconds=600), "data": {"status": "not-afk"}}]
@@ -48,8 +48,11 @@ class TestWebBucketIntegration:
 
         slices = merge_events(windows, afk, web_events=web)
 
-        # The dominant URL (longest duration) should be used
-        assert slices[0].web_url == "https://github.com/pr"
+        assert len(slices) == 2
+        assert slices[0].web_url == "https://news.ycombinator.com"
+        assert slices[0].duration == 100
+        assert slices[1].web_url == "https://github.com/pr"
+        assert slices[1].duration == 500
 
     def test_no_web_events_no_url(self):
         """Without web bucket data, browser slices have no URL."""
@@ -60,6 +63,70 @@ class TestWebBucketIntegration:
         slices = merge_events(windows, afk, web_events=[])
 
         assert slices[0].web_url is None
+
+    def test_explicit_foreign_browser_url_is_not_attached(self):
+        t0 = datetime(2026, 5, 30, 9, 0)
+        windows = [_make_window_event(t0, 300, "chrome", "Chrome tab")]
+        web = [
+            {
+                **_make_web_event(t0, 300, "https://firefox.example", "Firefox"),
+                "data": {
+                    "url": "https://firefox.example",
+                    "browser_app": "firefox",
+                },
+            }
+        ]
+
+        slices = merge_events(windows, [], web_events=web)
+
+        assert slices[0].web_url is None
+
+    def test_browser_family_alias_matches_chrome_bucket(self):
+        t0 = datetime(2026, 5, 30, 9, 0)
+        windows = [_make_window_event(t0, 300, "google-chrome", "Chrome tab")]
+        web = [
+            {
+                **_make_web_event(t0, 300, "https://chrome.example", "Chrome"),
+                "data": {
+                    "url": "https://chrome.example",
+                    "browser_app": "chromium",
+                },
+            }
+        ]
+
+        slices = merge_events(windows, [], web_events=web)
+
+        assert slices[0].web_url == "https://chrome.example"
+
+    def test_simultaneous_browser_events_match_their_own_family(self):
+        t0 = datetime(2026, 5, 30, 9, 0)
+        windows = [
+            _make_window_event(t0, 150, "chrome", "Chrome tab"),
+            _make_window_event(t0 + timedelta(seconds=150), 150, "firefox", "Firefox tab"),
+        ]
+        web = [
+            {
+                **_make_web_event(t0, 300, "https://chrome.example", "Chrome"),
+                "data": {
+                    "url": "https://chrome.example",
+                    "browser_app": "chrome",
+                },
+            },
+            {
+                **_make_web_event(t0, 300, "https://firefox.example", "Firefox"),
+                "data": {
+                    "url": "https://firefox.example",
+                    "browser_app": "firefox",
+                },
+            },
+        ]
+
+        slices = merge_events(windows, [], web_events=web)
+
+        assert [item.web_url for item in slices] == [
+            "https://chrome.example",
+            "https://firefox.example",
+        ]
 
     def test_web_url_only_applied_to_browsers(self):
         """Web URLs should NOT be applied to non-browser apps."""

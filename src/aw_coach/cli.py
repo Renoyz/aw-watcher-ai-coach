@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import date as date_type
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -28,6 +32,9 @@ from aw_coach.time_utils import format_local_timestamp, parse_stored_timestamp
 
 logger = logging.getLogger(__name__)
 
+_SECRET_KEY_PARTS = ("api_key", "password", "secret", "token")
+_TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
 
 def _parse_date(date_str: str) -> date_type:
     if date_str == "today":
@@ -35,7 +42,13 @@ def _parse_date(date_str: str) -> date_type:
     elif date_str == "yesterday":
         return date_type.today() - timedelta(days=1)
     else:
-        return date_type.fromisoformat(date_str)
+        try:
+            return date_type.fromisoformat(date_str)
+        except ValueError as e:
+            raise click.BadParameter(
+                "must be 'today', 'yesterday', or an ISO date (YYYY-MM-DD)",
+                param_hint="date",
+            ) from e
 
 
 def _read_raw_config(path: Path) -> dict[str, Any]:
@@ -43,7 +56,7 @@ def _read_raw_config(path: Path) -> dict[str, Any]:
         return {}
 
     with open(path, "rb") as f:
-        return tomllib.load(f)
+        return dict(tomllib.load(f))
 
 
 def _event_duration_seconds(event: Any) -> float:
@@ -131,35 +144,115 @@ def _toml_value(value: Any) -> str:
     if isinstance(value, (int, float)):
         return str(value)
     if isinstance(value, list):
+        if any(isinstance(item, dict) for item in value):
+            raise click.ClickException("TOML table arrays must be emitted as [[table]]")
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    if value is None:
+        raise click.ClickException("TOML does not support null values")
     return json.dumps(str(value), ensure_ascii=False)
+
+
+def _toml_key(value: str) -> str:
+    return value if _TOML_BARE_KEY_RE.fullmatch(value) else json.dumps(value)
+
+
+def _atomic_write_text(path: Path, content: str, *, mode: Optional[int] = None) -> None:
+    """Atomically replace a UTF-8 text file and optionally enforce its mode."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temp_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=str(path.parent))
+    temp_path = Path(temp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            os.fsync(f.fileno())
+        if mode is not None:
+            os.chmod(temp_path, mode)
+        os.replace(temp_path, path)
+        if mode is not None:
+            os.chmod(path, mode)
+    except Exception:
+        try:
+            temp_path.unlink()
+        except FileNotFoundError:
+            pass
+        raise
 
 
 def _write_raw_config(path: Path, data: dict[str, Any]) -> None:
     lines: list[str] = []
 
-    def emit(prefix: str, table: dict[str, Any]) -> None:
+    def qualified(prefix: str, key: str) -> str:
+        escaped = _toml_key(key)
+        return f"{prefix}.{escaped}" if prefix else escaped
+
+    def emit(prefix: str, table: dict[str, Any], *, include_header: bool = True) -> None:
         scalar_items = [
-            (key, value) for key, value in table.items() if not isinstance(value, dict)
+            (key, value)
+            for key, value in table.items()
+            if not isinstance(value, dict)
+            and not (isinstance(value, list) and any(isinstance(item, dict) for item in value))
         ]
         nested_items = [
             (key, value) for key, value in table.items() if isinstance(value, dict)
         ]
+        array_tables = [
+            (key, value)
+            for key, value in table.items()
+            if isinstance(value, list) and any(isinstance(item, dict) for item in value)
+        ]
 
-        if prefix and scalar_items:
+        if prefix and include_header:
             lines.append(f"[{prefix}]")
         for key, value in scalar_items:
-            lines.append(f"{key} = {_toml_value(value)}")
-        if scalar_items:
+            lines.append(f"{_toml_key(key)} = {_toml_value(value)}")
+        if prefix or scalar_items:
             lines.append("")
 
         for key, value in nested_items:
-            next_prefix = f"{prefix}.{key}" if prefix else key
+            next_prefix = qualified(prefix, key)
             emit(next_prefix, value)
 
+        for key, values in array_tables:
+            next_prefix = qualified(prefix, key)
+            for item in values:
+                if not isinstance(item, dict):
+                    raise click.ClickException(
+                        f"TOML array '{next_prefix}' mixes tables and scalar values"
+                    )
+                lines.append(f"[[{next_prefix}]]")
+                emit(next_prefix, item, include_header=False)
+
     emit("", data)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    _atomic_write_text(path, "\n".join(lines).rstrip() + "\n", mode=0o600)
+
+
+def _is_secret_key(key: str) -> bool:
+    normalized = key.lower().replace("-", "_")
+    return any(part in normalized for part in _SECRET_KEY_PARTS)
+
+
+def _redact_secrets(value: Any, key: str = "") -> Any:
+    if key and _is_secret_key(key):
+        return "***REDACTED***" if value not in (None, "") else ""
+    if isinstance(value, dict):
+        return {child_key: _redact_secrets(child, child_key) for child_key, child in value.items()}
+    if isinstance(value, list):
+        return [_redact_secrets(item) for item in value]
+    return value
+
+
+def _update_config_values(updates: Dict[str, Any]) -> Path:
+    path = Path(DEFAULT_CONFIG_PATH)
+    raw = _read_raw_config(path)
+    for key, value in updates.items():
+        _set_nested_value(raw, key, value)
+    try:
+        Config(**raw)
+    except Exception as e:
+        raise click.ClickException(f"Invalid config value: {e}") from e
+    _write_raw_config(path, raw)
+    return path
 
 
 def _try_read_from_bucket(target_date: date_type, config: Config):
@@ -270,9 +363,9 @@ def _compute_live_analysis(target_date: date_type, config: Config, *, rule_only:
         collector = DataCollector()
     except Exception as e:
         if not rule_only:
-            click.echo(f"Error: {e}", err=True)
-            click.echo("Is ActivityWatch running? Try `aw-coach doctor`.", err=True)
-            sys.exit(1)
+            raise click.ClickException(
+                f"{e}. Is ActivityWatch running? Try `aw-coach doctor`."
+            ) from e
         return None
 
     start = datetime.combine(target_date, datetime.min.time())
@@ -338,12 +431,15 @@ def _get_or_generate_daily_insights(
     *,
     rebuild: bool = False,
 ):
-    from aw_coach.daily_insights import generate_daily_insights
+    from aw_coach.daily_insights import SOURCE_VERSION, generate_daily_insights
 
     day = target.isoformat()
     if rebuild:
         storage.delete_daily_insights(day)
     rows = [] if rebuild else storage.get_daily_insights(day)
+    if rows and any(int(row.get("source_version") or 0) != SOURCE_VERSION for row in rows):
+        storage.delete_daily_insights(day)
+        rows = []
     if rows:
         return rows
     insights = generate_daily_insights(target, storage, analysis)
@@ -545,7 +641,8 @@ def config_path() -> None:
 def config_show() -> None:
     """Print effective configuration as JSON."""
     config = load_config()
-    click.echo(json.dumps(config.model_dump(mode="json"), ensure_ascii=False, indent=2))
+    safe_config = _redact_secrets(config.model_dump(mode="json"))
+    click.echo(json.dumps(safe_config, ensure_ascii=False, indent=2))
 
 
 @config_group.command("set")
@@ -553,18 +650,12 @@ def config_show() -> None:
 @click.argument("value")
 def config_set(key: str, value: str) -> None:
     """Set a config value using a dotted key."""
-    path = Path(DEFAULT_CONFIG_PATH)
-    raw = _read_raw_config(path)
     parsed_value = _parse_config_value(value)
-    _set_nested_value(raw, key, parsed_value)
-
-    try:
-        Config(**raw)
-    except Exception as e:
-        raise click.ClickException(f"Invalid config value: {e}") from e
-
-    _write_raw_config(path, raw)
-    click.echo(f"Updated {path}: {key} = {_toml_value(parsed_value)}")
+    path = _update_config_values({key: parsed_value})
+    if _is_secret_key(key.split(".")[-1]):
+        click.echo(f"Updated {path}: {key} = ***REDACTED***")
+    else:
+        click.echo(f"Updated {path}: {key} = {_toml_value(parsed_value)}")
 
 
 @main.command()
@@ -606,10 +697,7 @@ def status() -> None:
     from aw_coach.report import ReportGenerator
 
     config = load_config()
-    try:
-        analysis = _get_analysis(date_type.today(), config)
-    except SystemExit:
-        return
+    analysis = _get_analysis(date_type.today(), config)
 
     if analysis is None:
         click.echo("暂无今日数据。尝试拉取历史记录...")
@@ -824,8 +912,8 @@ def state() -> None:
 
     # 1. Try to read persisted state from scheduler
     try:
-        storage = Storage(config.db_path)
-        raw = storage.get_scheduler_state("semantic_state")
+        with Storage(config.db_path) as storage:
+            raw = storage.get_scheduler_state("semantic_state")
         if raw:
             import json
 
@@ -855,9 +943,9 @@ def state() -> None:
     try:
         collector = DataCollector()
     except Exception as e:
-        click.echo(f"Error: {e}", err=True)
-        click.echo("Is ActivityWatch running? Try `aw-coach doctor`.", err=True)
-        return
+        raise click.ClickException(
+            f"{e}. Is ActivityWatch running? Try `aw-coach doctor`."
+        ) from e
 
     start = datetime.now() - timedelta(minutes=30)
     slices = [
@@ -924,10 +1012,7 @@ def report(full: bool, dry_run: bool, date: str) -> None:
     config = load_config()
     target = _parse_date(date)
 
-    try:
-        analysis = _get_analysis(target, config)
-    except SystemExit:
-        return
+    analysis = _get_analysis(target, config)
 
     if analysis is None:
         click.echo(f"{target.isoformat()} 暂无数据。")
@@ -945,20 +1030,28 @@ def report(full: bool, dry_run: bool, date: str) -> None:
     try:
         from aw_coach.storage import Storage
 
-        storage = Storage(config.db_path)
-        inbox_items = storage.get_inbox_items(dismissed=False, limit=10)
-        project_breakdown = _task_breakdown_from_sessions(storage, target)
-        if project_breakdown is None:
-            project_breakdown = analysis.task_breakdown or None
+        with Storage(config.db_path) as storage:
+            inbox_items = storage.get_inbox_items(dismissed=False, limit=10)
+            project_breakdown = _task_breakdown_from_sessions(storage, target)
+            if project_breakdown is None:
+                project_breakdown = analysis.task_breakdown or None
+            if project_breakdown is None:
+                task_rows = storage.get_task_daily_summary(target.isoformat())
+                if task_rows:
+                    project_breakdown = {
+                        row["label"]: row["total_sec"] / 3600 for row in task_rows
+                    }
+            try:
+                daily_insights = _get_or_generate_daily_insights(
+                    storage, target, analysis
+                )
+            except Exception:
+                logger.debug("Daily insights failed", exc_info=True)
+    except Exception:
+        logger.debug("Stored report context failed", exc_info=True)
 
-        if project_breakdown is None:
-            task_rows = storage.get_task_daily_summary(target.isoformat())
-            if task_rows:
-                project_breakdown = {
-                    row["label"]: row["total_sec"] / 3600 for row in task_rows
-                }
-
-        if project_breakdown is None:
+    if project_breakdown is None:
+        try:
             from collections import defaultdict
 
             from aw_coach.collector import DataCollector
@@ -971,7 +1064,7 @@ def report(full: bool, dry_run: bool, date: str) -> None:
                 end = datetime.now()
             slices = collector.fetch_range(start, end)
             parser = TitleParser()
-            proj_dur = defaultdict(float)
+            proj_dur: Dict[str, float] = defaultdict(float)
             for s in slices:
                 if s.is_afk:
                     continue
@@ -980,16 +1073,8 @@ def report(full: bool, dry_run: bool, date: str) -> None:
                     proj_dur[ctx.project] += s.duration / 3600
             if proj_dur:
                 project_breakdown = dict(proj_dur)
-    except Exception:
-        logger.debug("Project breakdown failed", exc_info=True)
-    try:
-        if "storage" not in locals():
-            from aw_coach.storage import Storage
-
-            storage = Storage(config.db_path)
-        daily_insights = _get_or_generate_daily_insights(storage, target, analysis)
-    except Exception:
-        logger.debug("Daily insights failed", exc_info=True)
+        except Exception:
+            logger.debug("Live project breakdown failed", exc_info=True)
 
     reporter = ReportGenerator(config)
     report_text = reporter.generate_daily(
@@ -1018,8 +1103,7 @@ def report(full: bool, dry_run: bool, date: str) -> None:
     reports_dir = config.reports_dir / "daily"
     reports_dir.mkdir(parents=True, exist_ok=True)
     report_path = reports_dir / f"{target.isoformat()}.md"
-    if not report_path.exists():
-        report_path.write_text(report_text, encoding="utf-8")
+    _atomic_write_text(report_path, report_text)
 
 
 def _build_report_prompt(analysis) -> str:
@@ -1029,7 +1113,6 @@ def _build_report_prompt(analysis) -> str:
 今日概况：
 - 总工作时长: {analysis.total_hours:.1f}h
 - 有效工作时长: {analysis.effective_hours:.1f}h
-- 深度工作时长: {analysis.deep_work_hours:.1f}h
 - 任务切换次数: {analysis.switch_count}
 - 专注得分: {analysis.focus_score}/100
 - 各类型时间分布: {analysis.activity_breakdown}
@@ -1052,24 +1135,20 @@ def insights_command(rebuild: bool, as_json: bool, date: str) -> None:
 
     config = load_config()
     target = _parse_date(date)
-    storage = Storage(config.db_path)
-    try:
-        analysis = _get_analysis(target, config)
-    except SystemExit:
-        analysis = None
-
-    insights = _get_or_generate_daily_insights(
-        storage,
-        target,
-        analysis,
-        rebuild=rebuild,
-    )
+    analysis = _get_analysis(target, config)
+    with Storage(config.db_path) as storage:
+        insights = _get_or_generate_daily_insights(
+            storage,
+            target,
+            analysis,
+            rebuild=rebuild,
+        )
     if as_json:
         click.echo(json.dumps(insights_to_jsonable(insights), ensure_ascii=False, indent=2))
         return
     rendered = render_daily_insights(insights)
     if not rendered:
-        click.echo(f"{target.isoformat()} 暂无额外观察。")
+        click.echo(f"{target.isoformat()} 暂无明确盲区。")
         return
     click.echo(rendered)
 
@@ -1187,9 +1266,9 @@ def doctor(run_calibrate: bool) -> None:
         from aw_coach.correction import build_pending_rule_suggestions
         from aw_coach.storage import Storage
 
-        storage = Storage(config.db_path)
-        correction_count = sum(storage.get_correction_counts().values())
-        pending_count = len(build_pending_rule_suggestions(storage, engine))
+        with Storage(config.db_path) as storage:
+            correction_count = sum(storage.get_correction_counts().values())
+            pending_count = len(build_pending_rule_suggestions(storage, engine))
         click.echo(
             click.style("ℹ️  corrections", fg="blue")
             + f" {correction_count} stored, {pending_count} pending rule suggestions"
@@ -1232,17 +1311,21 @@ def rule_test(app: str, title: str, url: Optional[str]) -> None:
 @click.option("--min-count", default=3, show_default=True, help="Minimum corrections needed")
 def rule_suggest(from_corrections: bool, min_count: int) -> None:
     """Generate rule suggestions from correction history."""
+    from aw_coach.rules.engine import RuleEngine
+    from aw_coach.storage import Storage
+
+    config = load_config()
+    engine = RuleEngine.with_builtin_rules()
+    with Storage(config.db_path) as storage:
+        _run_rule_suggest(storage, engine, config, min_count)
+
+
+def _run_rule_suggest(storage, engine, config: Config, min_count: int) -> None:
     from aw_coach.correction import (
         append_user_rule,
         build_pending_rule_suggestions,
         resolve_type,
     )
-    from aw_coach.rules.engine import RuleEngine
-    from aw_coach.storage import Storage
-
-    config = load_config()
-    storage = Storage(config.db_path)
-    engine = RuleEngine.with_builtin_rules()
 
     suggestions = build_pending_rule_suggestions(storage, engine, min_count=min_count)
     if not suggestions:
@@ -1356,10 +1439,7 @@ def notify_test() -> None:
 
     # Generate a demo dashboard for the click-to-open test
     target = date_type.today()
-    try:
-        analysis = _get_analysis(target, config)
-    except SystemExit:
-        analysis = None
+    analysis = _get_analysis(target, config)
 
     detail_url = None
     if analysis is not None:
@@ -1371,11 +1451,13 @@ def notify_test() -> None:
         detail_url = server.dashboard_url
         click.echo(f"📊 Dashboard generated: {html_path}")
 
-    send_notification(
+    sent = send_notification(
         "AI Coach 测试通知",
         "如果您看到这条通知，说明推送系统工作正常。\n点击可查看今日仪表盘。",
         detail_url=detail_url,
     )
+    if method != "cli_only" and not sent:
+        raise click.ClickException("系统通知发送失败，请检查桌面通知服务。")
     click.echo(f"✅ Test notification sent via '{method}'.")
     if detail_url:
         click.echo("   👆 点击通知上的「查看详情」按钮可打开仪表盘。")
@@ -1390,7 +1472,13 @@ def health() -> None:
     from aw_coach.storage import Storage
 
     config = load_config()
-    storage = Storage(config.db_path)
+
+    missing_env_vars = getattr(config, "missing_env_vars", [])
+    if missing_env_vars:
+        click.echo(
+            "config_warning: missing environment variable(s): "
+            + ", ".join(missing_env_vars)
+        )
 
     service_state = "unknown"
     if shutil.which("systemctl"):
@@ -1406,8 +1494,16 @@ def health() -> None:
         except Exception:
             service_state = "unknown"
 
-    last_hourly = storage.get_scheduler_state("last_hourly", "unknown")
-    last_summary = storage.get_scheduler_state("last_summary", "unknown")
+    with Storage(config.db_path) as storage:
+        last_hourly = storage.get_scheduler_state("last_hourly", "unknown")
+        last_summary = storage.get_scheduler_state("last_summary", "unknown")
+        daily_done = storage.get_scheduler_state(
+            f"daily_report_done:{date_type.today().isoformat()}", "0"
+        )
+        recent_delivery = storage.get_recent_delivery_logs(limit=1)
+        recent_issue = storage.get_recent_delivery_issue()
+        total_cost = storage.get_monthly_cost()
+
     next_summary = "unknown"
     if last_summary and last_summary != "unknown":
         try:
@@ -1417,13 +1513,6 @@ def health() -> None:
             next_summary = next_dt.astimezone().strftime("%Y-%m-%d %H:%M:%S")
         except Exception:
             next_summary = "unknown"
-
-    daily_done = storage.get_scheduler_state(
-        f"daily_report_done:{date_type.today().isoformat()}", "0"
-    )
-    recent_delivery = storage.get_recent_delivery_logs(limit=1)
-    recent_issue = storage.get_recent_delivery_issue()
-    total_cost = storage.get_monthly_cost()
 
     click.echo(f"service:        {service_state}")
     click.echo(f"last_hourly:    {_format_health_time(last_hourly)}")
@@ -1475,9 +1564,9 @@ def cost() -> None:
     config = load_config()
     from aw_coach.storage import Storage
 
-    storage = Storage(config.db_path)
-    total = storage.get_monthly_cost()
-    breakdown = storage.get_cost_breakdown()
+    with Storage(config.db_path) as storage:
+        total = storage.get_monthly_cost()
+        breakdown = storage.get_cost_breakdown()
     budget = config.cost.monthly_budget_usd
 
     click.echo(f"  AI backend:   {config.ai.backend}")
@@ -1524,11 +1613,34 @@ def correct(
     from aw_coach.storage import Storage
 
     config = load_config()
-    storage = Storage(config.db_path)
 
     from aw_coach.correction import VALID_ACTIVITY_TYPES
 
     valid_types = set(VALID_ACTIVITY_TYPES)
+    with Storage(config.db_path) as storage:
+        _run_correction(
+            config,
+            storage,
+            valid_types,
+            correct_last=correct_last,
+            time_range=time_range,
+            interactive=interactive,
+            review=review,
+            activity_type=activity_type,
+        )
+
+
+def _run_correction(
+    config: Config,
+    storage,
+    valid_types: set[str],
+    *,
+    correct_last: bool,
+    time_range: Optional[str],
+    interactive: bool,
+    review: bool,
+    activity_type: Optional[str],
+) -> None:
 
     if review or interactive:
         _correct_review(config, storage, valid_types, include_all=interactive)
@@ -1544,18 +1656,17 @@ def correct(
         return
 
     if activity_type not in valid_types:
-        click.echo(
+        raise click.BadParameter(
             f"Invalid type '{activity_type}'. Must be one of: "
-            f"{', '.join(sorted(valid_types))}"
+            f"{', '.join(sorted(valid_types))}",
+            param_hint="activity_type",
         )
-        return
 
     if correct_last:
         try:
             latest = _latest_classification()
         except Exception as e:
-            click.echo(f"Could not read latest activity: {e}")
-            return
+            raise click.ClickException(f"Could not read latest activity: {e}") from e
         if latest is None:
             click.echo("No recent activity found to correct.")
             return
@@ -1578,8 +1689,9 @@ def correct(
             start, end = _parse_time_range(time_range)
             items = _classifications_for_range(start, end)
         except Exception as e:
-            click.echo(f"Could not read activity for {time_range}: {e}")
-            return
+            raise click.ClickException(
+                f"Could not read activity for {time_range}: {e}"
+            ) from e
 
         if not items:
             click.echo(f"No activity found in {time_range}.")
@@ -1681,8 +1793,7 @@ def _correct_review(
     try:
         collector = DataCollector()
     except Exception as e:
-        click.echo(f"Error: {e}")
-        return
+        raise click.ClickException(f"Could not connect to ActivityWatch: {e}") from e
 
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
     slices = collector.fetch_range(today, datetime.now())
@@ -1767,16 +1878,15 @@ def serve(port: int, open_browser: bool, date: str) -> None:
         server = InteractiveReportServer(config, target, port=port)
         server.start()
     except Exception as e:
-        click.echo(f"Could not start dashboard server: {e}", err=True)
-        return
+        raise click.ClickException(f"Could not start dashboard server: {e}") from e
 
     click.echo("AI Coach Web 已启动")
-    click.echo(f"访问地址: {server.url}")
-    click.echo(f"纠错接口: POST {server.url}api/corrections")
+    click.echo(f"访问地址: {server.bootstrap_url}")
+    click.echo("纠错接口仅接受已认证页面发起的同源请求。")
     click.echo("提示: 点击时间线条目可修改分类，纠错会写入本地 SQLite。")
     click.echo("停止服务: Ctrl+C")
     if open_browser:
-        webbrowser.open(server.url)
+        webbrowser.open(server.bootstrap_url)
     try:
         while True:
             time.sleep(1)
@@ -1804,8 +1914,7 @@ def _run_calibrate(config: Config) -> None:
     try:
         collector = DataCollector()
     except Exception as e:
-        click.echo(f"Error: {e}")
-        return
+        raise click.ClickException(f"Could not connect to ActivityWatch: {e}") from e
 
     # Fetch last 7 days
     week_ago = datetime.now() - timedelta(days=7)
@@ -1906,14 +2015,15 @@ def reclassify(from_date: str, to_date: Optional[str]) -> None:
     analyzer = PatternAnalyzer(config.analysis)
     reporter = ReportGenerator(config)
 
-    start = date_type.fromisoformat(from_date)
-    end = date_type.fromisoformat(to_date) if to_date else date_type.today()
+    start = _parse_date(from_date)
+    end = _parse_date(to_date) if to_date else date_type.today()
+    if end < start:
+        raise click.BadParameter("must not be earlier than --from", param_hint="--to")
 
     try:
         collector = DataCollector()
     except Exception as e:
-        click.echo(f"Error: {e}")
-        return
+        raise click.ClickException(f"Could not connect to ActivityWatch: {e}") from e
 
     click.echo(f"Reclassifying {from_date} → {end.isoformat()} with latest rules...")
     total_days = 0
@@ -1966,17 +2076,17 @@ def inbox_list(show_all: bool, limit: int) -> None:
     from aw_coach.storage import Storage
 
     config = load_config()
-    storage = Storage(config.db_path)
-    if show_all:
-        open_items = storage.get_inbox_items(dismissed=False, limit=limit)
-        done_items = storage.get_inbox_items(dismissed=True, limit=limit)
-        items = sorted(
-            open_items + done_items,
-            key=lambda x: parse_stored_timestamp(x["timestamp"]),
-            reverse=True,
-        )[:limit]
-    else:
-        items = storage.get_inbox_items(dismissed=False, limit=limit)
+    with Storage(config.db_path) as storage:
+        if show_all:
+            open_items = storage.get_inbox_items(dismissed=False, limit=limit)
+            done_items = storage.get_inbox_items(dismissed=True, limit=limit)
+            items = sorted(
+                open_items + done_items,
+                key=lambda x: parse_stored_timestamp(x["timestamp"]),
+                reverse=True,
+            )[:limit]
+        else:
+            items = storage.get_inbox_items(dismissed=False, limit=limit)
 
     if not items:
         click.echo("Inbox 为空。")
@@ -2002,11 +2112,11 @@ def inbox_dismiss(item_id: int) -> None:
     from aw_coach.storage import Storage
 
     config = load_config()
-    storage = Storage(config.db_path)
-    item = storage.get_inbox_item(item_id)
-    if item is None:
-        raise click.ClickException(f"Inbox item {item_id} not found")
-    storage.dismiss_inbox_item(item_id)
+    with Storage(config.db_path) as storage:
+        item = storage.get_inbox_item(item_id)
+        if item is None:
+            raise click.ClickException(f"Inbox item {item_id} not found")
+        storage.dismiss_inbox_item(item_id)
     click.echo(f"已忽略 inbox #{item_id}")
 
 
@@ -2017,11 +2127,11 @@ def inbox_accept(item_id: int) -> None:
     from aw_coach.storage import Storage
 
     config = load_config()
-    storage = Storage(config.db_path)
-    item = storage.get_inbox_item(item_id)
-    if item is None:
-        raise click.ClickException(f"Inbox item {item_id} not found")
-    storage.dismiss_inbox_item(item_id)
+    with Storage(config.db_path) as storage:
+        item = storage.get_inbox_item(item_id)
+        if item is None:
+            raise click.ClickException(f"Inbox item {item_id} not found")
+        storage.dismiss_inbox_item(item_id)
     click.echo(f"已确认 inbox #{item_id}: {item.get('evidence', '')}")
 
 
@@ -2038,10 +2148,10 @@ def task_list(target_date: str) -> None:
 
     config = load_config()
     target = _parse_date(target_date)
-    storage = Storage(config.db_path)
-    rows = storage.get_task_session_summary(target.isoformat())
-    if not rows:
-        rows = storage.get_task_daily_summary(target.isoformat())
+    with Storage(config.db_path) as storage:
+        rows = storage.get_task_session_summary(target.isoformat())
+        if not rows:
+            rows = storage.get_task_daily_summary(target.isoformat())
     if not rows:
         click.echo(f"{target.isoformat()} 暂无任务汇总。")
         return
@@ -2059,7 +2169,8 @@ def task_timeline(date: str) -> None:
 
     config = load_config()
     target = _parse_date(date)
-    rows = Storage(config.db_path).get_task_timeline(target.isoformat())
+    with Storage(config.db_path) as storage:
+        rows = storage.get_task_timeline(target.isoformat())
     if not rows:
         click.echo(f"{target.isoformat()} 暂无任务时间轴。")
         return
@@ -2085,7 +2196,8 @@ def task_explain(date: str) -> None:
 
     config = load_config()
     target = _parse_date(date)
-    rows = Storage(config.db_path).get_task_timeline(target.isoformat())
+    with Storage(config.db_path) as storage:
+        rows = storage.get_task_timeline(target.isoformat())
     if not rows:
         click.echo(f"{target.isoformat()} 暂无任务证据。")
         return
@@ -2156,8 +2268,8 @@ def task_rebuild(apply_changes: bool, date: str) -> None:
         click.echo("Dry-run only. Use --apply to replace stored sessions for this day.")
         return
 
-    storage = Storage(config.db_path)
-    storage.replace_task_sessions_for_day(target.isoformat(), sessions)
+    with Storage(config.db_path) as storage:
+        storage.replace_task_sessions_for_day(target.isoformat(), sessions)
     click.echo(f"已重建 {target.isoformat()} 的任务账本。")
 
 
@@ -2169,26 +2281,84 @@ def task_confirm(label: Optional[str]) -> None:
 
     config = load_config()
     storage = Storage(config.db_path)
-    raw = storage.get_scheduler_state("semantic_state")
-    if not raw:
-        raise click.ClickException("无实时语义状态。请先运行 aw-coach-daemon。")
-    payload = json.loads(raw)
-    state = payload.get("state", {})
-    task_id = state.get("task_id") or "user:confirmed"
-    task_label = label or state.get("task_label") or click.prompt("任务名称")
-    config.tasks.user_task_id = task_id
-    config.tasks.user_task_label = task_label
-    click.echo(f"已记录任务确认: {task_label} ({task_id})")
-    click.echo("提示: 持久化请写入 config: aw-coach config set tasks.user_task_label \"...\"")
+    try:
+        raw = storage.get_scheduler_state("semantic_state")
+        if not raw:
+            raise click.ClickException("无实时语义状态。请先运行 aw-coach-daemon。")
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise click.ClickException("实时语义状态损坏，请重启 daemon 后重试。") from e
+        state = payload.get("state", {})
+        active = storage.get_active_task_session()
+        if active is None:
+            raise click.ClickException("当前没有可确认的活动任务会话。")
+
+        from aw_coach.task_models import TaskEvidence, task_local_date
+
+        session = storage.task_session_from_row(active)
+        task_label = (label or state.get("task_label") or session.label).strip()
+        if not task_label:
+            task_label = click.prompt("任务名称").strip()
+        if not task_label:
+            raise click.ClickException("任务名称不能为空。")
+        session.label = task_label
+        session.confidence = 1.0
+        session.source["user_confirmed"] = True
+        session.evidence = [
+            item for item in session.evidence if item.source != "user_confirmation"
+        ]
+        session.evidence.append(TaskEvidence("user_confirmation", task_label, 1.0))
+        storage.upsert_task_session(session)
+        session_day = session.local_date or task_local_date(session.started_at)
+        storage.rebuild_task_daily_summary(session_day)
+        storage.set_scheduler_state(
+            f"task_confirmed:{session.task_id}",
+            json.dumps(
+                {
+                    "task_id": session.task_id,
+                    "label": task_label,
+                    "confidence": 1.0,
+                    "confirmed_at": datetime.now().astimezone().isoformat(),
+                },
+                ensure_ascii=False,
+            ),
+        )
+    finally:
+        storage.close()
+    click.echo(f"已确认当前任务: {task_label} ({session.task_id}, confidence=1.0)")
 
 
 @task.command("set")
 @click.argument("goal")
 def task_set(goal: str) -> None:
-    """Set today's primary task goal (stored in config)."""
-    click.echo(f"今日目标: {goal}")
-    escaped = goal.replace('"', '\\"')
-    click.echo(f'请运行: aw-coach config set tasks.user_task_label "{escaped}"')
+    """Set today's primary task goal in the persistent config."""
+    goal = goal.strip()
+    if not goal:
+        raise click.ClickException("今日目标不能为空。")
+    task_hash = hashlib.sha256(goal.encode("utf-8")).hexdigest()[:12]
+    path = _update_config_values(
+        {
+            "tasks.user_task_id": f"user:{task_hash}",
+            "tasks.user_task_label": goal,
+            "tasks.user_task_date": date_type.today().isoformat(),
+        }
+    )
+    click.echo(f"已设置今日目标: {goal}")
+    click.echo(f"配置已保存: {path}")
+
+
+@task.command("clear")
+def task_clear() -> None:
+    """Clear the user-provided daily task override."""
+    path = _update_config_values(
+        {
+            "tasks.user_task_id": "",
+            "tasks.user_task_label": "",
+            "tasks.user_task_date": "",
+        }
+    )
+    click.echo(f"已清除用户任务覆盖: {path}")
 
 
 @task.command("review")
@@ -2200,8 +2370,8 @@ def task_review(target_date: str, sample: int) -> None:
 
     config = load_config()
     target = _parse_date(target_date)
-    storage = Storage(config.db_path)
-    sessions = storage.get_task_sessions_for_day(target.isoformat())
+    with Storage(config.db_path) as storage:
+        sessions = storage.get_task_sessions_for_day(target.isoformat())
     if not sessions:
         click.echo("无可抽查的任务会话。")
         return
@@ -2252,3 +2422,7 @@ def debug_day(date: str) -> None:
             f"{_format_task_hours(session.accumulated_sec):>5} "
             f"{session.label} ({session.task_id}) conf={session.confidence:.2f}"
         )
+
+
+if __name__ == "__main__":
+    main()

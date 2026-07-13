@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from typing import Set
 
 from aw_coach.config import CostConfig
@@ -17,6 +18,17 @@ PRICING = {
     "deepseek-v4-flash": {"input": 0.00014, "output": 0.00028},
     "deepseek-v4-pro": {"input": 0.000435, "output": 0.00087},
 }
+
+
+def estimate_operation_cost(model: str, input_tokens: int, output_tokens: int) -> float:
+    """Estimate a call cost, refusing to guess for models without configured pricing."""
+    pricing = PRICING.get(model)
+    if pricing is None:
+        return math.inf
+    return (
+        input_tokens / 1000 * pricing["input"]
+        + output_tokens / 1000 * pricing["output"]
+    )
 
 
 class CostController:
@@ -43,11 +55,11 @@ class CostController:
     def track_call(
         self, model: str, input_tokens: int, output_tokens: int, operation: str
     ) -> float:
-        pricing = PRICING.get(model, PRICING["gpt-4o-mini"])
-        cost = (
-            input_tokens / 1000 * pricing["input"]
-            + output_tokens / 1000 * pricing["output"]
-        )
+        cost = estimate_operation_cost(model, input_tokens, output_tokens)
+        if not math.isfinite(cost):
+            raise ValueError(
+                f"No pricing configured for model {model!r}; refusing inaccurate cost tracking"
+            )
         self.storage.record_cost(model, input_tokens, output_tokens, cost, operation)
         total = self.this_month_total()
         logger.info(f"LLM call: ${cost:.4f} | Monthly: ${total:.2f}/${self.budget:.2f}")

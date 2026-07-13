@@ -8,22 +8,25 @@ from importlib import resources
 from pathlib import Path
 
 from aw_coach.analyzer import AnalysisResult
+from aw_coach.config import Config
 from aw_coach.reports.markdown import ReportGenerator
 from aw_coach.web.helpers import (
     build_hourly_timeline,
     build_slice_timeline,
+    render_activity_breakdown,
     render_death_loops,
     render_hourly_timeline,
     render_slice_timeline,
     render_suggestions,
-    safe_json,
 )
 
 
 def render_template(name: str, context: dict) -> str:
     template = (
         resources.files("aw_coach")
-        .joinpath("web", "templates", name)
+        .joinpath("web")
+        .joinpath("templates")
+        .joinpath(name)
         .read_text(encoding="utf-8")
     )
     for key, value in context.items():
@@ -32,12 +35,13 @@ def render_template(name: str, context: dict) -> str:
 
 
 def dashboard_html(
-    config: object,
+    config: Config,
     target: date,
     analysis: AnalysisResult,
     slices=None,
     rules=None,
     interactive: bool = False,
+    script_nonce: str = "",
 ) -> str:
     suggestions = ReportGenerator(config)._generate_suggestions(analysis, is_weekly=False)
     timeline_items = (
@@ -52,8 +56,12 @@ def dashboard_html(
     )
 
     breakdown = analysis.activity_breakdown
+    continuous_focus_hours = getattr(analysis, "continuous_focus_hours", None)
+    if continuous_focus_hours is None:
+        continuous_focus_hours = analysis.deep_work_hours
     correction_panel = (
-        '<div id="correction-status" class="correction-status"></div>'
+        '<div id="correction-status" class="correction-status" '
+        'role="status" aria-live="polite"></div>'
         if interactive
         else ""
     )
@@ -68,19 +76,24 @@ def dashboard_html(
         else "本页为静态只读面板。"
     )
     interactive_script = _interactive_script() if interactive else ""
+    escaped_nonce = html_lib.escape(script_nonce, quote=True)
+    interactive_script_tag = (
+        f'<script nonce="{escaped_nonce}">{interactive_script}</script>'
+        if interactive
+        else ""
+    )
 
     return render_template(
         "dashboard.html",
         {
             "target_date": target.isoformat(),
             "effective_hours": f"{analysis.effective_hours:.1f}",
-            "deep_work_hours": f"{analysis.deep_work_hours:.1f}",
+            "continuous_focus_hours": f"{continuous_focus_hours:.1f}",
             "focus_score": analysis.focus_score,
             "productivity_score": analysis.productivity_score,
             "switch_count": analysis.switch_count,
             "death_loop_count": len(analysis.death_loops),
-            "labels_json": safe_json(list(breakdown.keys())),
-            "values_json": safe_json([round(v, 2) for v in breakdown.values()]),
+            "breakdown_html": render_activity_breakdown(breakdown),
             "timeline_html": timeline_html,
             "death_loops_html": render_death_loops(analysis.death_loops),
             "suggestions_html": render_suggestions(suggestions),
@@ -88,13 +101,13 @@ def dashboard_html(
             "ai_summary_hint": ai_summary_hint,
             "ai_summary_disabled": "" if interactive else "disabled",
             "ai_summary_placeholder": ai_summary_placeholder,
-            "interactive_script": interactive_script,
+            "interactive_script_tag": interactive_script_tag,
         },
     )
 
 
 def generate_html_dashboard(
-    config: object,
+    config: Config,
     target: date,
     analysis: AnalysisResult,
     slices=None,
@@ -108,7 +121,7 @@ def generate_html_dashboard(
     return html_path
 
 
-def generate_report_page(config: object, target: date, markdown: str) -> Path:
+def generate_report_page(config: Config, target: date, markdown: str) -> Path:
     html = render_template(
         "report.html",
         {
@@ -129,10 +142,16 @@ const validTypes = [
   "programming", "writing", "meeting", "research",
   "design", "entertainment", "admin", "social"
 ];
+const activityColors = {
+  programming: "#2563eb", writing: "#7c3aed", design: "#db2777",
+  research: "#d97706", meeting: "#059669", admin: "#64748b",
+  social: "#dc2626", entertainment: "#4f46e5"
+};
 const statusBox = document.getElementById("correction-status");
 const summaryButton = document.getElementById("ai-summary-button");
 const summaryStatus = document.getElementById("ai-summary-status");
 const summaryOutput = document.getElementById("ai-summary-output");
+const timeline = document.querySelector(".timeline");
 
 function showStatus(message, isError = false) {
   if (!statusBox) return;
@@ -171,11 +190,13 @@ if (summaryButton) {
     summaryButton.disabled = true;
     showSummaryStatus("生成中...");
     try {
-      const response = await fetch("/api/summary", {method: "POST"});
+      const response = await fetch("/api/summary", {
+        method: "POST",
+        headers: {"Accept": "application/json"}
+      });
       const payload = await response.json().catch(() => ({}));
       if (!response.ok) {
-        showSummaryStatus(payload.error || "生成失败", true);
-        return;
+        throw new Error(payload.error || "生成失败");
       }
       renderSummary(payload);
       showSummaryStatus("已生成");
@@ -187,29 +208,124 @@ if (summaryButton) {
   });
 }
 
-document.querySelectorAll(".timeline-clickable").forEach((item) => {
-  item.addEventListener("click", async () => {
-    const current = item.dataset.activity || "unknown";
-    const next = window.prompt(`Correct classification (${validTypes.join(", ")})`, current);
-    if (!next) return;
-    if (!validTypes.includes(next)) {
-      showStatus(`Invalid type: ${next}`, true);
-      return;
-    }
-    const response = await fetch("/api/corrections", {
-      method: "POST",
-      headers: {"Content-Type": "application/json"},
-      body: JSON.stringify({slice_id: item.dataset.sliceId, corrected_type: next})
-    });
-    const payload = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      showStatus(payload.error || "Correction failed", true);
-      return;
-    }
-    item.dataset.activity = next;
-    const activity = item.querySelector(".timeline-activity");
-    if (activity) activity.firstChild.textContent = next + " ";
-    showStatus(`Saved correction: ${payload.app} -> ${next}`);
+function buildTimelineItem(item) {
+  const row = document.createElement("div");
+  row.className = "timeline-item";
+  row.style.borderLeftColor = activityColors[item.activity] || "#94a3b8";
+
+  const time = document.createElement("div");
+  time.className = "timeline-time";
+  time.textContent = `${item.start}-${item.end}`;
+  row.appendChild(time);
+
+  const content = document.createElement("div");
+  content.className = "timeline-content";
+  const activity = document.createElement("div");
+  activity.className = "timeline-activity";
+  activity.appendChild(document.createTextNode(`${item.activity} `));
+  const confidence = document.createElement("span");
+  confidence.className = "confidence";
+  confidence.textContent = Number(item.confidence || 0).toFixed(2);
+  activity.appendChild(confidence);
+  content.appendChild(activity);
+
+  [["timeline-apps", item.app || "unknown"], ["timeline-titles", item.title || ""],
+   ["timeline-duration", `${Number(item.duration || 0).toFixed(2)}h`]].forEach(([name, value]) => {
+    const element = document.createElement("div");
+    element.className = name;
+    element.textContent = value;
+    content.appendChild(element);
   });
-});
+
+  const label = document.createElement("label");
+  label.className = "correction-control";
+  const hidden = document.createElement("span");
+  hidden.className = "sr-only";
+  hidden.textContent = "修正此时间段的活动分类";
+  label.appendChild(hidden);
+  const select = document.createElement("select");
+  select.className = "correction-select timeline-clickable";
+  select.dataset.sliceId = item.id;
+  select.dataset.activity = item.activity;
+  select.setAttribute("aria-label", `修正 ${item.app || "unknown"} 的活动分类`);
+  validTypes.forEach((value) => {
+    const option = document.createElement("option");
+    option.value = value;
+    option.textContent = value;
+    option.selected = value === item.activity;
+    select.appendChild(option);
+  });
+  label.appendChild(select);
+  content.appendChild(label);
+  row.appendChild(content);
+  return row;
+}
+
+function renderTimeline(items) {
+  if (!timeline) return;
+  timeline.replaceChildren();
+  if (!Array.isArray(items) || items.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "暂无详细时间段数据";
+    timeline.appendChild(empty);
+    return;
+  }
+  items.forEach((item) => timeline.appendChild(buildTimelineItem(item)));
+}
+
+if (timeline) {
+  timeline.addEventListener("change", async (event) => {
+    const select = event.target.closest(".correction-select");
+    if (!select) return;
+    const current = select.dataset.activity || "unknown";
+    const next = select.value;
+    if (next === current) return;
+    if (!validTypes.includes(next)) {
+      select.value = current;
+      showStatus(`无效分类: ${next}`, true);
+      return;
+    }
+    select.disabled = true;
+    try {
+      const response = await fetch("/api/corrections", {
+        method: "POST",
+        headers: {"Content-Type": "application/json", "Accept": "application/json"},
+        body: JSON.stringify({slice_id: select.dataset.sliceId, corrected_type: next})
+      });
+      const payload = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(payload.error || "纠错保存失败");
+      select.dataset.activity = next;
+      const row = select.closest(".timeline-item");
+      if (row) row.style.borderLeftColor = activityColors[next] || "#94a3b8";
+      const activity = row && row.querySelector(".timeline-activity");
+      if (activity) {
+        activity.replaceChildren(document.createTextNode(`${next} `));
+        const confidence = document.createElement("span");
+        confidence.className = "confidence";
+        confidence.textContent = "用户纠正";
+        activity.appendChild(confidence);
+      }
+      showStatus(`已保存纠错: ${payload.app} → ${next}`);
+    } catch (error) {
+      select.value = current;
+      showStatus(error.message || "纠错保存失败", true);
+    } finally {
+      select.disabled = false;
+    }
+  });
+}
+
+async function refreshTimeline() {
+  try {
+    const response = await fetch("/api/timeline", {headers: {"Accept": "application/json"}});
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.error || "刷新失败");
+    renderTimeline(payload.items);
+  } catch (error) {
+    showStatus(`自动刷新失败: ${error.message || "网络错误"}`, true);
+  }
+}
+
+window.setInterval(refreshTimeline, 60000);
 """

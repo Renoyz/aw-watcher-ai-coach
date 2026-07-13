@@ -7,6 +7,7 @@ from datetime import date
 from typing import Dict, List, Optional
 
 from aw_coach.analyzer import AnalysisResult
+from aw_coach.config import Config
 from aw_coach.daily_insights import render_daily_insights
 from aw_coach.reports.suggestions import generate_rule_suggestions
 
@@ -43,7 +44,7 @@ def _energy_trend(score: int, prev: Optional[int]) -> str:
 
 
 class ReportGenerator:
-    def __init__(self, config: Optional[object] = None):
+    def __init__(self, config: Optional[Config] = None):
         self.config = config
 
     def generate_daily(
@@ -112,10 +113,7 @@ class ReportGenerator:
                 f"  有效工作: {analysis.effective_hours:.1f}h  |  "
                 f"专注度: {analysis.focus_score}/100"
             )
-            lines.append(
-                f"  语义切换: {analysis.task_switch_count} 次   |  "
-                f"深度工作: {analysis.deep_work_hours:.1f}h"
-            )
+            lines.append(f"  语义切换: {analysis.task_switch_count} 次")
             if analysis.switch_count != analysis.task_switch_count:
                 lines.append(f"  活动切换: {analysis.switch_count} 次")
         else:
@@ -160,7 +158,6 @@ class ReportGenerator:
 | 指标 | 数值 |
 |------|------|
 | 有效工作时长 | {analysis.effective_hours:.1f}h |
-| 深度工作时长 | {analysis.deep_work_hours:.2f}h |
 | 专注得分 | {analysis.focus_score}/100 |
 {productivity_line}{ai_line}{switch_line}{activity_switch_line}"""
 
@@ -173,11 +170,7 @@ class ReportGenerator:
         max_hours = max(project_breakdown.values())
         for project, hours in sorted(project_breakdown.items(), key=lambda x: -x[1]):
             bar = _bar(hours, max_hours, 20)
-            deep = 0.0
-            if analysis is not None:
-                deep = analysis.task_deep_work_breakdown.get(project, 0.0)
-            suffix = f" | 深度 {deep:.1f}h" if deep > 0 else ""
-            lines.append(f"  {project:<20} {bar} {hours:.1f}h{suffix}")
+            lines.append(f"  {project:<20} {bar} {hours:.1f}h")
         return "\n".join(lines)
 
     def _breakdown_section(self, analysis: AnalysisResult) -> str:
@@ -249,16 +242,16 @@ class ReportGenerator:
                 from aw_coach.ai.suggestions import generate_ai_suggestions
                 from aw_coach.storage import Storage
 
-                storage = Storage(self.config.db_path)
-                cost = CostController(self.config.cost, storage)
-                corrections = storage.get_corrections_last_30_days()
-                return generate_ai_suggestions(
-                    analysis,
-                    self.config,
-                    corrections=corrections,
-                    is_weekly=is_weekly,
-                    cost_controller=cost,
-                )
+                with Storage(self.config.db_path) as storage:
+                    cost = CostController(self.config.cost, storage)
+                    corrections = storage.get_corrections_last_30_days()
+                    return generate_ai_suggestions(
+                        analysis,
+                        self.config,
+                        corrections=corrections,
+                        is_weekly=is_weekly,
+                        cost_controller=cost,
+                    )
             except Exception:
                 pass
         return generate_rule_suggestions(analysis)
@@ -270,7 +263,6 @@ class ReportGenerator:
             return "# 周报\n\n暂无数据"
 
         total_effective = sum(a.effective_hours for a in daily_results)
-        total_deep = sum(a.deep_work_hours for a in daily_results)
         avg_focus = int(sum(a.focus_score for a in daily_results) / len(daily_results))
         avg_productivity = int(
             sum(a.productivity_score for a in daily_results) / len(daily_results)
@@ -294,7 +286,7 @@ class ReportGenerator:
         weekly_analysis = AnalysisResult(
             total_hours=sum(a.total_hours for a in daily_results),
             effective_hours=total_effective,
-            deep_work_hours=total_deep,
+            deep_work_hours=sum(a.deep_work_hours for a in daily_results),
             focus_score=avg_focus,
             switch_count=total_switches,
             activity_breakdown=dict(merged_breakdown),
@@ -308,7 +300,6 @@ class ReportGenerator:
 | 指标 | 数值 |
 |------|------|
 | 有效工作总时长 | {total_effective:.1f}h |
-| 深度工作总时长 | {total_deep:.1f}h |
 | 平均专注得分 | {avg_focus}/100 |
 | 平均生产力得分 | {avg_productivity}/100 |
 | 总任务切换 | {total_switches} 次 |
@@ -340,28 +331,27 @@ class ReportGenerator:
                 from aw_coach.ai.suggestions import generate_ai_suggestions
                 from aw_coach.storage import Storage
 
-                storage = Storage(self.config.db_path)
-                cost = CostController(self.config.cost, storage)
-                corrections = storage.get_corrections_last_30_days()
-                suggestions = generate_ai_suggestions(
-                    weekly_analysis,
-                    self.config,
-                    corrections=corrections,
-                    is_weekly=True,
-                    cost_controller=cost,
-                )
+                with Storage(self.config.db_path) as storage:
+                    cost = CostController(self.config.cost, storage)
+                    corrections = storage.get_corrections_last_30_days()
+                    suggestions = generate_ai_suggestions(
+                        weekly_analysis,
+                        self.config,
+                        corrections=corrections,
+                        is_weekly=True,
+                        cost_controller=cost,
+                    )
                 return "\n".join(f"- {suggestion}" for suggestion in suggestions)
             except Exception:
                 pass
 
         suggestions = []
-        avg_deep = sum(a.deep_work_hours for a in daily_results) / len(daily_results)
         avg_switches = sum(a.switch_count for a in daily_results) / len(daily_results)
 
-        if avg_deep < 1.0:
-            suggestions.append("本周平均深度工作不足 1h/天，尝试每天预留一段无打扰时间。")
         if avg_switches > 50:
-            suggestions.append(f"平均每天切换 {avg_switches:.0f} 次，考虑批量处理消息和邮件。")
+            suggestions.append(
+                f"平均每天切换 {avg_switches:.0f} 次，优先找出反复恢复上下文的任务。"
+            )
 
         focus_scores = [a.focus_score for a in daily_results]
         if max(focus_scores) - min(focus_scores) > 30:

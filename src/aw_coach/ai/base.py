@@ -8,6 +8,20 @@ from typing import List, Optional
 
 from aw_coach.collector import ActivitySlice
 
+LLM_ACTIVITY_TYPES = frozenset(
+    {
+        "programming",
+        "writing",
+        "meeting",
+        "research",
+        "design",
+        "entertainment",
+        "admin",
+        "social",
+        "unknown",
+    }
+)
+
 
 @dataclass
 class ClassificationResult:

@@ -4,9 +4,22 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+VERIFY_HOME="$(mktemp -d)"
+cleanup() {
+    rm -rf "$VERIFY_HOME" build dist src/*.egg-info
+}
+trap cleanup EXIT
+export HOME="$VERIFY_HOME"
+export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+
 python3 -m ruff check .
-PYTHONPATH=src python3 -m pytest tests/ -p no:anyio -q
-python3 -m build --wheel --no-isolation
+python3 -m mypy src/aw_coach --ignore-missing-imports
+# ResourceWarning raised from __del__ is wrapped by pytest as an unraisable warning,
+# so both categories must be fatal for the test gate to catch leaked resources.
+PYTHONPATH=src python3 -m pytest tests/ -q \
+    -W 'error::ResourceWarning' \
+    -W 'error::pytest.PytestUnraisableExceptionWarning'
+python3 -m build --wheel
 
 python3 - <<'PY'
 from pathlib import Path
@@ -30,5 +43,3 @@ for required in (
 
 print(f"Verified wheel package data: {wheels[-1].name}")
 PY
-
-rm -rf build dist src/*.egg-info

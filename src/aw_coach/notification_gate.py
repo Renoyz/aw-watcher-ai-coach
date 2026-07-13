@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
 from typing import Dict, Optional
@@ -135,3 +136,41 @@ class NotificationGate:
             "last_notify_by_type": dict(self.last_notify_by_type),
             "now": now,
         }
+
+    def to_json(self) -> str:
+        """Serialize mutable budget/cooldown state for daemon restarts."""
+        return json.dumps(
+            {
+                "notifications_today": self.notifications_today,
+                "last_notify_date": (
+                    self.last_notify_date.isoformat() if self.last_notify_date else None
+                ),
+                "last_notify_by_type": {
+                    kind: value.isoformat()
+                    for kind, value in self.last_notify_by_type.items()
+                },
+            },
+            ensure_ascii=False,
+        )
+
+    @classmethod
+    def from_json(cls, raw: str, config: Config) -> "NotificationGate":
+        """Restore mutable state while retaining the current configuration."""
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            raise ValueError("notification gate snapshot must be an object")
+        gate = cls.from_config(config)
+        gate.notifications_today = max(0, int(data.get("notifications_today") or 0))
+        raw_date = data.get("last_notify_date")
+        if raw_date:
+            gate.last_notify_date = date.fromisoformat(str(raw_date))
+        raw_events = data.get("last_notify_by_type")
+        if isinstance(raw_events, dict):
+            for kind, value in raw_events.items():
+                try:
+                    gate.last_notify_by_type[str(kind)] = _to_naive_local(
+                        datetime.fromisoformat(str(value))
+                    )
+                except (TypeError, ValueError):
+                    continue
+        return gate

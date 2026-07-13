@@ -42,7 +42,7 @@ class TestDailyReport:
     def test_contains_overview_table(self, generator, sample_analysis):
         report = generator.generate_daily(date(2026, 5, 30), sample_analysis)
         assert "5.2" in report or "5.20" in report  # effective hours
-        assert "2.25" in report or "2.2" in report  # deep work
+        assert "深度工作时长" not in report
         assert "72" in report  # focus score
         assert "23" in report  # switch count
         assert "任务切换" in report
@@ -53,7 +53,7 @@ class TestDailyReport:
         assert "programming" in report
         assert "meeting" in report
         assert "api" in report
-        assert "深度 1.5h" in report
+        assert "深度 1.5h" not in report
 
     def test_contains_energy_curve(self, generator, sample_analysis):
         report = generator.generate_daily(date(2026, 5, 30), sample_analysis)
@@ -83,9 +83,9 @@ class TestDailyReport:
             ],
         )
 
-        assert "## 额外观察" in report
+        assert "## 今日盲区与下一步" in report
         assert "主任务被切成多段" in report
-        assert "可以尝试" in report
+        assert "下一步" in report
 
 
 class TestStatusOutput:
@@ -110,7 +110,7 @@ class TestRuleSuggestions:
         suggestions = generate_rule_suggestions(analysis)
         assert any("切换" in s or "switch" in s.lower() for s in suggestions)
 
-    def test_low_deep_work_suggestion(self):
+    def test_low_deep_work_does_not_generate_generic_suggestion(self):
         analysis = AnalysisResult(
             total_hours=6.0, effective_hours=5.0, deep_work_hours=0.5,
             focus_score=60, switch_count=5,
@@ -118,7 +118,7 @@ class TestRuleSuggestions:
             hourly_scores=[(9, 70)],
         )
         suggestions = generate_rule_suggestions(analysis)
-        assert any("深度" in s or "deep" in s.lower() for s in suggestions)
+        assert not any("深度" in s or "deep" in s.lower() for s in suggestions)
 
     def test_high_entertainment_suggestion(self):
         analysis = AnalysisResult(

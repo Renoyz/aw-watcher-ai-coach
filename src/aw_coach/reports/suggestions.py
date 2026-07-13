@@ -11,10 +11,7 @@ def generate_rule_suggestions(analysis: AnalysisResult) -> List[str]:
     suggestions = []
 
     if analysis.switch_count > 20:
-        suggestions.append("今日任务切换较频繁，建议使用番茄工作法减少中断。")
-
-    if analysis.deep_work_hours < 1.0 and analysis.total_hours > 2.0:
-        suggestions.append("深度工作时长不足 1 小时，尝试划出一段无打扰时间。")
+        suggestions.append("今日切换较频繁，优先找出反复恢复上下文的任务或外部卡点。")
 
     entertainment = analysis.activity_breakdown.get("entertainment", 0)
     if entertainment > 2.0:

@@ -17,6 +17,13 @@ from enum import Enum, auto
 from typing import Optional
 
 
+def _to_aware_local(value: datetime) -> datetime:
+    """Return an aware local datetime, treating naive values as local wall time."""
+    if value.tzinfo is None:
+        return value.astimezone()
+    return value.astimezone()
+
+
 class AgentState(Enum):
     OBSERVING = auto()
     DETECTED = auto()
@@ -79,6 +86,8 @@ class CoachAgentStateMachine:
     ) -> None:
         if now is None:
             now = datetime.now(timezone.utc).astimezone()
+        else:
+            now = _to_aware_local(now)
 
         self.state = new_state
         self.entered_at = now
@@ -90,14 +99,20 @@ class CoachAgentStateMachine:
 
         if new_state is AgentState.AWAITING_FEEDBACK:
             self.feedback_timeout_until = now + timedelta(seconds=self.FEEDBACK_TIMEOUT_SEC)
+            self.cooldown_until = None
         elif new_state is AgentState.COOLDOWN:
             self.cooldown_until = now + timedelta(seconds=self.COOLDOWN_SEC)
+            self.feedback_timeout_until = None
+        elif new_state is AgentState.OBSERVING:
+            self.cooldown_until = None
             self.feedback_timeout_until = None
 
     def auto_advance(self, now: Optional[datetime] = None) -> AgentState:
         """Check timeouts and advance state if needed.  Returns the (possibly new) state."""
         if now is None:
             now = datetime.now(timezone.utc).astimezone()
+        else:
+            now = _to_aware_local(now)
 
         if self.state is AgentState.AWAITING_FEEDBACK:
             if self.feedback_timeout_until and now >= self.feedback_timeout_until:
@@ -113,9 +128,14 @@ class CoachAgentStateMachine:
     # Guards
     # ------------------------------------------------------------------ #
 
-    def may_notify(self, signal_type: Optional[str] = None) -> bool:
+    def may_notify(
+        self,
+        signal_type: Optional[str] = None,
+        *,
+        now: Optional[datetime] = None,
+    ) -> bool:
         """Return True if the agent is allowed to send a notification *right now*."""
-        self.auto_advance()
+        self.auto_advance(now)
 
         if self.state in (AgentState.AWAITING_FEEDBACK, AgentState.ACTING):
             return False
@@ -136,11 +156,18 @@ class CoachAgentStateMachine:
         """Logging is always allowed."""
         return True
 
-    def may_inbox(self, signal_type: Optional[str] = None) -> bool:
+    def may_inbox(
+        self,
+        signal_type: Optional[str] = None,
+        *,
+        now: Optional[datetime] = None,
+    ) -> bool:
         """Return True if the agent may queue an inbox item."""
-        self.auto_advance()
+        self.auto_advance(now)
         if self.state in (AgentState.AWAITING_FEEDBACK, AgentState.ACTING):
             return False
+        if self.state is AgentState.COOLDOWN:
+            return signal_type is None or signal_type != self.last_signal_type
         return True
 
     # ------------------------------------------------------------------ #
@@ -181,7 +208,7 @@ class CoachAgentStateMachine:
     def from_snapshot(cls, snap: StateMachineSnapshot) -> "CoachAgentStateMachine":
         sm = cls()
         sm.state = AgentState[snap.state]
-        sm.entered_at = datetime.fromisoformat(snap.entered_at)
+        sm.entered_at = _to_aware_local(datetime.fromisoformat(snap.entered_at))
         sm.last_signal_type = snap.last_signal_type
         sm.last_action = snap.last_action
         sm.notifications_today = snap.notifications_today
@@ -189,10 +216,12 @@ class CoachAgentStateMachine:
             datetime.fromisoformat(snap.notify_date).date() if snap.notify_date else None
         )
         sm.cooldown_until = (
-            datetime.fromisoformat(snap.cooldown_until) if snap.cooldown_until else None
+            _to_aware_local(datetime.fromisoformat(snap.cooldown_until))
+            if snap.cooldown_until
+            else None
         )
         sm.feedback_timeout_until = (
-            datetime.fromisoformat(snap.feedback_timeout_until)
+            _to_aware_local(datetime.fromisoformat(snap.feedback_timeout_until))
             if snap.feedback_timeout_until
             else None
         )

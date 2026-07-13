@@ -54,6 +54,56 @@ def test_fragmented_main_task_insight(tmp_path):
     insights = generate_daily_insights(date(2026, 6, 23), storage)
 
     assert any(item.kind == "fragmented_main_task" for item in insights)
+    assert any("恢复成本" in item.title for item in insights)
+
+
+def test_misleading_deep_work_gap_becomes_blind_spot(tmp_path):
+    storage = Storage(tmp_path / "coach.db")
+    start = datetime(2026, 6, 23, 9, 0)
+    for idx in range(8):
+        _save_session(
+            storage,
+            task_id=f"aw-coach:task-{idx % 3}",
+            label=f"task-{idx % 3}",
+            started_at=start + timedelta(minutes=idx * 25),
+            ended_at=start + timedelta(minutes=idx * 25 + 18),
+            accumulated_sec=1080,
+        )
+
+    insights = generate_daily_insights(
+        date(2026, 6, 23),
+        storage,
+        _analysis(effective_hours=4.0, deep_work_hours=0.0),
+    )
+
+    assert any(item.kind == "misleading_deep_work_gap" for item in insights)
+    item = next(item for item in insights if item.kind == "misleading_deep_work_gap")
+    assert "没有推进" in item.title
+    assert item.evidence
+
+
+def test_external_state_blind_spot(tmp_path):
+    storage = Storage(tmp_path / "coach.db")
+    _save_session(
+        storage,
+        task_id="github:actions",
+        label="GitHub Actions runner billing",
+        intent="debug",
+        accumulated_sec=2400,
+    )
+    _save_session(
+        storage,
+        task_id="ci:pytest",
+        label="pytest and ruff CI failure",
+        intent="test",
+        started_at=datetime(2026, 6, 23, 10, 0),
+        ended_at=datetime(2026, 6, 23, 10, 30),
+        accumulated_sec=1800,
+    )
+
+    insights = generate_daily_insights(date(2026, 6, 23), storage)
+
+    assert any(item.kind == "external_state_blind_spot" for item in insights)
 
 
 def test_recovery_cost_insight(tmp_path):
@@ -147,3 +197,26 @@ def test_ignored_prompt_insight(tmp_path):
 
 def test_render_daily_insights_omits_empty_section():
     assert render_daily_insights([]) == ""
+
+
+def test_render_daily_insights_uses_diagnostic_shape():
+    rendered = render_daily_insights([
+        {
+            "date": "2026-06-23",
+            "kind": "misleading_deep_work_gap",
+            "title": "不要把今天误判成没有推进",
+            "body": "有效工作不低，但无打断深潜很低。",
+            "evidence": [{
+                "effective_hours": 4.0,
+                "deep_hours": 0.0,
+                "top5_share": 0.9,
+                "sessions_per_hour": 8.0,
+            }],
+            "suggestion": "先看主任务是否形成闭环。",
+        }
+    ])
+
+    assert "## 今日盲区与下一步" in rendered
+    assert "观察：" in rendered
+    assert "证据：" in rendered
+    assert "下一步：" in rendered

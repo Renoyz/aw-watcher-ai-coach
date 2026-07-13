@@ -12,14 +12,13 @@ ActivityWatch AI Coach 是一个本地优先的 ActivityWatch 工作教练：规
 - 支持可选后台 daemon 和交互式 Web 仪表盘。
 - 跟踪语义上下文、进程上下文、Git 上下文、任务信号和可选截图。
 - 通过 inbox 与 policy gate 提供主动辅助。
-- 支持 Windows Task Scheduler / Run key 自启动诊断。
 
 ## 环境要求
 
 - Python 3.9 或更新版本。
 - 本地已运行 ActivityWatch（`aw-server`、`aw-watcher-window`、`aw-watcher-afk`）。
 - 可选：OpenAI 兼容 API key，用于 hybrid 或 LLM 功能。
-- Windows 下可选：Git 和 PowerShell，用于 service/autostart 工作流。
+- Windows 下可选：Git 和 PowerShell，用于上下文采集和通知。
 
 ## 开发安装
 
@@ -78,16 +77,8 @@ aw-coach-daemon
 PYTHONPATH=src .venv/bin/python -m aw_coach.daemon
 ```
 
-Windows 自启动：
-
-```powershell
-aw-coach service install
-aw-coach service start
-aw-coach service status
-aw-coach service logs --lines 50
-```
-
-安装器会先尝试 Windows Task Scheduler。如果普通用户权限无法注册计划任务，会回退到当前用户的 Run key。
+当前没有内置的 `aw-coach service` 命令。Windows 用户可直接运行
+`aw-coach-daemon`，或自行配置 Task Scheduler。
 
 ## 配置
 
@@ -154,20 +145,23 @@ enabled = false    # 默认关闭，保护隐私
 | --- | --- |
 | `aw-coach inbox list/dismiss/accept` | 主动辅助收件箱 |
 | `aw-coach insights DATE [--rebuild --json]` | 日终后台额外观察 |
-| `aw-coach task list/timeline/explain/rebuild/confirm/set/review` | 任务时间轴、回放与校准 |
+| `aw-coach task list/timeline/explain/rebuild/confirm/set/clear/review` | 任务时间轴、回放与校准 |
 | `aw-coach debug-day DATE` | 原始切片、规则和任务会话的回放诊断 |
 | `aw-coach serve` | 交互式 Web 仪表盘 |
 | `aw-coach cost` | LLM 成本统计 |
 | `aw-coach health` | daemon、推送与调度健康概览 |
 | `aw-coach config show/set/path` | 配置管理 |
-| `aw-coach service status/logs` | Windows 服务诊断 |
 
 ## 隐私说明
 
 这个工具优先使用本地数据，但仍然会处理敏感的本机活动元数据。
 
 - ActivityWatch 事件数据保留在本地 ActivityWatch 数据库中。
-- AI 调用由配置中的后端决定。
+- AI 调用由配置中的后端决定。配置 API key 后，hybrid 可能发送不敏感的低置信度活动元数据；rule-only 始终留在本地。
+- 本地报告服务使用一次性引导地址和仅限 localhost 的会话 Cookie。
+- 教练本地状态保存在 `~/.local/share/activitywatch/aw-watcher-ai-coach/`，权限仅限当前用户。
+  数据库 schema 升级前，会在同目录生成带时间戳的 `aw-coach.db.bak-vN-*` 一致性备份。
+- 旧 AI 队列中已处理记录会清理，未处理记录保留 7 天，语义状态快照保留 30 天，投递日志保留 90 天；持久化 OCR 文本会被脱敏清除。
 - 上下文采集只保存本地 cwd、Git repo/branch 和命令摘要，不读取文件内容。
 - 截图分析是可选功能，默认关闭。
 - 内置规则可以把敏感上下文标记为 `skip_screenshot`。
@@ -176,8 +170,7 @@ enabled = false    # 默认关闭，保护隐私
 ## 开发检查
 
 ```bash
-python -m ruff check .
-PYTHONPATH=src python -m pytest tests/ -p no:anyio -q
+./scripts/verify.sh
 ```
 
 ## GitHub 工作流

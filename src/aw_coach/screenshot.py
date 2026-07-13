@@ -27,7 +27,7 @@ import os
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Set, Tuple
+from typing import TYPE_CHECKING, List, Optional, Set, Tuple, cast
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -149,6 +149,12 @@ def _resize_for_comparison(
     return image.convert("L").resize(size)
 
 
+def _flattened_pixels(image: "Image.Image") -> List[int]:
+    """Read pixels without Pillow 14's deprecated ``getdata`` path."""
+    getter = getattr(image, "get_flattened_data", None)
+    return cast(List[int], list(getter() if getter is not None else image.getdata()))
+
+
 def compute_diff_ratio(
     current: "Image.Image",
     previous: "Image.Image",
@@ -161,8 +167,8 @@ def compute_diff_ratio(
         cur_small = _resize_for_comparison(current)
         prev_small = _resize_for_comparison(previous)
 
-        cur_pixels = list(cur_small.getdata())
-        prev_pixels = list(prev_small.getdata())
+        cur_pixels = _flattened_pixels(cur_small)
+        prev_pixels = _flattened_pixels(prev_small)
 
         if len(cur_pixels) != len(prev_pixels):
             return 1.0
@@ -193,7 +199,7 @@ def compute_brightness(image: "Image.Image") -> float:
     """Compute average brightness (0.0 = black, 1.0 = white)."""
     try:
         gray = image.convert("L")
-        pixels = list(gray.getdata())
+        pixels = _flattened_pixels(gray)
         return sum(pixels) / (255.0 * len(pixels)) if pixels else 0.5
     except Exception:
         return 0.5
@@ -239,8 +245,10 @@ def extract_text(image: "Image.Image") -> Optional[str]:
             ratio = max_dim / max(w, h)
             image = image.resize((int(w * ratio), int(h * ratio)))
 
-        text = pytesseract.image_to_string(image, lang="chi_sim+eng")
-        text = text.strip()
+        extracted = pytesseract.image_to_string(image, lang="chi_sim+eng")
+        if not isinstance(extracted, str):
+            return None
+        text = extracted.strip()
         if len(text) < MIN_OCR_LENGTH:
             return None
         return text[:MAX_OCR_LENGTH]

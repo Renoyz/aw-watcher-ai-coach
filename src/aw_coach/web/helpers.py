@@ -6,6 +6,17 @@ import html as html_lib
 import json
 from datetime import timedelta
 
+EDITABLE_ACTIVITY_TYPES = (
+    "programming",
+    "writing",
+    "meeting",
+    "research",
+    "design",
+    "entertainment",
+    "admin",
+    "social",
+)
+
 
 def safe_json(value) -> str:
     return (
@@ -148,24 +159,64 @@ def render_slice_timeline(items, interactive: bool = False) -> str:
         app = html_lib.escape(str(item["app"] or "unknown"), quote=True)
         activity = html_lib.escape(str(item["activity"]), quote=True)
         confidence = float(item["confidence"])
-        click_hint = " timeline-clickable" if interactive else ""
         color = activity_color(str(item["activity"]))
-        attrs = (
-            f' data-slice-id="{html_lib.escape(item["id"], quote=True)}"'
-            f' data-activity="{activity}"'
-        )
+        correction_control = ""
+        if interactive:
+            options = []
+            for value in EDITABLE_ACTIVITY_TYPES:
+                selected = " selected" if value == item["activity"] else ""
+                options.append(f'<option value="{value}"{selected}>{value}</option>')
+            correction_control = (
+                '<label class="correction-control">'
+                '<span class="sr-only">修正此时间段的活动分类</span>'
+                '<select class="correction-select timeline-clickable" '
+                f'data-slice-id="{html_lib.escape(item["id"], quote=True)}" '
+                f'data-activity="{activity}" '
+                f'aria-label="修正 {app} {title} 的活动分类">'
+                + "".join(options)
+                + "</select></label>"
+            )
         html_items.append(
-            f"""<div class="timeline-item{click_hint}" style="border-left-color:{color}"{attrs}>
+            f"""<div class="timeline-item" style="border-left-color:{color}">
   <div class="timeline-time">{item["start"]}-{item["end"]}</div>
   <div class="timeline-content">
     <div class="timeline-activity">{activity} <span class="confidence">{confidence:.2f}</span></div>
     <div class="timeline-apps">{app}</div>
     <div class="timeline-titles">{title}</div>
     <div class="timeline-duration">{item["duration"]:.2f}h</div>
+    {correction_control}
   </div>
 </div>"""
         )
     return "\n".join(html_items)
+
+
+def render_activity_breakdown(breakdown) -> str:
+    """Render a self-contained, script-free activity distribution chart."""
+    if not breakdown:
+        return '<p class="empty">暂无活动分布数据</p>'
+    total = sum(max(0.0, float(value)) for value in breakdown.values())
+    if total <= 0:
+        return '<p class="empty">暂无活动分布数据</p>'
+
+    rows = []
+    for activity, hours in sorted(
+        breakdown.items(), key=lambda item: float(item[1]), reverse=True
+    ):
+        safe_activity = html_lib.escape(str(activity), quote=True)
+        safe_hours = max(0.0, float(hours))
+        percent = safe_hours / total * 100
+        color = activity_color(str(activity))
+        rows.append(
+            '<div class="breakdown-row">'
+            f'<div class="breakdown-label"><span>{safe_activity}</span>'
+            f'<span>{safe_hours:.2f}h · {percent:.0f}%</span></div>'
+            '<div class="breakdown-track" role="img" '
+            f'aria-label="{safe_activity} {safe_hours:.2f} 小时，占 {percent:.0f}%">'
+            f'<span style="width:{percent:.2f}%;background:{color}"></span>'
+            "</div></div>"
+        )
+    return "".join(rows)
 
 
 def render_death_loops(loops) -> str:

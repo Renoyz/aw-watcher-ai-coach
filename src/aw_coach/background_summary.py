@@ -30,6 +30,51 @@ def should_silent_summary(
     return True
 
 
+def build_period_diagnostic(
+    analysis: AnalysisResult,
+    task_sessions: Optional[List[TaskSession]] = None,
+) -> str:
+    """Return one high-signal diagnosis for the current summary window."""
+    if analysis.death_loops:
+        return (
+            f"本时段检测到 {len(analysis.death_loops)} 个切换循环，"
+            "优先确认是不是被同一个问题反复拉回。"
+        )
+
+    breakdown = analysis.activity_breakdown or {}
+    research_ai = float(breakdown.get("research", 0.0) + breakdown.get("ai_assisted", 0.0))
+    build = float(breakdown.get("programming", 0.0) + breakdown.get("terminal", 0.0))
+    if research_ai >= 0.4 and research_ai > build * 1.5:
+        return (
+            "本时段主要在积累上下文或求助 AI。"
+            "如果还没有验证命令或最小改动，下一步先固定问题边界。"
+        )
+
+    task_switches = int(getattr(analysis, "task_switch_count", 0) or 0)
+    switch_count = int(getattr(analysis, "switch_count", 0) or 0)
+    effective_hours = float(getattr(analysis, "effective_hours", 0.0) or 0.0)
+    if effective_hours > 0:
+        switch_rate = (task_switches or switch_count) / effective_hours
+        if switch_rate >= 5:
+            return (
+                "本时段有效工作不低，但上下文切换偏密。"
+                "下一步只保留一个主问题，先做可验证的小闭环。"
+            )
+
+    if task_sessions:
+        top = max(task_sessions, key=lambda session: session.accumulated_sec)
+        if top.accumulated_sec >= 30 * 60:
+            return (
+                f"本时段主线是 `{top.label}`，已经有连续推进。"
+                "下一步记录当前结论，避免之后恢复成本变高。"
+            )
+
+    if breakdown:
+        top_activity = max(breakdown, key=lambda activity: breakdown[activity])
+        return f"本时段主要是 {top_activity}，没有明显异常；继续按当前主线推进。"
+    return "本时段数据不足，先不做效率判断。"
+
+
 def build_background_summary_prompt(
     analysis: AnalysisResult,
     semantic_state: Optional[dict] = None,
@@ -71,6 +116,8 @@ def build_background_summary_prompt(
         if parts:
             task_lines = "今日任务会话:\n" + "\n".join(parts)
 
+    period_diagnostic = build_period_diagnostic(analysis, task_sessions)
+
     corrections_text = "无"
     if corrections:
         corrections_text = "\n".join(
@@ -84,12 +131,12 @@ def build_background_summary_prompt(
 今日数据：
 - 总工作时长: {analysis.total_hours:.1f}h
 - 有效工作时长: {analysis.effective_hours:.1f}h
-- 深度工作时长: {analysis.deep_work_hours:.1f}h
 - 专注得分: {analysis.focus_score}/100
 - 生产力得分: {analysis.productivity_score}/100
 - 任务切换次数: {analysis.switch_count}
 - 活动分布: {breakdown_text or '无数据'}
 - 小时级专注度: {hourly_text or '无数据'}
+- 时段判断特征: {period_diagnostic}
 {mode_line}
 {insight_line}
 {task_lines}
@@ -99,8 +146,9 @@ def build_background_summary_prompt(
 
 注意：
 1. 12:30-14:00 与 18:00-19:00 是固定休息时间，不要视为低效问题。
-2. 先总结主模式，再指出一个最值得改进的点，最后给出下一步动作。
-3. 控制在 120-180 字，不要输出 JSON，不要使用 Markdown 标题。"""
+2. 只给一个主判断：本时段主模式、是否需要调整、下一步动作。
+3. 不要因为切换多就默认建议番茄钟；必须结合证据说明。
+4. 控制在 80-140 字，不要输出 JSON，不要使用 Markdown 标题。"""
 
 
 def generate_background_summary(

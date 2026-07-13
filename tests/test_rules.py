@@ -6,6 +6,7 @@ import pytest
 
 import aw_coach
 from aw_coach.rules.engine import RuleEngine, RuleResult
+from aw_coach.rules.loader import load_rules_from_dirs
 
 
 @pytest.fixture
@@ -18,6 +19,35 @@ def test_builtin_rules_are_package_data():
     builtin_dir = resources.files(aw_coach).joinpath("rules", "builtin")
     assert builtin_dir.joinpath("global.yml").is_file()
     assert builtin_dir.joinpath("cn.yml").is_file()
+
+
+def test_later_user_directory_overrides_builtin_default(tmp_path):
+    builtin = tmp_path / "builtin"
+    user = tmp_path / "user"
+    builtin.mkdir()
+    user.mkdir()
+    (builtin / "global.yml").write_text(
+        "rules:\n"
+        "  - name: browser\n"
+        "    match_apps: [chrome]\n"
+        "    default_type: research\n"
+        "    confidence: 0.5\n",
+        encoding="utf-8",
+    )
+    (user / "user.yml").write_text(
+        "rules:\n"
+        "  - name: user_chrome\n"
+        "    match_apps: [chrome]\n"
+        "    default_type: writing\n"
+        "    confidence: 0.95\n",
+        encoding="utf-8",
+    )
+
+    engine = RuleEngine(load_rules_from_dirs([builtin, user]))
+
+    result = engine.classify("chrome", "document", None)
+    assert result.activity_type == "writing"
+    assert result.confidence == 0.95
 
 
 class TestAppExactMatch:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 from aw_coach.collector import ActivitySlice
 from aw_coach.config import TasksConfig
@@ -52,6 +52,62 @@ class TestTaskSignals:
             activity_type="research",
         )
         assert task.task_id == "github:repo#42"
+
+    def test_github_and_gitlab_list_pages_are_not_issue_tasks(self):
+        ext = TaskSignalExtractor(TasksConfig())
+
+        github = ext.extract(
+            app="Chrome",
+            title="Issues",
+            url="https://github.com/org/repo/issues",
+            likely_mode="researching",
+            activity_type="research",
+        )
+        gitlab = ext.extract(
+            app="Chrome",
+            title="Merge requests",
+            url="https://gitlab.com/org/repo/-/merge_requests",
+            likely_mode="reviewing",
+            activity_type="research",
+        )
+
+        assert github.task_id == "unknown:research"
+        assert gitlab.task_id == "unknown:research"
+
+    def test_gitlab_canonical_issue_url(self):
+        ext = TaskSignalExtractor(TasksConfig())
+
+        task = ext.extract(
+            app="Chrome",
+            title="Issue 42",
+            url="https://gitlab.com/org/repo/-/issues/42",
+            likely_mode="researching",
+            activity_type="research",
+        )
+
+        assert task.task_id == "gitlab:repo#42"
+
+    def test_expired_user_task_override_is_ignored(self):
+        yesterday = (date.today() - timedelta(days=1)).isoformat()
+        ext = TaskSignalExtractor(
+            TasksConfig(
+                user_task_id="user:old",
+                user_task_label="Old override",
+                user_task_date=yesterday,
+            )
+        )
+
+        task = ext.extract(
+            app="Code",
+            title="main.py - aw-coach",
+            url=None,
+            likely_mode="coding",
+            activity_type="programming",
+            project="aw-coach",
+            filename="main.py",
+        )
+
+        assert task.task_id != "user:old"
 
     def test_ssh_remote_task_signal(self, monkeypatch):
         monkeypatch.setattr(
@@ -230,3 +286,75 @@ class TestTaskTracker:
 
         assert session.started_at == start
         assert session.accumulated_sec == 240
+
+    def test_focused_signal_is_not_a_blocker(self):
+        from aw_coach.task_models import WorkTask
+
+        tracker = TaskSessionTracker()
+        start = datetime(2026, 6, 11, 10, 0)
+        task = WorkTask("aw-coach:main.py", "main.py", "aw-coach", "implement", 0.7)
+
+        session = tracker.update(
+            task,
+            _state(detected_signal="focused", risk_level="normal"),
+            start,
+        )
+
+        assert session.blockers == []
+
+    def test_tracker_handles_aware_restore_and_naive_live_time(self):
+        from aw_coach.task_models import TaskSession, WorkTask
+
+        naive_now = datetime(2026, 6, 11, 10, 4)
+        aware_last_update = (naive_now - timedelta(minutes=1)).astimezone(timezone.utc)
+        start = aware_last_update - timedelta(minutes=3)
+        active = TaskSession(
+            task_id="aw-coach:main.py",
+            label="main.py",
+            project="aw-coach",
+            intent="implement",
+            started_at=start,
+            accumulated_sec=180,
+            confidence=0.7,
+        )
+        tracker = TaskSessionTracker.from_active_session(
+            active,
+            last_update=aware_last_update,
+        )
+        task = WorkTask("aw-coach:main.py", "main.py", "aw-coach", "implement", 0.7)
+
+        session = tracker.update(
+            task,
+            _state(),
+            naive_now,
+        )
+
+        assert session.accumulated_sec == 240
+
+    def test_tracker_splits_same_task_at_local_midnight(self):
+        from aw_coach.task_models import WorkTask
+
+        tracker = TaskSessionTracker()
+        task = WorkTask("aw-coach:main.py", "main.py", "aw-coach", "implement", 0.7)
+        before_midnight = datetime(2026, 6, 11, 23, 59)
+        after_midnight = datetime(2026, 6, 12, 0, 1)
+
+        tracker.update(task, _state(), before_midnight)
+        current = tracker.update(task, _state(), after_midnight)
+
+        completed = tracker.completed_sessions
+        assert len(completed) == 1
+        assert completed[0].ended_at == datetime(2026, 6, 12, 0, 0)
+        assert completed[0].local_date == "2026-06-11"
+        assert current.started_at == datetime(2026, 6, 12, 0, 0)
+        assert current.local_date == "2026-06-12"
+        assert current.last_observed_at == after_midnight
+        assert current.accumulated_sec == 60
+
+        tracker.flush(datetime(2026, 6, 12, 0, 2))
+
+        assert len(tracker.completed_sessions) == 2
+        assert [session.local_date for session in tracker.completed_sessions] == [
+            "2026-06-11",
+            "2026-06-12",
+        ]

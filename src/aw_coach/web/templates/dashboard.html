@@ -1,10 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AI Coach - {{ target_date }}</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 <style>
 :root {
   --bg: #f7f8fb;
@@ -162,12 +161,6 @@ h1 {
   border-left: 4px solid var(--primary);
   border-radius: 8px;
 }
-.timeline-clickable {
-  cursor: pointer;
-}
-.timeline-clickable:hover {
-  border-color: var(--primary);
-}
 .timeline-time {
   width: 96px;
   flex-shrink: 0;
@@ -205,6 +198,54 @@ h1 {
   font-size: 0.9rem;
 }
 .correction-status.error { color: var(--danger); }
+.correction-control {
+  display: inline-block;
+  margin-top: 8px;
+}
+.correction-select {
+  min-height: 36px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  padding: 5px 28px 5px 8px;
+}
+.correction-select:focus-visible, .summary-button:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--primary) 35%, transparent);
+  outline-offset: 2px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.breakdown-row { margin: 12px 0; }
+.breakdown-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+.breakdown-track {
+  height: 12px;
+  margin-top: 5px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--border);
+}
+.breakdown-track span {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: inherit;
+}
 </style>
 </head>
 <body>
@@ -216,7 +257,7 @@ h1 {
 
   <section class="cards">
     <div class="card"><div class="value">{{ effective_hours }}h</div><div class="label">有效工作</div></div>
-    <div class="card"><div class="value">{{ deep_work_hours }}h</div><div class="label">深度工作</div></div>
+    <div class="card" title="连续工作链，允许配置范围内的短暂 AFK 或未知活动空档"><div class="value">{{ continuous_focus_hours }}h</div><div class="label">连续专注</div></div>
     <div class="card"><div class="value">{{ focus_score }}</div><div class="label">专注得分</div></div>
     <div class="card"><div class="value">{{ productivity_score }}</div><div class="label">生产力得分</div></div>
     <div class="card danger"><div class="value">{{ switch_count }}</div><div class="label">任务切换</div></div>
@@ -224,7 +265,10 @@ h1 {
   </section>
 
   <section class="charts">
-    <div class="chart-box"><canvas id="pieChart"></canvas></div>
+    <div class="chart-box" aria-label="活动时间分布">
+      <p class="summary-title">时间分布</p>
+      {{ breakdown_html }}
+    </div>
     <div class="chart-box summary-panel">
       <div>
         <p class="summary-title">AI 总结</p>
@@ -232,7 +276,7 @@ h1 {
       </div>
       <div class="summary-actions">
         <button id="ai-summary-button" class="summary-button" type="button" {{ ai_summary_disabled }}>生成总结</button>
-        <span id="ai-summary-status" class="summary-status"></span>
+        <span id="ai-summary-status" class="summary-status" role="status" aria-live="polite"></span>
       </div>
       <div id="ai-summary-output" class="summary-output">{{ ai_summary_placeholder }}</div>
     </div>
@@ -255,23 +299,6 @@ h1 {
   </section>
 </main>
 
-<script>
-new Chart(document.getElementById("pieChart"), {
-  type: "doughnut",
-  data: {
-    labels: {{ labels_json }},
-    datasets: [{
-      data: {{ values_json }},
-      backgroundColor: ["#2563eb", "#d97706", "#059669", "#7c3aed", "#dc2626", "#64748b"],
-      borderWidth: 0
-    }]
-  },
-  options: {
-    responsive: true,
-    plugins: { title: { display: true, text: "时间分布" }, legend: { position: "bottom" } }
-  }
-});
-</script>
-<script>{{ interactive_script }}</script>
+{{ interactive_script_tag }}
 </body>
 </html>

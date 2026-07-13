@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import json
 from concurrent.futures import Future
 from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import Optional
 
 from aw_coach.analyzer import AnalysisResult
-from aw_coach.background_summary import build_background_summary_prompt, should_silent_summary
+from aw_coach.background_summary import (
+    build_background_summary_prompt,
+    build_period_diagnostic,
+    should_silent_summary,
+)
 from aw_coach.config import (
     Config,
     ContextCaptureConfig,
@@ -17,9 +22,15 @@ from aw_coach.config import (
     ReportConfig,
     TasksConfig,
 )
+from aw_coach.cron_runner import CronRunner
+from aw_coach.daily_insights import SOURCE_VERSION, DailyInsight
+from aw_coach.detectors import AgentSignal
 from aw_coach.notification_gate import NotificationGate
+from aw_coach.policy import ActionDecision
 from aw_coach.scheduler import CoachScheduler
+from aw_coach.state import AgentState, CoachAgentStateMachine
 from aw_coach.storage import Storage
+from aw_coach.task_fusion import TaskFusionEngine
 from aw_coach.task_models import WorkTask
 from aw_coach.task_tracker import TaskSessionTracker
 
@@ -77,6 +88,31 @@ class TestBackgroundSummary:
         )
         assert "main.py" in prompt
         assert "任务会话" in prompt
+        assert "时段判断特征" in prompt
+        assert "深度工作时长" not in prompt
+
+    def test_period_diagnostic_prioritizes_context_accumulation(self):
+        diagnostic = build_period_diagnostic(
+            _analysis(
+                effective_hours=1.0,
+                activity_breakdown={"research": 0.7, "programming": 0.2},
+            )
+        )
+
+        assert "积累上下文" in diagnostic
+        assert "问题边界" in diagnostic
+
+    def test_period_diagnostic_handles_fragmented_progress(self):
+        diagnostic = build_period_diagnostic(
+            _analysis(
+                effective_hours=1.0,
+                switch_count=8,
+                activity_breakdown={"programming": 1.0},
+            )
+        )
+
+        assert "上下文切换" in diagnostic
+        assert "小闭环" in diagnostic
 
     def test_fallback_summary_keeps_notification_preference(self):
         scheduler = CoachScheduler.__new__(CoachScheduler)
@@ -357,6 +393,280 @@ class TestBackgroundSummary:
         assert restored.current_session is not None
         assert restored.current_session.task_id == "aw-coach:main"
         assert restored.current_session.started_at == start
+
+    def test_inbox_policy_uses_explicit_state_transitions(self, tmp_path):
+        scheduler = _scheduler_for_delivery(tmp_path)
+        scheduler._state_machine = CoachAgentStateMachine()
+        transitions = []
+        original_transition = scheduler._state_machine.transition_to
+
+        def tracked_transition(new_state, *args, **kwargs):
+            transitions.append(new_state)
+            return original_transition(new_state, *args, **kwargs)
+
+        scheduler._state_machine.transition_to = tracked_transition
+        scheduler._deliver_message = lambda **kwargs: {
+            "notified": False,
+            "inbox": True,
+        }
+        now = datetime(2026, 6, 17, 10, 0)
+        signal = AgentSignal("search_loop", severity=0.6, evidence="loop")
+
+        scheduler._apply_policy_decision(
+            ActionDecision("inbox", "medium", "loop"),
+            signal,
+            now,
+            task_id="aw-coach:main",
+        )
+
+        assert transitions == [
+            AgentState.DETECTED,
+            AgentState.DECIDING,
+            AgentState.ACTING,
+            AgentState.COOLDOWN,
+        ]
+
+    def test_inbox_signal_is_deduplicated_across_restart(self, tmp_path):
+        now = datetime(2026, 6, 17, 10, 0)
+        signal = AgentSignal("search_loop", severity=0.6, evidence="loop")
+        decision = ActionDecision("inbox", "medium", "loop")
+        scheduler = _scheduler_for_delivery(tmp_path)
+        scheduler._state_machine = CoachAgentStateMachine()
+
+        scheduler._apply_policy_decision(
+            decision,
+            signal,
+            now,
+            task_id="aw-coach:main",
+        )
+        assert len(scheduler.storage.get_inbox_items()) == 1
+        scheduler.storage.close()
+
+        restarted = _scheduler_for_delivery(tmp_path)
+        restarted._state_machine = None
+        restarted._apply_policy_decision(
+            decision,
+            signal,
+            now + timedelta(minutes=1),
+            task_id="aw-coach:main",
+        )
+
+        assert len(restarted.storage.get_inbox_items()) == 1
+
+    def test_task_switch_persists_completed_session_immediately(self, tmp_path):
+        scheduler = CoachScheduler.__new__(CoachScheduler)
+        scheduler.config = SimpleNamespace(
+            tasks=TasksConfig(enabled=True),
+            db_path=tmp_path / "coach.db",
+        )
+        scheduler._storage = Storage(scheduler.config.db_path)
+        tracker = TaskSessionTracker()
+        state = SimpleNamespace(
+            likely_mode="coding",
+            detected_signal=None,
+            risk_level="normal",
+        )
+        start = datetime(2026, 6, 17, 10, 0)
+        first = WorkTask("aw-coach:first", "first", "aw-coach", "implement", 0.8)
+        second = WorkTask("aw-coach:second", "second", "aw-coach", "implement", 0.8)
+        tracker.update(first, state, start)
+        scheduler._task_tracker = tracker
+        scheduler._persist_current_task_session()
+
+        tracker.update(second, state, start + timedelta(minutes=5))
+        scheduler._persist_completed_sessions()
+        scheduler._persist_current_task_session()
+
+        rows = scheduler.storage.get_task_timeline(start.date().isoformat())
+        first_row = next(row for row in rows if row["task_id"] == first.task_id)
+        active = scheduler.storage.get_active_task_session()
+        assert first_row["ended_at"] is not None
+        assert first_row["outcome"] != "in_progress"
+        assert active is not None
+        assert active["task_id"] == second.task_id
+
+    def test_cron_last_run_restores_across_restart(self, tmp_path):
+        job_config = SimpleNamespace(
+            template="work_progress",
+            schedule="every 4h",
+            delivery="inbox",
+        )
+        now = datetime(2026, 6, 17, 10, 0)
+        scheduler = _scheduler_for_delivery(tmp_path)
+        scheduler._cron_runner = CronRunner.from_config([job_config])
+        scheduler._cron_state_restored = True
+        scheduler._mark_cron_run(scheduler._cron_runner.jobs[0], now)
+        scheduler.storage.close()
+
+        restarted = _scheduler_for_delivery(tmp_path)
+        restarted._cron_runner = CronRunner.from_config([job_config])
+        restarted._cron_state_restored = False
+        restarted._restore_cron_runs()
+
+        assert restarted._cron_runner.due_jobs(now + timedelta(hours=1)) == []
+        assert len(restarted._cron_runner.due_jobs(now + timedelta(hours=4))) == 1
+
+    def test_stale_daily_insights_are_rebuilt(self, tmp_path, monkeypatch):
+        scheduler = _scheduler_for_delivery(tmp_path)
+        day = "2026-06-17"
+        scheduler.storage.save_daily_insights(
+            day,
+            [
+                {
+                    "kind": "old",
+                    "title": "stale",
+                    "body": "stale",
+                    "source_version": SOURCE_VERSION - 1,
+                }
+            ],
+        )
+        generated = DailyInsight(
+            date=day,
+            kind="fresh",
+            title="fresh",
+            body="fresh",
+        )
+        monkeypatch.setattr(
+            "aw_coach.daily_insights.generate_daily_insights",
+            lambda report_date, storage, analysis: [generated],
+        )
+
+        rows = scheduler._get_or_generate_daily_insights(
+            datetime.fromisoformat(day).date(),
+            _analysis(),
+        )
+
+        assert [row["kind"] for row in rows] == ["fresh"]
+        assert rows[0]["source_version"] == SOURCE_VERSION
+
+    def test_message_delivery_is_idempotent_within_same_tick(self, tmp_path):
+        scheduler = _scheduler_for_delivery(tmp_path)
+        now = datetime(2026, 6, 17, 10, 0)
+
+        for _ in range(2):
+            scheduler._deliver_message(
+                kind="search_loop",
+                title="AI Coach · search_loop",
+                body="loop",
+                severity=0.6,
+                reason="medium",
+                now=now,
+                delivery="inbox",
+            )
+
+        assert len(scheduler.storage.get_inbox_items()) == 1
+        logs = scheduler.storage.get_recent_delivery_logs()
+        assert len(logs) == 1
+        assert logs[0]["dedupe_key"]
+
+    def test_user_task_confirmation_is_not_overwritten_by_daemon(self, tmp_path):
+        scheduler = CoachScheduler.__new__(CoachScheduler)
+        scheduler.config = SimpleNamespace(
+            tasks=TasksConfig(enabled=True),
+            db_path=tmp_path / "coach.db",
+        )
+        scheduler._storage = Storage(scheduler.config.db_path)
+        scheduler._task_fusion = TaskFusionEngine()
+        scheduler._task_tracker = TaskSessionTracker()
+        start = datetime(2026, 6, 17, 10, 0)
+        task = WorkTask("aw-coach:main", "guessed", "aw-coach", "implement", 0.4)
+        state = SimpleNamespace(
+            likely_mode="coding",
+            detected_signal=None,
+            risk_level="normal",
+        )
+        current = scheduler._task_tracker.update(task, state, start)
+        scheduler.storage.upsert_task_session(current)
+
+        persisted = scheduler.storage.task_session_from_row(
+            scheduler.storage.get_active_task_session()
+        )
+        persisted.label = "Confirmed task"
+        persisted.confidence = 1.0
+        persisted.source["user_confirmed"] = True
+        scheduler.storage.upsert_task_session(persisted)
+        scheduler.storage.set_scheduler_state(
+            f"task_confirmed:{task.task_id}",
+            json.dumps(
+                {
+                    "task_id": task.task_id,
+                    "label": "Confirmed task",
+                    "confidence": 1.0,
+                }
+            ),
+        )
+
+        scheduler._persist_current_task_session()
+
+        active = scheduler.storage.task_session_from_row(
+            scheduler.storage.get_active_task_session()
+        )
+        assert active.label == "Confirmed task"
+        assert active.confidence == 1.0
+        assert active.source["user_confirmed"] is True
+        assert active.evidence[-1].source == "user_confirmation"
+        assert scheduler._task_fusion.state.confirmed_label == "Confirmed task"
+
+    def test_task_override_hot_reload_resets_only_task_caches(
+        self, tmp_path, monkeypatch
+    ):
+        config_path = tmp_path / "config.toml"
+        config_path.write_text("[tasks]\n", encoding="utf-8")
+        scheduler = CoachScheduler.__new__(CoachScheduler)
+        report = ReportConfig()
+        scheduler.config = SimpleNamespace(
+            tasks=TasksConfig(
+                user_task_id="user:old",
+                user_task_label="old",
+                user_task_date="2026-06-17",
+            ),
+            report=report,
+        )
+        scheduler._tasks_config_mtime = None
+        scheduler._task_signal_extractor = object()
+        scheduler._task_fusion = object()
+        scheduler._skip_task_tracker_restore_once = False
+        fresh = SimpleNamespace(
+            tasks=TasksConfig(
+                user_task_id="user:new",
+                user_task_label="new",
+                user_task_date="2026-06-18",
+            )
+        )
+        monkeypatch.setattr("aw_coach.scheduler.DEFAULT_CONFIG_PATH", config_path)
+        monkeypatch.setattr("aw_coach.scheduler.load_config", lambda path: fresh)
+
+        scheduler._refresh_task_overrides()
+
+        assert scheduler.config.tasks.user_task_id == "user:new"
+        assert scheduler.config.tasks.user_task_label == "new"
+        assert scheduler.config.tasks.user_task_date == "2026-06-18"
+        assert scheduler.config.report is report
+        assert scheduler._task_signal_extractor is None
+        assert scheduler._task_fusion is None
+        assert scheduler._skip_task_tracker_restore_once is True
+
+    def test_summary_completion_marker_runs_after_future_delivery(self):
+        scheduler = CoachScheduler.__new__(CoachScheduler)
+        future = Future()
+        future.set_result("AI summary")
+        completed = []
+        scheduler._summary_future = future
+        scheduler._pending_summary_delivery = {
+            "kind": "summary",
+            "title": "AI Coach 摘要",
+            "fallback_body": "fallback",
+            "now": datetime(2026, 6, 17, 10, 0),
+            "detail_url": None,
+            "silent": False,
+            "prefer_notify": True,
+            "on_success": lambda: completed.append(True),
+        }
+        scheduler._deliver_summary = lambda *args, **kwargs: True
+
+        scheduler._poll_summary_future()
+
+        assert completed == [True]
 
 
 def _scheduler_for_delivery(

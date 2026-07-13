@@ -99,3 +99,32 @@ class TestNotificationGate:
         allowed, reason = gate.allow_notify("daily_report", now=now)
         assert allowed is True
         assert reason == "ok"
+
+    def test_json_round_trip_preserves_budget_and_cooldown(self):
+        config = type(
+            "ConfigStub",
+            (),
+            {
+                "report": type(
+                    "ReportStub",
+                    (),
+                    {
+                        "daily_notification_budget": 4,
+                        "notification_cooldown_seconds": 600,
+                    },
+                )(),
+                "policy": PolicyConfig(),
+            },
+        )()
+        gate = NotificationGate.from_config(config)
+        now = datetime(2026, 6, 11, 10, 0)
+        gate.record_notify("search_loop", now)
+
+        restored = NotificationGate.from_json(gate.to_json(), config)
+
+        allowed, reason = restored.allow_notify(
+            "search_loop", now=now + timedelta(minutes=1)
+        )
+        assert restored.notifications_today == 1
+        assert allowed is False
+        assert reason == "cooldown"

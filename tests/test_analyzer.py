@@ -70,6 +70,23 @@ class TestDeepWork:
         rules = [_rule("programming"), _rule("programming")]
         result = analyzer.analyze(slices, rules)
         assert result.deep_work_hours >= 20 / 60
+        assert result.continuous_focus_hours == result.deep_work_hours
+
+    def test_real_wall_clock_gap_breaks_focus_streak(self, analyzer):
+        slices = [_slice(9, 0, 10), _slice(17, 0, 10)]
+        rules = [_rule("programming"), _rule("programming")]
+
+        result = analyzer.analyze(slices, rules)
+
+        assert result.continuous_focus_hours == 0.0
+
+    def test_unknown_segment_must_fit_entire_penetration_tolerance(self, analyzer):
+        slices = [_slice(9, 0, 10), _slice(9, 10, 10), _slice(9, 20, 10)]
+        rules = [_rule("programming"), _rule("unknown"), _rule("programming")]
+
+        result = analyzer.analyze(slices, rules)
+
+        assert result.continuous_focus_hours == 0.0
 
     def test_deep_work_chain_allows_workflow_transitions(self, analyzer):
         """Coding with docs/research in between stays one deep work chain."""
@@ -167,6 +184,73 @@ class TestDeepWork:
         # Neither 10min segment meets 15min threshold alone
         assert result.deep_work_hours == 0.0
 
+    def test_consecutive_short_afk_segments_use_cumulative_tolerance(self, analyzer):
+        slices = [
+            _slice(9, 0, 8),
+            _slice(9, 8, 3, is_afk=True),
+            _slice(9, 11, 3, is_afk=True),
+            _slice(9, 14, 8),
+        ]
+        rules = [_rule("programming") for _ in slices]
+
+        result = analyzer.analyze(slices, rules)
+
+        assert result.continuous_focus_hours == 0.0
+
+    def test_unknown_penetration_is_cumulative_across_core_work(self, analyzer):
+        slices = [
+            _slice(9, 0, 8),
+            _slice(9, 8, 2),
+            _slice(9, 10, 4),
+            _slice(9, 14, 2),
+            _slice(9, 16, 8),
+        ]
+        rules = [
+            _rule("programming"),
+            _rule("unknown"),
+            _rule("programming"),
+            _rule("unknown"),
+            _rule("programming"),
+        ]
+
+        result = analyzer.analyze(slices, rules)
+
+        assert result.continuous_focus_hours == 0.0
+
+    def test_unknown_penetration_is_cumulative_across_support_work(self, analyzer):
+        slices = [
+            _slice(9, 0, 5),
+            _slice(9, 5, 2),
+            _slice(9, 7, 4),
+            _slice(9, 11, 2),
+            _slice(9, 13, 8),
+        ]
+        rules = [
+            _rule("programming"),
+            _rule("unknown"),
+            _rule("ai_assisted"),
+            _rule("unknown"),
+            _rule("programming"),
+        ]
+
+        result = analyzer.analyze(slices, rules)
+
+        assert result.continuous_focus_hours == 0.0
+
+    @pytest.mark.parametrize("first_task, second_task", [("api", None), (None, "api")])
+    def test_anonymous_task_boundary_breaks_focus_streak(
+        self, analyzer, first_task, second_task
+    ):
+        slices = [_slice(9, 0, 10), _slice(9, 10, 10)]
+        for segment, task_id in zip(slices, (first_task, second_task)):
+            segment.task_id = task_id
+            segment.task_label = task_id
+        rules = [_rule("programming"), _rule("programming")]
+
+        result = analyzer.analyze(slices, rules)
+
+        assert result.continuous_focus_hours == 0.0
+
 
 class TestSwitchCount:
     def test_no_switches(self, analyzer):
@@ -237,6 +321,17 @@ class TestSwitchCount:
         result = analyzer.analyze(slices, rules)
         # The 10s research flicker should not count as 2 switches
         assert result.switch_count <= 1
+
+    def test_wall_clock_gap_does_not_count_as_switch(self, analyzer):
+        slices = [_slice(9, 0, 30), _slice(17, 0, 30)]
+        slices[0].task_id = "morning:task"
+        slices[1].task_id = "evening:task"
+        rules = [_rule("programming"), _rule("meeting")]
+
+        result = analyzer.analyze(slices, rules)
+
+        assert result.switch_count == 0
+        assert result.task_switch_count == 0
 
 
 class TestFocusScore:
@@ -339,3 +434,7 @@ class TestHourlyScores:
         assert result.total_hours == 0.0
         assert result.focus_score == 0
         assert result.hourly_scores == []
+
+    def test_mismatched_slices_and_rules_are_rejected(self, analyzer):
+        with pytest.raises(ValueError, match="length mismatch"):
+            analyzer.analyze([_slice(9, 0, 10)], [])

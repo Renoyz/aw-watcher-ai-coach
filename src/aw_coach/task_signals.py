@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import socket
+from datetime import date
 from typing import List, Optional, Tuple
 from urllib.parse import urlparse
 
@@ -62,17 +63,36 @@ def _parse_issue_from_url(url: str) -> Optional[Tuple[str, str, float]]:
     path = parsed.path.strip("/")
     segments = path.split("/") if path else []
 
-    if "github.com" in host and len(segments) >= 3 and segments[2] in ("issues", "pull"):
+    if (
+        host == "github.com"
+        and len(segments) >= 4
+        and segments[2] in ("issues", "pull")
+    ):
         repo = segments[1]
         num = segments[3].split("-")[0]
         if num.isdigit():
             kind = "issue" if segments[2] == "issues" else "pr"
             return f"github:{repo}#{num}", f"GitHub {kind} #{num} ({repo})", 0.92
 
-    if "gitlab.com" in host and len(segments) >= 3 and segments[2] in ("issues", "merge_requests"):
+    # GitLab canonical URLs use /namespace/repo/-/issues/42.  Keep support
+    # for the older /namespace/repo/issues/42 shape, but never treat a list
+    # page as an individual task.
+    gitlab_kind_index = None
+    if host == "gitlab.com":
+        if len(segments) >= 5 and segments[2] == "-":
+            gitlab_kind_index = 3
+        elif len(segments) >= 4:
+            gitlab_kind_index = 2
+    if (
+        gitlab_kind_index is not None
+        and segments[gitlab_kind_index] in ("issues", "merge_requests")
+        and len(segments) > gitlab_kind_index + 1
+    ):
         repo = segments[1]
-        num = segments[3]
-        return f"gitlab:{repo}#{num}", f"GitLab {segments[2]} {num}", 0.9
+        kind = segments[gitlab_kind_index]
+        num = segments[gitlab_kind_index + 1]
+        if num.isdigit():
+            return f"gitlab:{repo}#{num}", f"GitLab {kind} {num}", 0.9
 
     if "linear.app" in host:
         issue = segments[-1] if segments else None
@@ -145,7 +165,13 @@ class TaskSignalExtractor:
         evidence: List[TaskEvidence] = []
         candidates: List[Tuple[str, str, Optional[str], str, float]] = []
 
-        if self.config.user_task_id and self.config.user_task_label:
+        user_task_date = getattr(self.config, "user_task_date", None)
+        user_override_active = not user_task_date or user_task_date == date.today().isoformat()
+        if (
+            self.config.user_task_id
+            and self.config.user_task_label
+            and user_override_active
+        ):
             candidates.append((
                 self.config.user_task_id,
                 self.config.user_task_label,
