@@ -62,6 +62,32 @@ def test_build_visual_timeline_filters_low_confidence_as_primary_summary():
     assert build_visual_timeline([], events, min_confidence=0.55) == []
 
 
+def test_screenshot_timeline_handles_legacy_naive_task_timestamps():
+    tasks = [
+        {
+            "task_id": "legacy-task",
+            "label": "历史任务",
+            "started_at": "2026-07-05T17:00:00",
+            "ended_at": "2026-07-05T17:30:00",
+        }
+    ]
+    events = [
+        {
+            "id": 1,
+            "timestamp": "2026-07-05T17:10:00+08:00",
+            "vision": {
+                "category": "开发",
+                "summary": "继续历史任务",
+                "confidence": 0.9,
+            },
+        }
+    ]
+
+    timeline = build_visual_timeline(tasks, events)
+
+    assert timeline[0]["task_label"] == "历史任务"
+
+
 def test_build_visual_timeline_falls_back_to_activitywatch_without_vision():
     start = datetime.fromisoformat("2026-07-05T09:00:00+08:00")
     slices = [
@@ -115,7 +141,7 @@ def test_build_visual_timeline_fuses_task_and_visual_evidence():
     ]
     rules = [
         RuleResult("programming", 0.9, "rule_app_exact"),
-        RuleResult("programming", 0.9, "rule_app_exact"),
+        RuleResult("research", 0.9, "rule_app_exact"),
     ]
     tasks = [
         {
@@ -150,6 +176,8 @@ def test_build_visual_timeline_fuses_task_and_visual_evidence():
 
     assert len(timeline) == 1
     assert timeline[0]["summary"] == "正在实现融合工作阶段"
+    assert timeline[0]["activity_type"] == "programming"
+    assert timeline[0]["needs_review"] is True
     assert timeline[0]["task_label"] == "迁移视觉时间线"
     assert timeline[0]["sources"] == {"window": 2, "visual": 1, "task": 1}
     assert timeline[0]["evidence_count"] == 3

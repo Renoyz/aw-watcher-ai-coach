@@ -132,7 +132,16 @@ def _build_activity_stages(
             or getattr(item, "task_label", "")
             or ""
         )
-        context_key = task_id or task_label.lower() or app.lower()
+        has_task_context = bool(task_id or task_label)
+        context_key = task_id or task_label.lower() or activity_type
+        generic_label = _generic_task_label(task_label)
+        display_label = (
+            task_label
+            if not generic_label
+            else title
+            if title and title.lower() != "unknown"
+            else f"{ACTIVITY_LABELS.get(activity_type, '其他')}活动"
+        )
         slice_key = _slice_key(start, app, title)
         source_ref = {
             "kind": "window",
@@ -147,12 +156,20 @@ def _build_activity_stages(
             "_start_timestamp": start,
             "_end_timestamp": end,
             "_context_key": context_key,
+            "_has_task_context": has_task_context,
+            "_generic_label": generic_label,
             "_task_ids": {task_id} if task_id else set(),
+            "_activity_seconds": {activity_type: duration},
+            "_visual_types": set(),
             "_source_refs": [source_ref],
             "activity_type": activity_type,
             "category": ACTIVITY_LABELS.get(activity_type, "其他"),
-            "task_label": task_label or title or app,
-            "summary": task_label or (f"在 {app} 中处理 {title}" if title else f"使用 {app}"),
+            "task_label": display_label or app,
+            "summary": (
+                task_label
+                if task_label and not generic_label
+                else f"在 {app} 中处理 {title}" if title else f"使用 {app}"
+            ),
             "confidence": confidence,
             "duration_sec": duration,
             "evidence_count": 1,
@@ -173,6 +190,9 @@ def _build_activity_stages(
             current["confidence"] = max(float(current["confidence"]), confidence)
             current["_source_refs"].append(source_ref)
             current["_task_ids"].update(stage["_task_ids"])
+            current["_activity_seconds"][activity_type] = (
+                current["_activity_seconds"].get(activity_type, 0.0) + duration
+            )
             if task and current["sources"]["task"] == 0:
                 current["sources"]["task"] = 1
             _append_unique(current["apps"], app)
@@ -188,11 +208,16 @@ def _can_merge_activity_stage(
     gap = (
         current["_start_timestamp"] - previous["_end_timestamp"]
     ).total_seconds() / 60
-    return bool(
-        0 <= gap <= merge_gap_minutes
-        and previous["activity_type"] == current["activity_type"]
-        and previous["_context_key"] == current["_context_key"]
-    )
+    if not 0 <= gap <= merge_gap_minutes:
+        return False
+    same_context = previous["_context_key"] == current["_context_key"]
+    if (
+        previous.get("_has_task_context")
+        and current.get("_has_task_context")
+        and same_context
+    ):
+        return True
+    return bool(same_context and previous["activity_type"] == current["activity_type"])
 
 
 def _attach_visual_evidence(
@@ -224,14 +249,17 @@ def _attach_visual_evidence(
             continue
         category = str(vision.get("category") or "其他")
         visual_type = VISION_ACTIVITY_TYPES.get(category, "unknown")
-        if visual_type not in {"unknown", stage["activity_type"]}:
-            stage["needs_review"] = True
+        if visual_type != "unknown":
+            stage["_visual_types"].add(visual_type)
         summary = str(vision.get("summary") or vision.get("activity") or "")
         task_label = str(vision.get("task_label") or vision.get("activity") or "")
         if summary:
             stage["summary"] = summary
-        if task_label and not stage.get("task_label"):
+        if task_label and (
+            not stage.get("task_label") or stage.get("_generic_label")
+        ):
             stage["task_label"] = task_label
+            stage["_generic_label"] = False
         stage["confidence"] = max(float(stage["confidence"]), confidence)
         stage["sources"]["visual"] += 1
         stage["evidence_count"] += 1
@@ -256,6 +284,29 @@ def _finalize_stage(
     start = stage.pop("_start_timestamp")
     end = stage.pop("_end_timestamp")
     context_key = str(stage.get("_context_key", ""))
+    activity_seconds = stage.pop("_activity_seconds", {})
+    visual_types = stage.pop("_visual_types", set())
+    if activity_seconds:
+        dominant_type, dominant_seconds = max(
+            activity_seconds.items(), key=lambda item: item[1]
+        )
+        stage["activity_type"] = dominant_type
+        stage["category"] = ACTIVITY_LABELS.get(dominant_type, "其他")
+        dominant_share = float(dominant_seconds) / max(
+            float(stage["duration_sec"]), 1.0
+        )
+        stage["needs_review"] = (
+            dominant_type == "unknown"
+            or dominant_share < 0.6
+            or any(value != dominant_type for value in visual_types)
+        )
+    if stage.pop("_generic_label", False):
+        stage["task_label"] = (
+            f"{stage['category']} · {stage['apps'][0]}"
+            if stage.get("apps")
+            else f"{stage['category']}活动"
+        )
+    stage.pop("_has_task_context", None)
     stage.pop("_task_ids", None)
     first_ref = next(
         (
@@ -416,7 +467,9 @@ def _best_task(
             task_end = task_start + timedelta(
                 seconds=max(1.0, _float_value(session.get("accumulated_sec")))
             )
-        overlap = (min(end, task_end) - max(start, task_start)).total_seconds()
+        overlap = min(end.timestamp(), task_end.timestamp()) - max(
+            start.timestamp(), task_start.timestamp()
+        )
         if overlap > best_overlap:
             best = session
             best_overlap = overlap
@@ -488,3 +541,19 @@ def _float_value(value: Any) -> float:
 def _append_unique(items: List[str], value: str) -> None:
     if value and value not in items:
         items.append(value)
+
+
+def _generic_task_label(value: str) -> bool:
+    normalized = value.strip().lower()
+    return not normalized or normalized in {
+        "unknown",
+        "programming",
+        "writing",
+        "meeting",
+        "research",
+        "design",
+        "entertainment",
+        "admin",
+        "social",
+        "ai_assisted",
+    }
