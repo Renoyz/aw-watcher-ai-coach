@@ -37,9 +37,13 @@ class VisionActivityResult:
     ui_entities: List[str] = field(default_factory=list)
     confidence: float = 0.0
     concerns: List[str] = field(default_factory=list)
+    raw_response: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
-        return asdict(self)
+        data = asdict(self)
+        if not self.raw_response:
+            data.pop("raw_response", None)
+        return data
 
 
 def build_headers(api_key: str) -> Dict[str, str]:
@@ -214,7 +218,10 @@ class OpenAICompatibleVisionClient:
             payload=payload,
             timeout=self.timeout_seconds,
         )
-        return normalize_vision_result(parse_vision_json(extract_message_content(response)))
+        raw_response = extract_message_content(response)
+        result = normalize_vision_result(parse_vision_json(raw_response))
+        result.raw_response = raw_response
+        return result
 
 
 # Backwards-compatible import for the original feature branch and its verifier.

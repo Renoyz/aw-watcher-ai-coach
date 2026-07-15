@@ -61,8 +61,13 @@ def _service(tmp_path):
             vision_json={
                 "category": "开发",
                 "task_label": "迁移新版 UI",
+                "project_hint": "aw-coach",
                 "summary": "正在接入真实工作阶段",
+                "visible_text": ["dashboard_data.py"],
+                "ui_entities": ["DashboardDataService"],
                 "confidence": 0.91,
+                "concerns": [],
+                "raw_response": '{"summary":"正在接入真实工作阶段"}',
             },
             vision_status="ok",
             state_snapshot_id=None,
@@ -91,10 +96,27 @@ def test_dashboard_data_exposes_overview_stage_evidence_and_pagination(tmp_path)
     assert day["status"]["state"] == "ready"
     assert day["status"]["raw_images_persisted"] is False
     assert day["stages"][0]["summary"] == "正在接入真实工作阶段"
+    assert day["stages"][0]["visual_observations"] == [
+        {
+            "time": "09:10",
+            "activity": "",
+            "summary": "正在接入真实工作阶段",
+            "category": "开发",
+            "task_label": "迁移新版 UI",
+            "project_hint": "aw-coach",
+            "confidence": 0.91,
+        }
+    ]
     assert "_source_refs" not in day["stages"][0]
 
     detail = service.get_stage(day["stages"][0]["id"], "2026-07-15")
     assert detail["evidence"]["visual"][0]["summary"] == "正在接入真实工作阶段"
+    assert detail["evidence"]["visual"][0]["visible_text"] == [
+        "dashboard_data.py"
+    ]
+    assert detail["evidence"]["visual"][0]["raw_response"] == (
+        '{"summary":"正在接入真实工作阶段"}'
+    )
     assert detail["evidence"]["windows"][0]["app"] == "Code"
     assert detail["privacy"]["raw_image_persisted"] is False
 

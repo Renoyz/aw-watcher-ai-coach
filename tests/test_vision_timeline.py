@@ -166,8 +166,13 @@ def test_build_visual_timeline_fuses_task_and_visual_evidence():
             "vision": {
                 "category": "开发",
                 "task_label": "迁移视觉时间线",
+                "project_hint": "aw-coach",
                 "summary": "正在实现融合工作阶段",
+                "visible_text": ["vision_timeline.py"],
+                "ui_entities": ["build_visual_timeline"],
                 "confidence": 0.91,
+                "concerns": [],
+                "raw_response": '{"summary":"正在实现融合工作阶段"}',
             },
         }
     ]
@@ -188,6 +193,14 @@ def test_build_visual_timeline_fuses_task_and_visual_evidence():
     assert timeline[0]["evidence_count"] == 3
     assert timeline[0]["apps"] == ["Code", "Terminal"]
     assert timeline[0]["_source_refs"][0]["slice_key"]
+    evidence = timeline[0]["visual_evidence"][0]
+    assert evidence["activity"] == ""
+    assert evidence["project_hint"] == "aw-coach"
+    assert evidence["visible_text"] == ["vision_timeline.py"]
+    assert evidence["ui_entities"] == ["build_visual_timeline"]
+    assert evidence["raw_response"] == (
+        '{"summary":"正在实现融合工作阶段"}'
+    )
 
 
 def test_build_visual_timeline_sorts_mixed_orphan_evidence_chronologically():

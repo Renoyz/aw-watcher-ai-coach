@@ -258,15 +258,7 @@ def _attach_visual_evidence(
         stage["confidence"] = max(float(stage["confidence"]), confidence)
         stage["sources"]["visual"] += 1
         stage["evidence_count"] += 1
-        evidence = {
-            "event_id": event.get("id"),
-            "time": timestamp.strftime("%H:%M"),
-            "summary": summary,
-            "category": category,
-            "confidence": confidence,
-            "app": str(event.get("app") or ""),
-            "title": str(event.get("title") or ""),
-        }
+        evidence = _visual_evidence(event, timestamp, vision, confidence)
         stage["visual_evidence"].append(evidence)
         stage["_source_refs"].append(
             {"kind": "visual", "event_id": event.get("id")}
@@ -558,12 +550,24 @@ def _visual_evidence(
     vision: Dict[str, Any],
     confidence: float,
 ) -> Dict[str, Any]:
+    def string_list(value: Any) -> List[str]:
+        if not isinstance(value, list):
+            return []
+        return [str(item) for item in value if str(item).strip()]
+
     return {
         "event_id": event.get("id"),
         "time": timestamp.strftime("%H:%M"),
+        "activity": str(vision.get("activity") or ""),
         "summary": str(vision.get("summary") or vision.get("activity") or ""),
         "category": str(vision.get("category") or "其他"),
+        "task_label": str(vision.get("task_label") or ""),
+        "project_hint": str(vision.get("project_hint") or ""),
+        "visible_text": string_list(vision.get("visible_text")),
+        "ui_entities": string_list(vision.get("ui_entities")),
         "confidence": confidence,
+        "concerns": string_list(vision.get("concerns")),
+        "raw_response": str(vision.get("raw_response") or ""),
         "app": str(event.get("app") or ""),
         "title": str(event.get("title") or ""),
     }

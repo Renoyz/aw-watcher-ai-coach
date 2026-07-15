@@ -136,7 +136,7 @@ class DashboardDataService:
             },
             "privacy": {
                 "raw_image_persisted": False,
-                "message": "原始截图分析后释放，仅保留结构化摘要。",
+                "message": "原始截图分析后释放；完整模型 JSON 仅保存在本机并按需展示。",
             },
         }
 
@@ -339,12 +339,25 @@ class DashboardDataService:
 
     @staticmethod
     def _public_stage(stage: Dict[str, Any], *, detail: bool = False) -> Dict[str, Any]:
-        excluded = {"visual_evidence"} if not detail else set()
-        return {
+        result = {
             key: value
             for key, value in stage.items()
-            if not key.startswith("_") and key not in excluded
+            if not key.startswith("_") and key != "visual_evidence"
         }
+        if not detail:
+            result["visual_observations"] = [
+                {
+                    "time": str(item.get("time") or ""),
+                    "activity": str(item.get("activity") or ""),
+                    "summary": str(item.get("summary") or ""),
+                    "category": str(item.get("category") or "其他"),
+                    "task_label": str(item.get("task_label") or ""),
+                    "project_hint": str(item.get("project_hint") or ""),
+                    "confidence": float(item.get("confidence") or 0.0),
+                }
+                for item in stage.get("visual_evidence", [])
+            ]
+        return result
 
     @staticmethod
     def _public_insight(item: Dict[str, Any]) -> Dict[str, Any]:

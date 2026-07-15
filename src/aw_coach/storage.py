@@ -2394,13 +2394,18 @@ class Storage:
 
     @staticmethod
     def _safe_vision_payload(value: Dict[str, Any]) -> Dict[str, Any]:
-        """Keep the structured interpretation while dropping captured text."""
+        """Keep model output for local evidence review, but drop legacy OCR fields."""
         allowed = (
             "activity",
             "category",
             "confidence",
             "summary",
             "task_label",
+            "project_hint",
+            "visible_text",
+            "ui_entities",
+            "concerns",
+            "raw_response",
         )
         return {key: value[key] for key in allowed if key in value}
 

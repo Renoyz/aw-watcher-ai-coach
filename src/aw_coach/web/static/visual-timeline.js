@@ -136,7 +136,7 @@ function renderPrivacy(status) {
   button.classList.toggle("disabled", status.state === "disabled");
   const copy = status.state === "disabled" ? "视觉分析未开启" : status.state === "ready" ? "视觉分析已开启" : "视觉数据采集中";
   $("span:last-child", button).textContent = copy;
-  button.dataset.message = `${copy}。原始截图不持久化，仅保留结构化摘要。`;
+  button.dataset.message = `${copy}。原始截图不持久化；Kimi 返回 JSON 仅保存在本机并可在证据详情中展开。`;
 }
 
 function renderTimeMap(items) {
@@ -198,7 +198,13 @@ function buildStage(stage) {
   if (stage.needs_review) badges.append(node("span", "stage-badge review-badge", "待确认"));
   if (stage.is_key) badges.append(node("span", "confidence-badge", "关键事件"));
   top.append(badges, node("time", "", `${stage.start}–${stage.end} · ${stageDurationLabel(stage)}`));
-  card.append(top, node("h3", "", stage.task_label || "未命名工作阶段"), node("p", "", stage.summary || "暂无结构化摘要"));
+  card.append(
+    top,
+    node("h3", "", stage.task_label || "未命名工作阶段"),
+    node("p", "", stage.summary || "暂无结构化摘要")
+  );
+  const observations = Array.isArray(stage.visual_observations) ? stage.visual_observations : [];
+  if (observations.length) card.append(buildVisualAnalysis(observations));
   const meta = node("div", "stage-meta");
   const sources = stage.sources || {};
   meta.append(
@@ -215,6 +221,24 @@ function buildStage(stage) {
   card.append(meta, actions);
   row.append(time, card);
   return row;
+}
+
+function buildVisualAnalysis(observations) {
+  const section = node("section", "visual-analysis");
+  const heading = node("div", "visual-analysis-heading");
+  heading.append(node("strong", "", "✦ Kimi 视觉分析"), node("span", "", `${observations.length} 次识别`));
+  section.append(heading);
+  observations.forEach((item, index) => {
+    const row = node("div", "visual-observation");
+    const marker = node("span", "visual-observation-marker", item.time || String(index + 1));
+    const copy = node("div", "");
+    copy.append(node("p", "", item.summary || item.activity || "模型未返回摘要"));
+    const context = [item.task_label, item.project_hint].filter(Boolean).join(" · ");
+    copy.append(node("small", "", [item.category || "其他", context, `置信度 ${Math.round((Number(item.confidence) || 0) * 100)}%`].filter(Boolean).join(" · ")));
+    row.append(marker, copy);
+    section.append(row);
+  });
+  return section;
 }
 
 function renderInsights(day) {
@@ -271,7 +295,7 @@ function renderDrawer(payload) {
   const visual = payload.evidence?.visual || [];
   const grid = $("#evidence-grid"); grid.replaceChildren();
   if (!visual.length) grid.append(evidenceCard("视觉识别", "当天没有可用视觉观察点。", "已使用窗口活动生成阶段"));
-  visual.forEach(item => grid.append(evidenceCard("视觉识别", item.summary || "结构化观察", `${item.time || ""} · 置信度 ${Math.round((item.confidence || 0) * 100)}% · 原图未保存`)));
+  visual.forEach((item, index) => grid.append(visualEvidenceCard(item, index)));
   const windows = $("#window-evidence"); windows.replaceChildren();
   (payload.evidence?.windows || []).forEach(item => {
     const row = node("div", "evidence-row"); const copy = node("span"); copy.append(node("strong", "", item.app), node("small", "", item.title)); row.append(node("time", "", item.time), copy, node("em", "", formatDuration(item.duration_sec))); windows.append(row);
@@ -281,6 +305,42 @@ function renderDrawer(payload) {
 
 function evidenceCard(title, body, note) {
   const card = node("article", "evidence-card"); card.append(node("strong", "", title), node("p", "", body), node("small", "", note)); return card;
+}
+
+function visualEvidenceCard(item, index) {
+  const card = node("article", "evidence-card visual-evidence-card");
+  const heading = node("div", "evidence-card-heading");
+  heading.append(
+    node("strong", "", `Kimi 视觉分析 #${index + 1}`),
+    node("span", "", `${item.time || "--:--"} · ${item.category || "其他"}`)
+  );
+  card.append(heading, node("p", "", item.summary || item.activity || "模型未返回摘要"));
+  const context = [item.task_label, item.project_hint].filter(Boolean).join(" · ");
+  if (context) card.append(node("small", "evidence-context", `任务/项目：${context}`));
+  const tags = [...(item.visible_text || []), ...(item.ui_entities || [])];
+  if (tags.length) {
+    const tagList = node("div", "evidence-tags");
+    tags.forEach(value => tagList.append(node("span", "", value)));
+    card.append(tagList);
+  }
+  (item.concerns || []).forEach(value => card.append(node("p", "evidence-concern", `注意：${value}`)));
+  card.append(node("small", "", `${item.app || "未知应用"} · 置信度 ${Math.round((Number(item.confidence) || 0) * 100)}% · 原图未保存`));
+  if (item.raw_response) {
+    const details = node("details", "raw-response");
+    details.append(node("summary", "", "查看 Kimi 原始返回"));
+    const raw = node("pre", "");
+    raw.textContent = prettyRawResponse(item.raw_response);
+    details.append(raw);
+    card.append(details);
+  } else {
+    card.append(node("small", "raw-response-missing", "历史记录仅保留结构化摘要，无法还原原始返回。"));
+  }
+  return card;
+}
+
+function prettyRawResponse(raw) {
+  try { return JSON.stringify(JSON.parse(String(raw)), null, 2); }
+  catch (_error) { return String(raw); }
 }
 
 function openCorrection() {

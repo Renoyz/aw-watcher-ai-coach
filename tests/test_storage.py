@@ -659,7 +659,13 @@ class TestScreenshotEventsStorage:
                 "activity": "editing tests",
                 "category": "开发",
                 "summary": "用户正在编辑测试文件",
+                "task_label": "视觉证据详情",
+                "project_hint": "aw-coach",
+                "visible_text": ["pytest"],
+                "ui_entities": ["test_storage.py"],
                 "confidence": 0.86,
+                "concerns": [],
+                "raw_response": '{"activity":"editing tests"}',
             },
             vision_status="ok",
             state_snapshot_id=None,
@@ -693,6 +699,11 @@ class TestScreenshotEventsStorage:
         assert rows[0]["ocr_text"] == "Traceback failed assertion"
         assert rows[0]["vision_status"] == "ok"
         assert rows[0]["vision"]["summary"] == "用户正在编辑测试文件"
+        assert rows[0]["vision"]["visible_text"] == ["pytest"]
+        assert rows[0]["vision"]["ui_entities"] == ["test_storage.py"]
+        assert rows[0]["vision"]["raw_response"] == (
+            '{"activity":"editing tests"}'
+        )
         assert "raw_image_path" not in rows[0]
 
     def test_update_vision_result_and_persisted_rate_count(self, storage):
@@ -723,7 +734,7 @@ class TestScreenshotEventsStorage:
         assert row["vision_status"] == "ok"
         assert row["vision"]["summary"] == "implemented"
 
-    def test_structured_vision_survives_privacy_scrub_without_raw_text(self, tmp_path):
+    def test_model_response_survives_scrub_but_legacy_raw_text_does_not(self, tmp_path):
         db_path = tmp_path / "vision.db"
         with Storage(db_path) as storage:
             storage.save_screenshot_event(
@@ -741,6 +752,8 @@ class TestScreenshotEventsStorage:
                     "category": "开发",
                     "summary": "正在修改时间线",
                     "confidence": 0.9,
+                    "visible_text": ["时间线"],
+                    "raw_response": '{"summary":"正在修改时间线"}',
                     "raw_text": "secret source text",
                 },
                 vision_status="ok",
@@ -752,6 +765,10 @@ class TestScreenshotEventsStorage:
             row = reopened.get_screenshot_events("2026-07-05")[0]
             assert row["ocr_text"] is None
             assert row["vision"]["summary"] == "正在修改时间线"
+            assert row["vision"]["visible_text"] == ["时间线"]
+            assert row["vision"]["raw_response"] == (
+                '{"summary":"正在修改时间线"}'
+            )
             assert "raw_text" not in row["vision"]
 
 

@@ -212,13 +212,15 @@ This tool is local-first, but it can still process sensitive local activity meta
   `aw-coach.db.bak-vN-*` backup in the same directory.
 - Legacy processed AI queue rows are removed, unprocessed rows expire after 7 days,
   semantic-state snapshots expire after 30 days, and delivery logs after 90 days.
-  Persisted OCR text is redacted.
+  Standalone OCR fields persisted by older releases are redacted.
 - Context capture stores local cwd, Git repo/branch, and a command summary only;
   it does not read file contents.
 - Screenshot analysis is optional and disabled by default.
 - When both screenshot capture and remote vision are explicitly enabled, the
   screenshot is sent in memory to the configured vision endpoint. Raw images are
-  not written to disk or SQLite; structured event metadata, OCR, and model output are.
+  not written to disk or SQLite. For evidence review, the endpoint's original
+  `message.content` JSON and its normalized fields are stored in local SQLite and
+  may contain screen text recognized by the model.
 - Vision credentials are independent from `ai.openai.api_key` and never fall back to
   the DeepSeek/OpenAI text-model credential.
 - Built-in rules can mark sensitive contexts as `skip_screenshot`.

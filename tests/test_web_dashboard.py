@@ -142,6 +142,12 @@ def test_dashboard_templates_are_package_data():
     assert 'if (total < 60) return "<1m"' in script
     assert "function stageDurationLabel(stage)" in script
     assert "stage.confidence >= .8 && !stage.needs_review" in script
+    assert "Kimi 视觉分析" in script
+    assert "查看 Kimi 原始返回" in script
+    assert "历史记录仅保留结构化摘要" in script
+    stylesheet = static_dir.joinpath("visual-timeline.css").read_text(encoding="utf-8")
+    assert ".visual-analysis" in stylesheet
+    assert ".raw-response pre" in stylesheet
 
 
 def test_generate_html_dashboard_uses_template(tmp_path):
