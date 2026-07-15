@@ -184,6 +184,8 @@ min_confidence = 0.55
 常驻服务的首页现在以融合工作阶段为主时间线，ActivityWatch 原始记录按需分页加载；
 阶段详情会区分窗口、任务和结构化视觉证据，并支持关键标记、分类纠正与撤销。
 迁移期间可通过同一认证会话访问 `legacy.html` 回退到旧仪表盘。
+服务启动后会把权限为 `0600` 的一次性访问地址写入
+`~/.local/share/activitywatch/aw-watcher-ai-coach/reports/.dashboard-url`。
 
 ## 隐私说明
 

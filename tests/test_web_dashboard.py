@@ -710,6 +710,10 @@ def test_static_report_server_requires_bootstrap_token(tmp_path):
     server = ReportServer(tmp_path, port=0)
     server.start()
     try:
+        assert server.bootstrap_path.read_text(encoding="utf-8").strip() == (
+            server.dashboard_url
+        )
+        assert server.bootstrap_path.stat().st_mode & 0o777 == 0o600
         with pytest.raises(error.HTTPError) as unauthorized:
             request.urlopen(
                 f"http://127.0.0.1:{server.port}/index.html", timeout=5
@@ -737,6 +741,7 @@ def test_static_report_server_requires_bootstrap_token(tmp_path):
             assert response.read() == b"<h1>private</h1>"
     finally:
         server.stop()
+    assert not server.bootstrap_path.exists()
 
 
 def test_static_report_server_exposes_authenticated_action_center_api(tmp_path):

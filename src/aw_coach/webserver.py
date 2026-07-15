@@ -416,6 +416,7 @@ class ReportServer:
         self._session_token = secrets.token_urlsafe(32)
         self._bootstrap_consumed = False
         self._bootstrap_lock = threading.Lock()
+        self.bootstrap_path = self.web_dir.parent / ".dashboard-url"
 
     @property
     def dashboard_url(self) -> str:
@@ -474,6 +475,8 @@ class ReportServer:
             name="aw-coach-webserver",
         )
         self._thread.start()
+        self.bootstrap_path.write_text(self.dashboard_url + "\n", encoding="utf-8")
+        self.bootstrap_path.chmod(0o600)
         logger.info(
             f"Report server started at http://127.0.0.1:{self.port}/ "
             f"(serving {self.web_dir})"
@@ -490,4 +493,5 @@ class ReportServer:
                 thread.join(timeout=5)
             self._thread = None
             self._rotate_auth_tokens()
+            self.bootstrap_path.unlink(missing_ok=True)
             logger.info("Report server stopped")

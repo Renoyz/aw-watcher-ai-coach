@@ -193,6 +193,8 @@ paginates raw ActivityWatch events. Stage details separate window, task, and
 structured visual evidence and support key markers, corrections, and undo. During
 the migration window, `legacy.html` remains available in the same authenticated
 session as a rollback view.
+At startup, the service writes a mode-`0600` one-time launch URL to
+`~/.local/share/activitywatch/aw-watcher-ai-coach/reports/.dashboard-url`.
 
 ## Privacy Notes
 
