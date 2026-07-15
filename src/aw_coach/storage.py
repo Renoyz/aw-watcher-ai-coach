@@ -14,9 +14,10 @@ from typing import Any, Dict, List, Optional, Tuple
 from aw_coach.task_models import TaskSession, stable_session_uid, task_local_date
 from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
+MESSAGE_STATUSES = frozenset({"unread", "read"})
 INBOX_EXPIRY_DAYS = {
     "task_confirm": 7,
     "summary": 30,
@@ -256,6 +257,25 @@ class Storage:
             except Exception:
                 self._conn.rollback()
                 raise
+
+        if version < 14:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 14:
+                    self._migrate_action_center()
+                    self._conn.execute("PRAGMA user_version = 14")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         self._conn.commit()
 
     def _backup_before_migration(self, version: int) -> None:
@@ -445,6 +465,48 @@ class Storage:
         self._rebuild_all_task_summaries_no_commit()
 
         self._conn.execute("DROP TABLE IF EXISTS batch_queue")
+
+    def _migrate_action_center(self) -> None:
+        self._add_column_if_missing("inbox", "semantic_key", "TEXT")
+        self._add_column_if_missing(
+            "inbox", "occurrence_count", "INTEGER NOT NULL DEFAULT 1"
+        )
+        self._add_column_if_missing(
+            "inbox", "last_seen_at", "TEXT NOT NULL DEFAULT ''"
+        )
+        self._conn.execute(
+            "UPDATE inbox SET occurrence_count = 1 "
+            "WHERE occurrence_count IS NULL OR occurrence_count < 1"
+        )
+        self._conn.execute(
+            "UPDATE inbox SET last_seen_at = timestamp WHERE last_seen_at = ''"
+        )
+        statements = (
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_open_semantic_key
+                ON inbox(semantic_key)
+                WHERE semantic_key IS NOT NULL AND status = 'open'""",
+            """CREATE TABLE IF NOT EXISTS message_feed (
+                id INTEGER PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                severity REAL NOT NULL DEFAULT 0,
+                detail_url TEXT,
+                dedupe_key TEXT,
+                status TEXT NOT NULL DEFAULT 'unread',
+                read_at TEXT,
+                expires_at TEXT NOT NULL
+            )""",
+            """CREATE INDEX IF NOT EXISTS idx_message_feed_status_time
+                ON message_feed(status, timestamp)""",
+            """CREATE INDEX IF NOT EXISTS idx_message_feed_expiry
+                ON message_feed(expires_at)""",
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_message_feed_dedupe_key
+                ON message_feed(dedupe_key) WHERE dedupe_key IS NOT NULL""",
+        )
+        for statement in statements:
+            self._conn.execute(statement)
 
     def _deduplicate_task_sessions(self) -> None:
         """Collapse replayed legacy rows without double-counting their duration."""
@@ -990,12 +1052,19 @@ class Storage:
             "WHERE datetime(timestamp) < datetime('now', ?)",
             (f"-{delivery_log_days} days",),
         ).rowcount
+        stale_messages = 0
+        if self._table_exists("message_feed"):
+            stale_messages = self._conn.execute(
+                "DELETE FROM message_feed "
+                "WHERE datetime(expires_at) <= datetime('now')"
+            ).rowcount
         return {
             "processed_batch_items": processed,
             "stale_pending_batch_items": stale_pending,
             "stale_state_snapshots": stale_snapshots,
             "stale_delivery_logs": stale_delivery_logs,
             "stale_inbox_items": stale_inbox,
+            "stale_messages": stale_messages,
         }
 
     def _run_startup_maintenance(self) -> None:
@@ -1244,17 +1313,58 @@ class Storage:
         evidence: str = "",
         reason: str = "",
         dedupe_key: Optional[str] = None,
+        semantic_key: Optional[str] = None,
     ) -> int:
         timestamp = now_local_iso()
         expires_at = (
             parse_stored_timestamp(timestamp)
             + timedelta(days=self._inbox_expiry_days(signal_type))
         ).isoformat()
+        if dedupe_key is not None:
+            existing = self._conn.execute(
+                "SELECT id FROM inbox WHERE dedupe_key = ?", (dedupe_key,)
+            ).fetchone()
+            if existing is not None:
+                return int(existing["id"])
+
+        if semantic_key is not None:
+            self._conn.execute(
+                "INSERT INTO inbox "
+                "(timestamp, signal_type, severity, evidence, reason, dedupe_key, "
+                "semantic_key, occurrence_count, last_seen_at, status, expires_at, "
+                "dismissed) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'open', ?, 0) "
+                "ON CONFLICT(semantic_key) WHERE semantic_key IS NOT NULL "
+                "AND status = 'open' DO UPDATE SET "
+                "severity = MAX(inbox.severity, excluded.severity), "
+                "evidence = excluded.evidence, reason = excluded.reason, "
+                "dedupe_key = excluded.dedupe_key, "
+                "occurrence_count = inbox.occurrence_count + 1, "
+                "last_seen_at = excluded.last_seen_at, "
+                "expires_at = excluded.expires_at",
+                (
+                    timestamp,
+                    signal_type,
+                    severity,
+                    evidence,
+                    reason,
+                    dedupe_key,
+                    semantic_key,
+                    timestamp,
+                    expires_at,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT id FROM inbox WHERE semantic_key = ? AND status = 'open'",
+                (semantic_key,),
+            ).fetchone()
+            return int(row["id"]) if row else 0
+
         cursor = self._conn.execute(
             "INSERT OR IGNORE INTO inbox "
             "(timestamp, signal_type, severity, evidence, reason, dedupe_key, "
-            "status, expires_at, dismissed) "
-            "VALUES (?, ?, ?, ?, ?, ?, 'open', ?, 0)",
+            "semantic_key, occurrence_count, last_seen_at, status, expires_at, "
+            "dismissed) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, ?, 'open', ?, 0)",
             (
                 timestamp,
                 signal_type,
@@ -1262,6 +1372,7 @@ class Storage:
                 evidence,
                 reason,
                 dedupe_key,
+                timestamp,
                 expires_at,
             ),
         )
@@ -1310,7 +1421,8 @@ class Storage:
         placeholders = ",".join("?" for _ in statuses)
         rows = self._conn.execute(
             "SELECT id, timestamp, signal_type, severity, evidence, reason, dismissed, "
-            "dedupe_key, status, resolved_at, expires_at "
+            "dedupe_key, semantic_key, occurrence_count, last_seen_at, status, "
+            "resolved_at, expires_at "
             f"FROM inbox WHERE status IN ({placeholders}) ORDER BY id DESC LIMIT ?",
             (*statuses, limit),
         ).fetchall()
@@ -1340,16 +1452,57 @@ class Storage:
         self._conn.commit()
         return "updated"
 
+    def resolve_inbox_items(self, item_ids: List[int], status: str) -> Dict[str, int]:
+        if status not in {"accepted", "dismissed"}:
+            raise ValueError("Inbox response must be accepted or dismissed")
+        ids = sorted({int(item_id) for item_id in item_ids if int(item_id) > 0})
+        outcomes = {name: 0 for name in ("updated", "unchanged", "conflict", "not_found")}
+        self._expire_inbox_items_no_commit(datetime.now().astimezone())
+        now = now_local_iso()
+        for item_id in ids:
+            row = self._conn.execute(
+                "SELECT status FROM inbox WHERE id = ?", (item_id,)
+            ).fetchone()
+            if row is None:
+                outcomes["not_found"] += 1
+                continue
+            current = str(row["status"])
+            if current == status:
+                outcomes["unchanged"] += 1
+                continue
+            if current != "open":
+                outcomes["conflict"] += 1
+                continue
+            self._conn.execute(
+                "UPDATE inbox SET status = ?, dismissed = 1, resolved_at = ? "
+                "WHERE id = ?",
+                (status, now, item_id),
+            )
+            outcomes["updated"] += 1
+        self._conn.commit()
+        return outcomes
+
     def dismiss_inbox_item(self, item_id: int) -> bool:
         return self.resolve_inbox_item(item_id, "dismissed") in {
             "updated",
             "unchanged",
         }
 
+    def archive_open_inbox_items(self) -> int:
+        now = now_local_iso()
+        cursor = self._conn.execute(
+            "UPDATE inbox SET status = 'expired', dismissed = 1, resolved_at = ? "
+            "WHERE status = 'open'",
+            (now,),
+        )
+        self._conn.commit()
+        return cursor.rowcount
+
     def get_inbox_item(self, item_id: int) -> Optional[Dict]:
         row = self._conn.execute(
             "SELECT id, timestamp, signal_type, severity, evidence, reason, dismissed, "
-            "dedupe_key, status, resolved_at, expires_at "
+            "dedupe_key, semantic_key, occurrence_count, last_seen_at, status, "
+            "resolved_at, expires_at "
             "FROM inbox WHERE id = ?",
             (item_id,),
         ).fetchone()
@@ -1368,6 +1521,114 @@ class Storage:
             "ORDER BY datetime(timestamp) LIMIT 1"
         ).fetchone()
         return {"counts": counts, "oldest_open": oldest["timestamp"] if oldest else None}
+
+    # === Message feed ===
+
+    def add_message(
+        self,
+        kind: str,
+        title: str,
+        body: str,
+        *,
+        severity: float = 0.0,
+        detail_url: Optional[str] = None,
+        dedupe_key: Optional[str] = None,
+    ) -> int:
+        timestamp = now_local_iso()
+        expires_at = (
+            parse_stored_timestamp(timestamp) + timedelta(days=30)
+        ).isoformat()
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO message_feed "
+            "(timestamp, kind, title, body, severity, detail_url, dedupe_key, "
+            "status, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'unread', ?)",
+            (
+                timestamp,
+                kind,
+                title,
+                body,
+                severity,
+                detail_url,
+                dedupe_key,
+                expires_at,
+            ),
+        )
+        self._conn.commit()
+        if cursor.rowcount:
+            return int(cursor.lastrowid or 0)
+        row = self._conn.execute(
+            "SELECT id FROM message_feed WHERE dedupe_key = ?", (dedupe_key,)
+        ).fetchone()
+        return int(row["id"]) if row else 0
+
+    def expire_messages(self, now: Optional[datetime] = None) -> int:
+        value = (now or datetime.now().astimezone()).isoformat()
+        cursor = self._conn.execute(
+            "DELETE FROM message_feed WHERE datetime(expires_at) <= datetime(?)",
+            (value,),
+        )
+        self._conn.commit()
+        return cursor.rowcount
+
+    def get_messages(
+        self,
+        limit: int = 50,
+        *,
+        statuses: Optional[List[str]] = None,
+    ) -> List[Dict]:
+        self.expire_messages()
+        selected = statuses or ["unread", "read"]
+        invalid = set(selected) - MESSAGE_STATUSES
+        if invalid:
+            raise ValueError(f"Invalid message status: {sorted(invalid)[0]}")
+        if not selected:
+            return []
+        placeholders = ",".join("?" for _ in selected)
+        rows = self._conn.execute(
+            "SELECT id, timestamp, kind, title, body, severity, detail_url, "
+            "dedupe_key, status, read_at, expires_at FROM message_feed "
+            f"WHERE status IN ({placeholders}) ORDER BY id DESC LIMIT ?",
+            (*selected, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_messages_read(
+        self,
+        ids: Optional[List[int]] = None,
+        *,
+        all_messages: bool = False,
+    ) -> int:
+        if not all_messages and not ids:
+            return 0
+        now = now_local_iso()
+        if all_messages:
+            cursor = self._conn.execute(
+                "UPDATE message_feed SET status = 'read', read_at = ? "
+                "WHERE status = 'unread'",
+                (now,),
+            )
+        else:
+            unique_ids = sorted({int(item_id) for item_id in ids or [] if int(item_id) > 0})
+            if not unique_ids:
+                return 0
+            placeholders = ",".join("?" for _ in unique_ids)
+            cursor = self._conn.execute(
+                "UPDATE message_feed SET status = 'read', read_at = ? "
+                f"WHERE status = 'unread' AND id IN ({placeholders})",
+                (now, *unique_ids),
+            )
+        self._conn.commit()
+        return cursor.rowcount
+
+    def get_message_health(self) -> Dict[str, Any]:
+        self.expire_messages()
+        counts = {status: 0 for status in MESSAGE_STATUSES}
+        rows = self._conn.execute(
+            "SELECT status, COUNT(*) AS count FROM message_feed GROUP BY status"
+        ).fetchall()
+        for row in rows:
+            counts[str(row["status"])] = int(row["count"])
+        return {"counts": counts}
 
     # === Delivery Log ===
 

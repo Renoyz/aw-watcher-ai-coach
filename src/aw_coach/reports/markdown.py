@@ -372,15 +372,19 @@ class ReportGenerator:
     def _inbox_section(self, inbox_items: Optional[List[dict]]) -> str:
         if not inbox_items:
             return ""
-        lines = ["## 待处理建议 (Inbox)", ""]
+        lines = ["## 待处理行动项", ""]
         for item in inbox_items[:5]:
             signal = item.get("signal_type", "signal")
+            item_id = item.get("id", "?")
+            occurrences = max(1, int(item.get("occurrence_count", 1) or 1))
             evidence = item.get("evidence", "")
             if len(evidence) > 60:
                 evidence = evidence[:57] + "..."
-            lines.append(f"- [{signal}] {evidence}")
+            lines.append(
+                f"- [#{item_id} · {signal} · {occurrences} 次] {evidence}"
+            )
         lines.append("")
-        lines.append("运行 `aw-coach inbox list` 查看并处理。")
+        lines.append("在 Dashboard 中处理，或运行 `aw-coach inbox list`。")
         return "\n".join(lines)
 
     def _suggestions_section(self, analysis: AnalysisResult, use_ai: bool = False) -> str:

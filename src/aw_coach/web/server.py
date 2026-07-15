@@ -143,13 +143,30 @@ class InteractiveReportServer:
                     storage = Storage(server.config.db_path)
                     try:
                         items = storage.get_inbox_items(limit=50)
+                        health = storage.get_inbox_health()
+                        for item in items:
+                            item["local_timestamp"] = format_local_timestamp(
+                                item["timestamp"]
+                            )
+                            item["local_last_seen"] = format_local_timestamp(
+                                item.get("last_seen_at") or item["timestamp"]
+                            )
+                    finally:
+                        storage.close()
+                    self._send_json({"items": items, "counts": health["counts"]})
+                    return
+                if path == "/api/messages":
+                    storage = Storage(server.config.db_path)
+                    try:
+                        items = storage.get_messages(limit=50)
+                        health = storage.get_message_health()
                         for item in items:
                             item["local_timestamp"] = format_local_timestamp(
                                 item["timestamp"]
                             )
                     finally:
                         storage.close()
-                    self._send_json({"items": items})
+                    self._send_json({"items": items, "counts": health["counts"]})
                     return
                 if path == "/api/tasks":
                     storage = Storage(server.config.db_path)
@@ -248,6 +265,75 @@ class InteractiveReportServer:
                     except Exception:
                         logger.exception("Inbox dismiss API failed")
                         self._send_json({"error": "Inbox update failed"}, status=500)
+                    return
+
+                if path == "/api/inbox/bulk-respond":
+                    try:
+                        raw_ids = payload.get("ids")
+                        if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 50:
+                            raise ValueError("ids must be a non-empty list of at most 50 items")
+                        if any(
+                            isinstance(item_id, bool)
+                            or not isinstance(item_id, int)
+                            or item_id <= 0
+                            for item_id in raw_ids
+                        ):
+                            raise ValueError("ids must contain positive integers")
+                        action = str(payload.get("action", "")).strip().lower()
+                        action = {"accept": "accepted", "dismiss": "dismissed"}.get(
+                            action, action
+                        )
+                        if action not in {"accepted", "dismissed"}:
+                            raise ValueError("action must be accept or dismiss")
+                        storage = Storage(server.config.db_path)
+                        try:
+                            outcomes = storage.resolve_inbox_items(raw_ids, action)
+                        finally:
+                            storage.close()
+                        self._send_json(
+                            {"ok": True, "status": action, "outcomes": outcomes}
+                        )
+                    except (ValueError, TypeError) as e:
+                        self._send_json({"error": str(e)}, status=400)
+                    except Exception:
+                        logger.exception("Inbox bulk response API failed")
+                        self._send_json({"error": "Inbox update failed"}, status=500)
+                    return
+
+                if path == "/api/messages/read":
+                    try:
+                        mark_all = payload.get("all") is True
+                        raw_ids = payload.get("ids", [])
+                        if not mark_all:
+                            if (
+                                not isinstance(raw_ids, list)
+                                or not raw_ids
+                                or len(raw_ids) > 50
+                            ):
+                                raise ValueError(
+                                    "ids must be a non-empty list of at most 50 items"
+                                )
+                            if any(
+                                isinstance(item_id, bool)
+                                or not isinstance(item_id, int)
+                                or item_id <= 0
+                                for item_id in raw_ids
+                            ):
+                                raise ValueError("ids must contain positive integers")
+                        storage = Storage(server.config.db_path)
+                        try:
+                            updated = storage.mark_messages_read(
+                                raw_ids if not mark_all else None,
+                                all_messages=mark_all,
+                            )
+                        finally:
+                            storage.close()
+                        self._send_json({"ok": True, "updated": updated})
+                    except (ValueError, TypeError) as e:
+                        self._send_json({"error": str(e)}, status=400)
+                    except Exception:
+                        logger.exception("Message read API failed")
+                        self._send_json({"error": "Message update failed"}, status=500)
                     return
 
                 if path != "/api/corrections":

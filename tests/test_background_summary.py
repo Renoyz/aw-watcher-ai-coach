@@ -201,6 +201,10 @@ class TestBackgroundSummary:
 
         assert sent == [("AI Coach 摘要", "body")]
         assert scheduler.storage.get_inbox_items() == []
+        messages = scheduler.storage.get_messages()
+        assert len(messages) == 1
+        assert messages[0]["kind"] == "summary"
+        assert messages[0]["body"] == "body"
         logs = scheduler.storage.get_recent_delivery_logs()
         assert logs[0]["kind"] == "summary"
         assert logs[0]["channel"] == "notify"
@@ -236,7 +240,7 @@ class TestBackgroundSummary:
         assert logs[0]["status"] == "sent"
         assert scheduler._notification_gate.notifications_today == 0
 
-    def test_notify_suppression_falls_back_to_inbox(self, tmp_path):
+    def test_information_notify_suppression_stays_in_message_feed(self, tmp_path):
         scheduler = _scheduler_for_delivery(
             tmp_path,
             policy=PolicyConfig(quiet_hours_start="22:00", quiet_hours_end="08:00"),
@@ -249,14 +253,16 @@ class TestBackgroundSummary:
             now=datetime(2026, 6, 17, 23, 0),
         )
 
-        inbox = scheduler.storage.get_inbox_items()
-        assert len(inbox) == 1
-        assert "quiet_hours" in inbox[0]["reason"]
+        assert scheduler.storage.get_inbox_items() == []
+        messages = scheduler.storage.get_messages()
+        assert len(messages) == 1
+        assert messages[0]["kind"] == "daily_report"
+        assert messages[0]["body"] == "body"
         logs = scheduler.storage.get_recent_delivery_logs(limit=2)
-        assert logs[0]["channel"] == "inbox"
-        assert logs[0]["status"] == "sent"
-        assert logs[1]["channel"] == "notify"
-        assert logs[1]["status"] == "suppressed"
+        assert logs[0]["channel"] == "notify"
+        assert logs[0]["status"] == "suppressed"
+        assert logs[1]["channel"] == "feed"
+        assert logs[1]["status"] == "sent"
 
     def test_classify_slices_rule_only_skips_classifier(self):
         scheduler = CoachScheduler.__new__(CoachScheduler)
@@ -659,6 +665,30 @@ class TestBackgroundSummary:
         logs = scheduler.storage.get_recent_delivery_logs()
         assert len(logs) == 1
         assert logs[0]["dedupe_key"]
+
+    def test_action_delivery_semantically_collapses_later_occurrence(self, tmp_path):
+        scheduler = _scheduler_for_delivery(tmp_path)
+        first = datetime(2026, 6, 17, 10, 0)
+
+        for now, body in (
+            (first, "first evidence"),
+            (first + timedelta(hours=2), "latest evidence"),
+        ):
+            scheduler._deliver_message(
+                kind="stuck",
+                title="AI Coach · stuck",
+                body=body,
+                severity=0.6,
+                reason="medium",
+                now=now,
+                delivery="inbox",
+                semantic_key="stuck:task-1",
+            )
+
+        items = scheduler.storage.get_inbox_items()
+        assert len(items) == 1
+        assert items[0]["occurrence_count"] == 2
+        assert items[0]["evidence"] == "latest evidence"
 
     def test_user_task_confirmation_is_not_overwritten_by_daemon(self, tmp_path):
         scheduler = CoachScheduler.__new__(CoachScheduler)

@@ -216,7 +216,7 @@ class TestStorageInit:
 
         migrated = Storage(db_path)
 
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 14
         backups = list(tmp_path.glob("legacy-v11.db.bak-v11-*"))
         assert len(backups) == 1
         assert backups[0].stat().st_mode & 0o777 == 0o600
@@ -247,7 +247,7 @@ class TestStorageInit:
     def test_rejects_unknown_newer_schema_without_backup(self, tmp_path):
         db_path = tmp_path / "future.db"
         with closing(sqlite3.connect(db_path)) as conn:
-            conn.execute("PRAGMA user_version = 14")
+            conn.execute("PRAGMA user_version = 15")
 
         with pytest.raises(RuntimeError, match="newer than supported"):
             Storage(db_path)
@@ -263,7 +263,7 @@ class TestStorageInit:
 
         storage = Storage(db_path)
 
-        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 14
         backups = list(tmp_path.glob("version-zero.db.bak-v0-*"))
         assert len(backups) == 1
         with closing(sqlite3.connect(backups[0])) as backup:
@@ -400,6 +400,151 @@ class TestInboxLifecycle:
         assert storage.expire_inbox_items(future) == 1
         assert storage.get_inbox_items() == []
         assert storage.get_inbox_item(item_id)["status"] == "expired"
+
+    def test_semantic_duplicate_updates_open_item_instead_of_adding(self, storage):
+        first = storage.add_inbox_item(
+            "task_confirm",
+            0.4,
+            evidence="first",
+            dedupe_key="event:1",
+            semantic_key="task_confirm:task-1",
+        )
+        second = storage.add_inbox_item(
+            "task_confirm",
+            0.7,
+            evidence="latest",
+            dedupe_key="event:2",
+            semantic_key="task_confirm:task-1",
+        )
+
+        assert second == first
+        item = storage.get_inbox_item(first)
+        assert item["occurrence_count"] == 2
+        assert item["severity"] == pytest.approx(0.7)
+        assert item["evidence"] == "latest"
+        assert item["last_seen_at"]
+        assert len(storage.get_inbox_items()) == 1
+
+    def test_exact_delivery_retry_does_not_increment_occurrences(self, storage):
+        first = storage.add_inbox_item(
+            "stuck",
+            0.6,
+            dedupe_key="event:1",
+            semantic_key="stuck:task-1",
+        )
+        second = storage.add_inbox_item(
+            "stuck",
+            0.6,
+            dedupe_key="event:1",
+            semantic_key="stuck:task-1",
+        )
+
+        assert second == first
+        assert storage.get_inbox_item(first)["occurrence_count"] == 1
+
+    def test_resolved_semantic_item_can_reopen_as_new_item(self, storage):
+        first = storage.add_inbox_item(
+            "stuck", 0.6, semantic_key="stuck:task-1"
+        )
+        storage.resolve_inbox_item(first, "accepted")
+
+        second = storage.add_inbox_item(
+            "stuck", 0.8, semantic_key="stuck:task-1"
+        )
+
+        assert second != first
+        assert storage.get_inbox_item(second)["status"] == "open"
+
+    def test_archive_all_open_items_preserves_audit_rows(self, storage):
+        storage.add_inbox_item("stuck", 0.6)
+        storage.add_inbox_item("task_confirm", 0.4)
+
+        assert storage.archive_open_inbox_items() == 2
+        assert storage.get_inbox_items() == []
+        archived = storage.get_inbox_items(statuses=["expired"], limit=10)
+        assert len(archived) == 2
+
+    def test_bulk_response_reports_each_outcome(self, storage):
+        first = storage.add_inbox_item("stuck", 0.6)
+        second = storage.add_inbox_item("search_loop", 0.5)
+        storage.resolve_inbox_item(second, "dismissed")
+
+        result = storage.resolve_inbox_items(
+            [first, second, 99999], "accepted"
+        )
+
+        assert result == {
+            "updated": 1,
+            "unchanged": 0,
+            "conflict": 1,
+            "not_found": 1,
+        }
+
+
+class TestMessageFeed:
+    def test_message_is_idempotent_and_can_be_marked_read(self, storage):
+        first = storage.add_message(
+            "summary",
+            "AI Coach 摘要",
+            "正文",
+            detail_url="http://127.0.0.1/report",
+            dedupe_key="summary:2026-07-15T14",
+        )
+        second = storage.add_message(
+            "summary",
+            "AI Coach 摘要",
+            "重复正文",
+            dedupe_key="summary:2026-07-15T14",
+        )
+
+        assert second == first
+        assert storage.get_message_health()["counts"]["unread"] == 1
+        assert storage.mark_messages_read([first]) == 1
+        assert storage.mark_messages_read([first]) == 0
+        item = storage.get_messages(statuses=["read"], limit=1)[0]
+        assert item["body"] == "正文"
+        assert item["read_at"]
+
+    def test_mark_all_messages_read(self, storage):
+        storage.add_message("summary", "one", "body one")
+        storage.add_message("daily_report", "two", "body two")
+
+        assert storage.mark_messages_read(all_messages=True) == 2
+        assert storage.get_message_health()["counts"] == {"unread": 0, "read": 2}
+
+    def test_message_retention_deletes_expired_body(self, storage):
+        item_id = storage.add_message("summary", "old", "sensitive body")
+        old = (datetime.now().astimezone() - timedelta(days=31)).isoformat()
+        storage._conn.execute(
+            "UPDATE message_feed SET timestamp = ?, expires_at = ? WHERE id = ?",
+            (old, old, item_id),
+        )
+        storage._conn.commit()
+
+        assert storage.expire_messages() == 1
+        assert storage.get_messages(statuses=["unread", "read"]) == []
+
+
+def test_v14_adds_message_feed_and_inbox_semantic_columns(tmp_path):
+    db_path = tmp_path / "legacy-v13.db"
+    storage = Storage(db_path)
+    item_id = storage.add_inbox_item("stuck", 0.6)
+    storage._conn.execute("DROP INDEX idx_inbox_open_semantic_key")
+    storage._conn.execute("PRAGMA user_version = 13")
+    storage._conn.execute("DROP TABLE IF EXISTS message_feed")
+    for column in ("semantic_key", "occurrence_count", "last_seen_at"):
+        storage._conn.execute(f"ALTER TABLE inbox DROP COLUMN {column}")
+    storage._conn.commit()
+    storage.close()
+
+    migrated = Storage(db_path)
+
+    assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 14
+    assert migrated._table_exists("message_feed")
+    item = migrated.get_inbox_item(item_id)
+    assert item["occurrence_count"] == 1
+    assert item["last_seen_at"] == item["timestamp"]
+    assert len(list(tmp_path.glob("legacy-v13.db.bak-v13-*"))) == 1
 
 
 class TestDeliveryLog:

@@ -1545,7 +1545,7 @@ def notify_test() -> None:
         html_path = generate_html_dashboard(config, target, analysis)
         # Start a temporary webserver for Snap Firefox compatibility
         from aw_coach.webserver import ReportServer
-        server = ReportServer(html_path.parent)
+        server = ReportServer(html_path.parent, db_path=config.db_path)
         server.start()
         detail_url = server.dashboard_url
         click.echo(f"📊 Dashboard generated: {html_path}")
@@ -1598,6 +1598,7 @@ def health() -> None:
         )
         scheduler_error = storage.get_scheduler_state("diagnostic:last_error")
         inbox_health = storage.get_inbox_health()
+        message_health = storage.get_message_health()
         insight_count = len(storage.get_daily_insights(date_type.today().isoformat()))
 
     def _diagnostic(raw: Optional[str]) -> dict:
@@ -1658,6 +1659,11 @@ def health() -> None:
             if inbox_health["oldest_open"]
             else "none"
         )
+    )
+    message_counts = message_health["counts"]
+    click.echo(
+        "messages:       "
+        f"unread={message_counts['unread']} read={message_counts['read']}"
     )
     click.echo(f"daily_insights: {insight_count}")
     if error_diag:
@@ -2372,6 +2378,76 @@ def inbox_accept(item_id: int) -> None:
                 f"Inbox item {item_id} is already {item.get('status')}"
             )
     click.echo(f"已确认 inbox #{item_id}: {item.get('evidence', '')}")
+
+
+@inbox.command("archive-all")
+@click.option("--yes", "confirmed", is_flag=True, help="Skip confirmation")
+def inbox_archive_all(confirmed: bool) -> None:
+    """Archive every currently open inbox item."""
+    from aw_coach.storage import Storage
+
+    if not confirmed:
+        click.confirm("归档全部开放 inbox 项？", abort=True)
+    config = load_config()
+    with Storage(config.db_path) as storage:
+        count = storage.archive_open_inbox_items()
+    click.echo(f"已归档 {count} 条开放 inbox 项。")
+
+
+@main.group()
+def messages() -> None:
+    """View informational coach messages."""
+
+
+@messages.command("list")
+@click.option("--unread", "unread_only", is_flag=True, help="Show unread only")
+@click.option("--limit", default=20, show_default=True)
+def messages_list(unread_only: bool, limit: int) -> None:
+    """List recent informational messages."""
+    from aw_coach.storage import Storage
+
+    config = load_config()
+    with Storage(config.db_path) as storage:
+        items = storage.get_messages(
+            limit=limit,
+            statuses=["unread"] if unread_only else ["unread", "read"],
+        )
+    if not items:
+        click.echo("消息流为空。")
+        return
+    for item in items:
+        click.echo(
+            f"[{item['id']}] {format_local_timestamp(item['timestamp'])} "
+            f"| {item['kind']} | {item['status']} | {item['title']}"
+        )
+        if item.get("body"):
+            click.echo(f"    {item['body']}")
+
+
+@messages.command("read")
+@click.argument("message_id", type=click.IntRange(min=1))
+def messages_read(message_id: int) -> None:
+    """Mark one informational message as read."""
+    from aw_coach.storage import Storage
+
+    config = load_config()
+    with Storage(config.db_path) as storage:
+        updated = storage.mark_messages_read([message_id])
+    if not updated:
+        click.echo(f"消息 #{message_id} 已读或不存在。")
+        return
+    click.echo(f"已将消息 #{message_id} 标记为已读。")
+
+
+@messages.command("read-all")
+def messages_read_all() -> None:
+    """Mark all informational messages as read."""
+    from aw_coach.storage import Storage
+
+    config = load_config()
+    with Storage(config.db_path) as storage:
+        updated = storage.mark_messages_read(all_messages=True)
+    click.echo(f"已将 {updated} 条消息标记为已读。")
 
 
 @main.group()

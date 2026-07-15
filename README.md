@@ -51,6 +51,7 @@ aw-coach report
 aw-coach report --full
 aw-coach insights today
 aw-coach inbox list
+aw-coach messages list
 aw-coach task list
 aw-coach task timeline today
 aw-coach task explain today
@@ -141,6 +142,11 @@ task_confirm_daily_limit = 3
 enabled = true
 project_roots = ["~/projects", "~/下载/activitywatch"]
 
+# Summaries, morning briefs, and daily reports are always kept in the 30-day
+# message feed when enabled. For those informational kinds, `inbox` means
+# feed-only; `notify` and `both` also send a desktop notification. Actionable
+# signals continue to use the inbox with semantic deduplication.
+
 [context_capture]
 enabled = true
 interval_seconds = 60
@@ -171,7 +177,8 @@ classification instead of making external calls.
 
 | Command | Purpose |
 | --- | --- |
-| `aw-coach inbox list/dismiss/accept` | Proactive assistance inbox |
+| `aw-coach inbox list/dismiss/accept/archive-all` | Actionable assistance inbox |
+| `aw-coach messages list/read/read-all` | Informational message feed |
 | `aw-coach insights DATE [--rebuild --json]` | End-of-day background observations |
 | `aw-coach task list/timeline/explain/rebuild/confirm/set/clear/review` | Task timeline, replay, and calibration |
 | `aw-coach debug-day DATE` | Replay diagnostics for raw slices, rules, and task sessions |

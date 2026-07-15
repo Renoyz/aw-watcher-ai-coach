@@ -579,6 +579,7 @@ def test_health_command_reads_local_state(tmp_path):
     assert "last_delivery:" in result.output
     assert "summary=notify" in result.output
     assert "inbox:" in result.output
+    assert "messages:" in result.output
     assert "scheduler_error: none" in result.output
 
 
@@ -598,6 +599,45 @@ def test_inbox_accept_records_distinct_terminal_state(tmp_path):
     assert conflict.exit_code != 0
     with Storage(cfg.db_path) as storage:
         assert storage.get_inbox_item(item_id)["status"] == "accepted"
+
+
+def test_inbox_archive_all_requires_confirmation_and_archives(tmp_path):
+    cfg = SimpleNamespace(db_path=tmp_path / "coach.db")
+    with Storage(cfg.db_path) as storage:
+        storage.add_inbox_item("task_confirm", 0.5)
+        storage.add_inbox_item("stuck", 0.7)
+
+    with patch("aw_coach.cli.load_config", return_value=cfg):
+        runner = CliRunner()
+        aborted = runner.invoke(main, ["inbox", "archive-all"], input="n\n")
+        archived = runner.invoke(main, ["inbox", "archive-all", "--yes"])
+
+    assert aborted.exit_code != 0
+    assert archived.exit_code == 0
+    assert "2" in archived.output
+    with Storage(cfg.db_path) as storage:
+        assert storage.get_inbox_items() == []
+
+
+def test_messages_cli_list_read_and_read_all(tmp_path):
+    cfg = SimpleNamespace(db_path=tmp_path / "coach.db")
+    with Storage(cfg.db_path) as storage:
+        first = storage.add_message("summary", "First", "body one")
+        storage.add_message("daily_report", "Second", "body two")
+
+    with patch("aw_coach.cli.load_config", return_value=cfg):
+        runner = CliRunner()
+        listed = runner.invoke(main, ["messages", "list"])
+        read = runner.invoke(main, ["messages", "read", str(first)])
+        read_all = runner.invoke(main, ["messages", "read-all"])
+
+    assert listed.exit_code == 0
+    assert "First" in listed.output
+    assert "Second" in listed.output
+    assert read.exit_code == 0
+    assert read_all.exit_code == 0
+    with Storage(cfg.db_path) as storage:
+        assert storage.get_message_health()["counts"]["unread"] == 0
 
 
 def test_config_path_command(monkeypatch, tmp_path):

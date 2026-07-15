@@ -1254,6 +1254,9 @@ class CoachScheduler:
             reason="低置信度任务识别，请运行 aw-coach task confirm",
             now=now,
             delivery=self.config.report.delivery.task_confirm,
+            semantic_key=self._action_semantic_key(
+                "task_confirm", state.task_id, state.task_label or state.task_id
+            ),
         )
         if not (result.get("notified") or result.get("inbox")):
             return
@@ -1321,6 +1324,11 @@ class CoachScheduler:
                 reason=decision.reason,
                 now=now,
                 delivery=self.config.report.delivery.medium_signal,
+                semantic_key=self._action_semantic_key(
+                    signal_type,
+                    task_id,
+                    decision.evidence or signal.evidence,
+                ),
             )
             if result.get("notified") or result.get("inbox"):
                 self._mark_agent_delivery(signal_type, task_id, now)
@@ -1358,6 +1366,11 @@ class CoachScheduler:
                     reason=decision.reason,
                     now=now,
                     delivery=self.config.report.delivery.high_severity_signal,
+                    semantic_key=self._action_semantic_key(
+                        signal_type,
+                        task_id,
+                        decision.evidence or signal.evidence,
+                    ),
                 )
                 if result.get("notified"):
                     sm.record_notification(now)
@@ -1389,6 +1402,16 @@ class CoachScheduler:
         raw = f"{signal_type}|{task_id or '-'}"
         digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
         return f"agent_delivery:{digest}"
+
+    @staticmethod
+    def _action_semantic_key(
+        signal_type: str,
+        task_id: Optional[str],
+        evidence: str,
+    ) -> str:
+        subject = task_id or " ".join(evidence.lower().split())
+        digest = hashlib.sha256(subject.encode("utf-8")).hexdigest()[:20]
+        return f"{signal_type}:{digest}"
 
     @staticmethod
     def _to_local_naive(value: datetime) -> datetime:
@@ -1484,6 +1507,8 @@ class CoachScheduler:
         now: datetime,
         delivery: str,
         detail_url: Optional[str] = None,
+        semantic_key: Optional[str] = None,
+        fallback_to_inbox: bool = True,
     ) -> Dict[str, bool]:
         """Deliver one user-facing message and log all channel outcomes."""
         self._restore_notification_gate()
@@ -1579,7 +1604,9 @@ class CoachScheduler:
                         dedupe_key=log_key("notify", "suppressed"),
                     )
 
-        if wants_inbox or (wants_notify and not result["notified"]):
+        if wants_inbox or (
+            fallback_to_inbox and wants_notify and not result["notified"]
+        ):
             try:
                 self.storage.add_inbox_item(
                     signal_type=kind,
@@ -1587,6 +1614,7 @@ class CoachScheduler:
                     evidence=body,
                     reason=inbox_reason,
                     dedupe_key=f"{event_key}:inbox",
+                    semantic_key=semantic_key,
                 )
                 result["inbox"] = True
                 self._record_delivery(
@@ -1634,13 +1662,51 @@ class CoachScheduler:
         prefer_notify: Optional[bool] = None,
         delivery: Optional[str] = None,
     ) -> bool:
-        """Deliver summary via notify or inbox using NotificationGate."""
+        """Persist informational content and optionally send a notification."""
         self._save_summary_archive(kind, title, body, now)
 
         selected = delivery or self._delivery_for_kind(kind)
         if prefer_notify is not None:
             selected = "notify" if prefer_notify else "inbox"
-        result = self._deliver_message(
+
+        if selected == "off":
+            return True
+
+        feed_key = f"{self._message_event_key(kind, title, 'feed', now)}:feed"
+        try:
+            self.storage.add_message(
+                kind,
+                title,
+                body,
+                severity=0.5,
+                detail_url=detail_url,
+                dedupe_key=feed_key,
+            )
+            self._record_delivery(
+                kind,
+                "feed",
+                "sent",
+                "message_feed",
+                title,
+                dedupe_key=feed_key,
+            )
+        except Exception:
+            self._record_delivery(
+                kind,
+                "feed",
+                "failed",
+                "save_failed",
+                title,
+                dedupe_key=f"{feed_key}:failed",
+            )
+            logger.debug("Message feed save failed", exc_info=True)
+            return False
+
+        # For informational kinds, the legacy `inbox` setting now means
+        # feed-only.  Notification suppression must never create action items.
+        if selected == "inbox":
+            return True
+        self._deliver_message(
             kind=kind,
             title=title,
             body=body,
@@ -1648,9 +1714,10 @@ class CoachScheduler:
             reason="摘要存档",
             now=now,
             detail_url=detail_url,
-            delivery=selected,
+            delivery="notify",
+            fallback_to_inbox=False,
         )
-        return selected == "off" or result["notified"] or result["inbox"]
+        return True
 
     def _save_summary_archive(self, kind: str, title: str, body: str, now: datetime) -> None:
         try:

@@ -48,7 +48,8 @@ aw-coach state           # 实时语义状态（需 daemon）
 aw-coach report          # 日报
 aw-coach report --full   # 含 AI 建议
 aw-coach insights today  # 日终额外观察
-aw-coach inbox list      # 查看主动辅助消息
+aw-coach inbox list      # 查看待处理行动项
+aw-coach messages list   # 查看晨报、摘要和日报消息
 aw-coach task list       # 今日任务分布
 aw-coach task timeline today
 aw-coach task explain today
@@ -137,6 +138,10 @@ task_confirm_daily_limit = 3
 enabled = true
 project_roots = ["~/projects", "~/下载/activitywatch"]
 
+# 摘要、晨报和日报启用后始终保存在 30 天消息流中。对这些信息型消息，
+# `inbox` 表示仅写消息流，`notify`/`both` 还会发送桌面通知；行动型信号
+# 继续进入 inbox，并按任务和内容进行语义去重。
+
 [context_capture]
 enabled = true
 interval_seconds = 60
@@ -165,7 +170,8 @@ min_confidence = 0.55
 
 | 命令 | 说明 |
 | --- | --- |
-| `aw-coach inbox list/dismiss/accept` | 主动辅助收件箱 |
+| `aw-coach inbox list/dismiss/accept/archive-all` | 待处理行动项 |
+| `aw-coach messages list/read/read-all` | 晨报、摘要和日报消息流 |
 | `aw-coach insights DATE [--rebuild --json]` | 日终后台额外观察 |
 | `aw-coach task list/timeline/explain/rebuild/confirm/set/clear/review` | 任务时间轴、回放与校准 |
 | `aw-coach debug-day DATE` | 原始切片、规则和任务会话的回放诊断 |

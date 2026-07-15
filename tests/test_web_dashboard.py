@@ -96,6 +96,25 @@ def test_generate_html_dashboard_uses_template(tmp_path):
     assert "new Chart" not in html
 
 
+def test_generated_service_dashboard_includes_action_center_asset(tmp_path):
+    cfg = SimpleNamespace(reports_dir=tmp_path, db_path=tmp_path / "coach.db")
+
+    path = generate_html_dashboard(
+        cfg,
+        date(2026, 5, 30),
+        _analysis(),
+        slices=[_slice()],
+        rules=[_rule()],
+    )
+
+    html = path.read_text(encoding="utf-8")
+    script = path.with_name("action-center.js")
+    assert 'id="action-center"' in html
+    assert 'src="action-center.js"' in html
+    assert script.is_file()
+    assert "/api/inbox/bulk-respond" in script.read_text(encoding="utf-8")
+
+
 def test_interactive_dashboard_contains_correction_script():
     cfg = SimpleNamespace(reports_dir=None)
 
@@ -139,6 +158,12 @@ def test_interactive_dashboard_has_workbench_markers_and_privacy_cues():
     assert "/api/screenshot-events" in html
     assert "/api/daily-insights" in html
     assert "/api/visual-timeline" in html
+    assert 'id="action-center"' in html
+    assert 'id="message-feed"' in html
+    assert 'id="inbox-open-count"' in html
+    assert 'id="message-unread-count"' in html
+    assert "/api/inbox/bulk-respond" in html
+    assert "/api/messages/read" in html
 
 
 def test_static_dashboard_excludes_interactive_endpoints_and_has_evidence_fallback():
@@ -159,6 +184,8 @@ def test_static_dashboard_excludes_interactive_endpoints_and_has_evidence_fallba
     assert "/api/summary" not in html
     assert "/api/screenshot-events" not in html
     assert "/api/daily-insights" not in html
+    assert 'id="action-center"' not in html
+    assert 'id="message-feed"' not in html
 
 
 def test_static_dashboard_renders_persisted_visual_timeline(tmp_path):
@@ -578,6 +605,62 @@ def test_interactive_server_inbox_response_lifecycle(tmp_path):
         assert storage.get_inbox_item(item_id)["status"] == "accepted"
 
 
+def test_interactive_server_action_center_api(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path,
+        analysis=AnalysisConfig(),
+    )
+    with Storage(cfg.db_path) as storage:
+        first = storage.add_inbox_item("task_confirm", 0.5)
+        second = storage.add_inbox_item("stuck", 0.7)
+        storage.add_message("summary", "AI Coach 摘要", "message body")
+
+    with patch.object(DataCollector, "__init__", lambda self, **kw: None), \
+         patch.object(DataCollector, "fetch_range", return_value=[_slice()]):
+        server = InteractiveReportServer(cfg, date(2026, 5, 30), port=0)
+        server.start()
+        try:
+            opener, origin = _authenticated_opener(server)
+            with opener.open(f"{server.url}api/inbox", timeout=5) as response:
+                inbox = json.loads(response.read())
+            assert inbox["counts"]["open"] == 2
+            assert {item["id"] for item in inbox["items"]} == {first, second}
+
+            with opener.open(f"{server.url}api/messages", timeout=5) as response:
+                messages = json.loads(response.read())
+            assert messages["counts"]["unread"] == 1
+            assert messages["items"][0]["body"] == "message body"
+
+            bulk = request.Request(
+                f"{server.url}api/inbox/bulk-respond",
+                data=json.dumps(
+                    {"ids": [first, second], "action": "accept"}
+                ).encode(),
+                headers={"Content-Type": "application/json", "Origin": origin},
+                method="POST",
+            )
+            with opener.open(bulk, timeout=5) as response:
+                result = json.loads(response.read())
+            assert result["outcomes"]["updated"] == 2
+
+            read_all = request.Request(
+                f"{server.url}api/messages/read",
+                data=json.dumps({"all": True}).encode(),
+                headers={"Content-Type": "application/json", "Origin": origin},
+                method="POST",
+            )
+            with opener.open(read_all, timeout=5) as response:
+                result = json.loads(response.read())
+            assert result["updated"] == 1
+        finally:
+            server.stop()
+
+    with Storage(cfg.db_path) as storage:
+        assert storage.get_inbox_items() == []
+        assert storage.get_message_health()["counts"]["unread"] == 0
+
+
 def test_interactive_server_security_headers_and_body_limit(tmp_path):
     cfg = SimpleNamespace(
         db_path=tmp_path / "coach.db",
@@ -639,5 +722,35 @@ def test_static_report_server_requires_bootstrap_token(tmp_path):
 
         with opener.open(bootstrap_url, timeout=5) as response:
             assert response.read() == b"<h1>private</h1>"
+    finally:
+        server.stop()
+
+
+def test_static_report_server_exposes_authenticated_action_center_api(tmp_path):
+    (tmp_path / "index.html").write_text("<h1>private</h1>", encoding="utf-8")
+    db_path = tmp_path / "coach.db"
+    with Storage(db_path) as storage:
+        item_id = storage.add_inbox_item("stuck", 0.7)
+        storage.add_message("summary", "Summary", "body")
+    server = ReportServer(tmp_path, port=0, db_path=db_path)
+    server.start()
+    try:
+        opener = request.build_opener(request.HTTPCookieProcessor(CookieJar()))
+        with opener.open(server.dashboard_url, timeout=5):
+            pass
+        origin = f"http://127.0.0.1:{server.port}"
+        with opener.open(f"{origin}/api/inbox", timeout=5) as response:
+            assert json.loads(response.read())["counts"]["open"] == 1
+        with opener.open(f"{origin}/api/messages", timeout=5) as response:
+            assert json.loads(response.read())["counts"]["unread"] == 1
+
+        respond = request.Request(
+            f"{origin}/api/inbox/respond",
+            data=json.dumps({"id": item_id, "action": "accept"}).encode(),
+            headers={"Content-Type": "application/json", "Origin": origin},
+            method="POST",
+        )
+        with opener.open(respond, timeout=5) as response:
+            assert json.loads(response.read())["status"] == "accepted"
     finally:
         server.stop()

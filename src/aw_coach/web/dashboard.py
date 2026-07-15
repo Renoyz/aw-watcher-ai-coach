@@ -49,6 +49,7 @@ def dashboard_html(
     slices=None,
     rules=None,
     interactive: bool = False,
+    action_center: bool = False,
     script_nonce: str = "",
 ) -> str:
     suggestions = ReportGenerator(config)._generate_suggestions(analysis, is_weekly=False)
@@ -96,6 +97,48 @@ def dashboard_html(
         if interactive
         else ""
     )
+    show_action_center = interactive or action_center
+    action_center_nav = (
+        '<a href="#action-center">待处理 <span id="inbox-open-count" '
+        'class="nav-badge">0</span></a>'
+        '<a href="#message-feed">消息 <span id="message-unread-count" '
+        'class="nav-badge">0</span></a>'
+        if show_action_center
+        else ""
+    )
+    action_center_panel = (
+        """
+    <section id="action-center" class="section">
+      <div class="section-heading">
+        <h2>待处理行动项</h2>
+        <div class="section-actions">
+          <button id="inbox-handle-all" class="secondary-button" type="button">
+            全部标记已处理
+          </button>
+          <button id="inbox-dismiss-all" class="secondary-button" type="button">全部忽略</button>
+        </div>
+      </div>
+      <div id="inbox-status" class="action-status" role="status" aria-live="polite"></div>
+      <div id="inbox-list" class="action-list"><p class="empty">正在加载待处理行动项…</p></div>
+    </section>
+
+    <section id="message-feed" class="section">
+      <div class="section-heading">
+        <h2>消息</h2>
+        <button id="message-read-all" class="secondary-button" type="button">全部标记已读</button>
+      </div>
+      <div id="message-status" class="action-status" role="status" aria-live="polite"></div>
+      <div id="message-list" class="action-list"><p class="empty">正在加载消息…</p></div>
+    </section>
+        """
+        if show_action_center
+        else ""
+    )
+    action_center_script_tag = (
+        '<script src="action-center.js"></script>'
+        if action_center and not interactive
+        else ""
+    )
 
     return render_template(
         "dashboard.html",
@@ -118,6 +161,9 @@ def dashboard_html(
             "heatmap_html": heatmap_html,
             "evidence_panel_html": evidence_panel,
             "visual_timeline_html": visual_timeline_html,
+            "action_center_nav": action_center_nav,
+            "action_center_panel": action_center_panel,
+            "action_center_script_tag": action_center_script_tag,
             "correction_panel": correction_panel,
             "ai_summary_hint": ai_summary_hint,
             "ai_summary_disabled": "" if interactive else "disabled",
@@ -164,11 +210,23 @@ def generate_html_dashboard(
     slices=None,
     rules=None,
 ) -> Path:
-    html = dashboard_html(config, target, analysis, slices=slices, rules=rules)
+    action_center = getattr(config, "db_path", None) is not None
+    html = dashboard_html(
+        config,
+        target,
+        analysis,
+        slices=slices,
+        rules=rules,
+        action_center=action_center,
+    )
     web_dir = config.reports_dir / "web"
     web_dir.mkdir(parents=True, exist_ok=True)
     html_path = web_dir / "index.html"
     html_path.write_text(html, encoding="utf-8")
+    if action_center:
+        (web_dir / "action-center.js").write_text(
+            _action_center_script(), encoding="utf-8"
+        )
     return html_path
 
 
@@ -203,7 +261,11 @@ const endpoint = {
   corrections: "/api/corrections",
   screenshotEvents: "/api/screenshot-events",
   dailyInsights: "/api/daily-insights",
-  visualTimeline: "/api/visual-timeline"
+  visualTimeline: "/api/visual-timeline",
+  inbox: "/api/inbox",
+  inboxBulk: "/api/inbox/bulk-respond",
+  messages: "/api/messages",
+  messagesRead: "/api/messages/read"
 };
 const statusBox = document.getElementById("correction-status");
 const summaryButton = document.getElementById("ai-summary-button");
@@ -215,6 +277,15 @@ const evidencePanels = document.getElementById("evidence-panels");
 const screenshotEventsList = document.getElementById("screenshot-events-list");
 const dailyInsightsList = document.getElementById("daily-insights-list");
 const visualTimelineList = document.getElementById("visual-timeline-list");
+const inboxList = document.getElementById("inbox-list");
+const inboxStatus = document.getElementById("inbox-status");
+const inboxOpenCount = document.getElementById("inbox-open-count");
+const inboxHandleAll = document.getElementById("inbox-handle-all");
+const inboxDismissAll = document.getElementById("inbox-dismiss-all");
+const messageList = document.getElementById("message-list");
+const messageStatus = document.getElementById("message-status");
+const messageUnreadCount = document.getElementById("message-unread-count");
+const messageReadAll = document.getElementById("message-read-all");
 
 function showStatus(message, isError = false) {
   if (!statusBox) return;
@@ -306,6 +377,216 @@ function renderVisualTimeline(items, status) {
     visualTimelineList.appendChild(row);
   });
 }
+
+function setActionStatus(node, message, isError = false) {
+  if (!node) return;
+  node.textContent = message;
+  node.className = isError ? "action-status error" : "action-status";
+}
+
+async function postJson(url, payload) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "Accept": "application/json"},
+    body: JSON.stringify(payload)
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || "操作失败");
+  return body;
+}
+
+function actionButton(label, action, itemId, primary = false) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = primary ? "action-button primary" : "action-button danger";
+  button.dataset.action = action;
+  button.dataset.itemId = String(itemId);
+  button.textContent = label;
+  return button;
+}
+
+function renderInbox(payload) {
+  if (!inboxList) return;
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const count = Number(payload.counts && payload.counts.open || items.length);
+  if (inboxOpenCount) inboxOpenCount.textContent = String(count);
+  inboxList.replaceChildren();
+  if (items.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "暂无待处理行动项。";
+    inboxList.appendChild(empty);
+    return;
+  }
+  items.forEach((item) => {
+    const card = document.createElement("article");
+    card.className = "action-card";
+    card.dataset.itemId = String(item.id);
+    const title = document.createElement("div");
+    title.className = "action-card-title";
+    title.textContent = item.signal_type || "行动项";
+    const meta = document.createElement("div");
+    meta.className = "action-card-meta";
+    const occurrences = Number(item.occurrence_count || 1);
+    meta.textContent = `${item.local_last_seen || item.local_timestamp || ""} · ` +
+      `严重度 ${Number(item.severity || 0).toFixed(1)} · 出现 ${occurrences} 次`;
+    const body = document.createElement("div");
+    body.className = "action-card-body";
+    body.textContent = item.evidence || item.reason || "";
+    const actions = document.createElement("div");
+    actions.className = "action-card-actions";
+    actions.appendChild(actionButton("标记已处理", "accept", item.id, true));
+    actions.appendChild(actionButton("忽略", "dismiss", item.id));
+    card.appendChild(title);
+    card.appendChild(meta);
+    card.appendChild(body);
+    card.appendChild(actions);
+    inboxList.appendChild(card);
+  });
+}
+
+function safeDetailLink(value) {
+  if (!value) return null;
+  try {
+    const url = new URL(value, window.location.origin);
+    if (!['http:', 'https:'].includes(url.protocol)) return null;
+    const link = document.createElement("a");
+    link.className = "message-link";
+    link.href = url.href;
+    link.textContent = "查看详情";
+    link.rel = "noreferrer";
+    return link;
+  } catch (error) {
+    return null;
+  }
+}
+
+function renderMessages(payload) {
+  if (!messageList) return;
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const unread = Number(payload.counts && payload.counts.unread || 0);
+  if (messageUnreadCount) messageUnreadCount.textContent = String(unread);
+  messageList.replaceChildren();
+  if (items.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "暂无消息。";
+    messageList.appendChild(empty);
+    return;
+  }
+  items.forEach((item) => {
+    const card = document.createElement("article");
+    card.className = item.status === "unread" ? "action-card unread" : "action-card";
+    const title = document.createElement("div");
+    title.className = "action-card-title";
+    title.textContent = item.title || item.kind || "AI Coach 消息";
+    const meta = document.createElement("div");
+    meta.className = "action-card-meta";
+    const readState = item.status === "unread" ? "未读" : "已读";
+    meta.textContent = `${item.local_timestamp || ""} · ${readState}`;
+    const body = document.createElement("div");
+    body.className = "action-card-body";
+    body.textContent = item.body || "";
+    card.appendChild(title);
+    card.appendChild(meta);
+    card.appendChild(body);
+    const actions = document.createElement("div");
+    actions.className = "action-card-actions";
+    const link = safeDetailLink(item.detail_url);
+    if (link) actions.appendChild(link);
+    if (item.status === "unread") {
+      actions.appendChild(actionButton("标记已读", "read", item.id, true));
+    }
+    card.appendChild(actions);
+    messageList.appendChild(card);
+  });
+}
+
+async function loadActionCenter() {
+  if (!inboxList || !messageList) return;
+  try {
+    const [inboxResponse, messageResponse] = await Promise.all([
+      fetch(endpoint.inbox, {headers: {"Accept": "application/json"}}),
+      fetch(endpoint.messages, {headers: {"Accept": "application/json"}})
+    ]);
+    const inboxPayload = await inboxResponse.json().catch(() => ({}));
+    const messagePayload = await messageResponse.json().catch(() => ({}));
+    if (!inboxResponse.ok || !messageResponse.ok) throw new Error("行动中心加载失败");
+    renderInbox(inboxPayload);
+    renderMessages(messagePayload);
+  } catch (error) {
+    setActionStatus(inboxStatus, error.message || "行动中心加载失败", true);
+  }
+}
+
+if (inboxList) {
+  inboxList.addEventListener("click", async (event) => {
+    const button = event.target.closest("button[data-action]");
+    if (!button) return;
+    button.disabled = true;
+    try {
+      await postJson("/api/inbox/respond", {
+        id: Number(button.dataset.itemId),
+        action: button.dataset.action
+      });
+      setActionStatus(inboxStatus, "行动项已更新。");
+      await loadActionCenter();
+    } catch (error) {
+      setActionStatus(inboxStatus, error.message || "更新失败", true);
+      button.disabled = false;
+    }
+  });
+}
+
+async function respondToVisibleInbox(action) {
+  if (!inboxList) return;
+  const ids = Array.from(inboxList.querySelectorAll("[data-item-id]"))
+    .map((node) => Number(node.dataset.itemId)).filter((value) => value > 0);
+  if (ids.length === 0) return;
+  await postJson(endpoint.inboxBulk, {ids, action});
+  await loadActionCenter();
+}
+
+if (inboxHandleAll) inboxHandleAll.addEventListener("click", async () => {
+  try {
+    await respondToVisibleInbox("accept");
+    setActionStatus(inboxStatus, "可见行动项已全部标记为已处理。");
+  } catch (error) {
+    setActionStatus(inboxStatus, error.message || "批量更新失败", true);
+  }
+});
+if (inboxDismissAll) inboxDismissAll.addEventListener("click", async () => {
+  try {
+    await respondToVisibleInbox("dismiss");
+    setActionStatus(inboxStatus, "可见行动项已全部忽略。");
+  } catch (error) {
+    setActionStatus(inboxStatus, error.message || "批量更新失败", true);
+  }
+});
+
+if (messageList) messageList.addEventListener("click", async (event) => {
+  const button = event.target.closest('button[data-action="read"]');
+  if (!button) return;
+  button.disabled = true;
+  try {
+    await postJson(endpoint.messagesRead, {ids: [Number(button.dataset.itemId)]});
+    setActionStatus(messageStatus, "消息已标记为已读。");
+    await loadActionCenter();
+  } catch (error) {
+    setActionStatus(messageStatus, error.message || "更新失败", true);
+    button.disabled = false;
+  }
+});
+
+if (messageReadAll) messageReadAll.addEventListener("click", async () => {
+  try {
+    await postJson(endpoint.messagesRead, {all: true});
+    setActionStatus(messageStatus, "全部消息已标记为已读。");
+    await loadActionCenter();
+  } catch (error) {
+    setActionStatus(messageStatus, error.message || "更新失败", true);
+  }
+});
 
 async function loadWorkbenchData() {
   if (!evidenceLoading || !evidencePanels) {
@@ -489,4 +770,220 @@ async function refreshTimeline() {
 
 window.setInterval(refreshTimeline, 60000);
 loadWorkbenchData();
+loadActionCenter();
+"""
+
+
+def _action_center_script() -> str:
+    return """
+const actionEndpoints = {
+  inbox: "/api/inbox",
+  inboxRespond: "/api/inbox/respond",
+  inboxBulk: "/api/inbox/bulk-respond",
+  messages: "/api/messages",
+  messagesRead: "/api/messages/read"
+};
+const inboxList = document.getElementById("inbox-list");
+const inboxStatus = document.getElementById("inbox-status");
+const inboxOpenCount = document.getElementById("inbox-open-count");
+const inboxHandleAll = document.getElementById("inbox-handle-all");
+const inboxDismissAll = document.getElementById("inbox-dismiss-all");
+const messageList = document.getElementById("message-list");
+const messageStatus = document.getElementById("message-status");
+const messageUnreadCount = document.getElementById("message-unread-count");
+const messageReadAll = document.getElementById("message-read-all");
+
+function setStatus(node, message, isError = false) {
+  if (!node) return;
+  node.textContent = message;
+  node.className = isError ? "action-status error" : "action-status";
+}
+
+async function postAction(url, payload) {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {"Content-Type": "application/json", "Accept": "application/json"},
+    body: JSON.stringify(payload)
+  });
+  const body = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(body.error || "操作失败");
+  return body;
+}
+
+function makeButton(label, action, itemId, primary = false) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = primary ? "action-button primary" : "action-button danger";
+  button.dataset.action = action;
+  button.dataset.itemId = String(itemId);
+  button.textContent = label;
+  return button;
+}
+
+function renderInbox(payload) {
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const count = Number(payload.counts && payload.counts.open || items.length);
+  if (inboxOpenCount) inboxOpenCount.textContent = String(count);
+  inboxList.replaceChildren();
+  if (items.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "暂无待处理行动项。";
+    inboxList.appendChild(empty);
+    return;
+  }
+  items.forEach((item) => {
+    const card = document.createElement("article");
+    card.className = "action-card";
+    card.dataset.itemId = String(item.id);
+    const title = document.createElement("div");
+    title.className = "action-card-title";
+    title.textContent = item.signal_type || "行动项";
+    const meta = document.createElement("div");
+    meta.className = "action-card-meta";
+    meta.textContent = `${item.local_last_seen || item.local_timestamp || ""} · ` +
+      `严重度 ${Number(item.severity || 0).toFixed(1)} · ` +
+      `出现 ${Number(item.occurrence_count || 1)} 次`;
+    const body = document.createElement("div");
+    body.className = "action-card-body";
+    body.textContent = item.evidence || item.reason || "";
+    const actions = document.createElement("div");
+    actions.className = "action-card-actions";
+    actions.appendChild(makeButton("标记已处理", "accept", item.id, true));
+    actions.appendChild(makeButton("忽略", "dismiss", item.id));
+    card.append(title, meta, body, actions);
+    inboxList.appendChild(card);
+  });
+}
+
+function detailLink(value) {
+  if (!value) return null;
+  try {
+    const url = new URL(value, window.location.origin);
+    if (!["http:", "https:"].includes(url.protocol)) return null;
+    const link = document.createElement("a");
+    link.className = "message-link";
+    link.href = url.href;
+    link.textContent = "查看详情";
+    link.rel = "noreferrer";
+    return link;
+  } catch (error) {
+    return null;
+  }
+}
+
+function renderMessages(payload) {
+  const items = Array.isArray(payload.items) ? payload.items : [];
+  const unread = Number(payload.counts && payload.counts.unread || 0);
+  if (messageUnreadCount) messageUnreadCount.textContent = String(unread);
+  messageList.replaceChildren();
+  if (items.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "暂无消息。";
+    messageList.appendChild(empty);
+    return;
+  }
+  items.forEach((item) => {
+    const card = document.createElement("article");
+    card.className = item.status === "unread" ? "action-card unread" : "action-card";
+    const title = document.createElement("div");
+    title.className = "action-card-title";
+    title.textContent = item.title || item.kind || "AI Coach 消息";
+    const meta = document.createElement("div");
+    meta.className = "action-card-meta";
+    const readState = item.status === "unread" ? "未读" : "已读";
+    meta.textContent = `${item.local_timestamp || ""} · ${readState}`;
+    const body = document.createElement("div");
+    body.className = "action-card-body";
+    body.textContent = item.body || "";
+    const actions = document.createElement("div");
+    actions.className = "action-card-actions";
+    const link = detailLink(item.detail_url);
+    if (link) actions.appendChild(link);
+    if (item.status === "unread") {
+      actions.appendChild(makeButton("标记已读", "read", item.id, true));
+    }
+    card.append(title, meta, body, actions);
+    messageList.appendChild(card);
+  });
+}
+
+async function loadActionCenter() {
+  try {
+    const [inboxResponse, messageResponse] = await Promise.all([
+      fetch(actionEndpoints.inbox, {headers: {"Accept": "application/json"}}),
+      fetch(actionEndpoints.messages, {headers: {"Accept": "application/json"}})
+    ]);
+    const inbox = await inboxResponse.json().catch(() => ({}));
+    const messages = await messageResponse.json().catch(() => ({}));
+    if (!inboxResponse.ok || !messageResponse.ok) throw new Error("行动中心加载失败");
+    renderInbox(inbox);
+    renderMessages(messages);
+  } catch (error) {
+    setStatus(inboxStatus, error.message || "行动中心加载失败", true);
+  }
+}
+
+inboxList.addEventListener("click", async (event) => {
+  const button = event.target.closest("button[data-action]");
+  if (!button) return;
+  button.disabled = true;
+  try {
+    await postAction(actionEndpoints.inboxRespond, {
+      id: Number(button.dataset.itemId), action: button.dataset.action
+    });
+    setStatus(inboxStatus, "行动项已更新。");
+    await loadActionCenter();
+  } catch (error) {
+    setStatus(inboxStatus, error.message || "更新失败", true);
+    button.disabled = false;
+  }
+});
+
+async function respondVisible(action) {
+  const ids = Array.from(inboxList.querySelectorAll("[data-item-id]"))
+    .map((node) => Number(node.dataset.itemId)).filter((value) => value > 0);
+  if (!ids.length) return;
+  await postAction(actionEndpoints.inboxBulk, {ids, action});
+  await loadActionCenter();
+}
+
+inboxHandleAll.addEventListener("click", async () => {
+  try {
+    await respondVisible("accept");
+    setStatus(inboxStatus, "可见行动项已全部标记为已处理。");
+  } catch (error) {
+    setStatus(inboxStatus, error.message || "批量更新失败", true);
+  }
+});
+inboxDismissAll.addEventListener("click", async () => {
+  try {
+    await respondVisible("dismiss");
+    setStatus(inboxStatus, "可见行动项已全部忽略。");
+  } catch (error) {
+    setStatus(inboxStatus, error.message || "批量更新失败", true);
+  }
+});
+messageList.addEventListener("click", async (event) => {
+  const button = event.target.closest('button[data-action="read"]');
+  if (!button) return;
+  try {
+    await postAction(actionEndpoints.messagesRead, {ids: [Number(button.dataset.itemId)]});
+    setStatus(messageStatus, "消息已标记为已读。");
+    await loadActionCenter();
+  } catch (error) {
+    setStatus(messageStatus, error.message || "更新失败", true);
+  }
+});
+messageReadAll.addEventListener("click", async () => {
+  try {
+    await postAction(actionEndpoints.messagesRead, {all: true});
+    setStatus(messageStatus, "全部消息已标记为已读。");
+    await loadActionCenter();
+  } catch (error) {
+    setStatus(messageStatus, error.message || "更新失败", true);
+  }
+});
+loadActionCenter();
 """
