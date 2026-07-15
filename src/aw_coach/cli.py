@@ -1602,6 +1602,10 @@ def health() -> None:
         inbox_health = storage.get_inbox_health()
         message_health = storage.get_message_health()
         insight_count = len(storage.get_daily_insights(date_type.today().isoformat()))
+        visual_today = storage.get_screenshot_events(
+            date_type.today().isoformat(), limit=1000
+        )
+        visual_latest = storage.get_latest_screenshot_event()
 
     def _diagnostic(raw: Optional[str]) -> dict:
         try:
@@ -1632,6 +1636,68 @@ def health() -> None:
                f"daily={config.report.delivery.daily_report}, "
                f"medium={config.report.delivery.medium_signal}")
     click.echo(f"llm_timeout:    {config.report.llm_timeout_seconds}s")
+    vision = getattr(config, "vision", None)
+    screenshot = getattr(config, "screenshot", None)
+    vision_enabled = bool(
+        getattr(vision, "enabled", False) and getattr(screenshot, "enabled", False)
+    )
+    vision_interval = int(getattr(vision, "interval_minutes", 10))
+    vision_timeout = int(getattr(vision, "timeout_seconds", 90))
+    vision_hour_limit = int(getattr(vision, "max_per_hour", 6))
+    vision_day_limit = int(getattr(vision, "max_per_day", 72))
+    click.echo(
+        "vision:         "
+        f"{'enabled' if vision_enabled else 'disabled'} "
+        f"cadence={vision_interval}m timeout={vision_timeout}s "
+        f"limit={vision_hour_limit}/h,{vision_day_limit}/24h"
+    )
+    remote_visual = [
+        item
+        for item in visual_today
+        if item.get("vision_status") in {"pending", "ok", "failed"}
+    ]
+    visual_ok = sum(item.get("vision_status") == "ok" for item in remote_visual)
+    visual_failed = sum(
+        item.get("vision_status") == "failed" for item in remote_visual
+    )
+    visual_pending = sum(
+        item.get("vision_status") == "pending" for item in remote_visual
+    )
+    click.echo(
+        "vision_today:   "
+        f"attempts={len(remote_visual)} ok={visual_ok} "
+        f"failed={visual_failed} pending={visual_pending}"
+    )
+    if visual_latest:
+        latency = visual_latest.get("vision_latency_ms")
+        latency_text = (
+            f"{float(latency) / 1000:.1f}s"
+            if isinstance(latency, (int, float))
+            else "unknown"
+        )
+        click.echo(
+            "vision_last:    "
+            f"{_format_health_time(str(visual_latest.get('timestamp') or ''))} "
+            f"status={visual_latest.get('vision_status') or 'unknown'} "
+            f"error={visual_latest.get('vision_error_code') or 'none'} "
+            f"latency={latency_text} "
+            f"request={visual_latest.get('vision_request_id') or 'none'}"
+        )
+        try:
+            deadline = parse_stored_timestamp(
+                str(visual_latest.get("timestamp") or "")
+            ) + timedelta(minutes=vision_interval)
+            next_visual = (
+                deadline.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+                if deadline > datetime.now().astimezone()
+                else "eligible"
+            )
+        except (TypeError, ValueError):
+            next_visual = "unknown"
+    else:
+        click.echo("vision_last:    none")
+        next_visual = "eligible" if vision_enabled else "disabled"
+    click.echo(f"vision_next:    {next_visual}")
     click.echo(
         f"cost:           ${total_cost:.2f}/${config.cost.monthly_budget_usd:.2f}"
     )

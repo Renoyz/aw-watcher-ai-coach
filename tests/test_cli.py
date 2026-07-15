@@ -562,11 +562,35 @@ def test_health_command_reads_local_state(tmp_path):
         db_path=tmp_path / "coach.db",
         report=ReportConfig(),
         cost=CostConfig(monthly_budget_usd=5.0),
+        screenshot=SimpleNamespace(enabled=True),
+        vision=SimpleNamespace(
+            enabled=True,
+            interval_minutes=5,
+            timeout_seconds=90,
+            max_per_hour=12,
+            max_per_day=144,
+        ),
     )
     with Storage(cfg.db_path) as storage:
         storage.set_scheduler_state("last_hourly", "2026-06-17T09:00:00")
         storage.set_scheduler_state("last_summary", "2026-06-17T09:30:00")
         storage.record_delivery("summary", "notify", "sent", "ok", "AI Coach 摘要")
+        storage.save_screenshot_event(
+            timestamp="2026-06-17T10:00:00+08:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.8,
+            trigger_reason="periodic_5min",
+            diff_ratio=0.2,
+            content_type="code",
+            brightness=0.5,
+            ocr_text=None,
+            vision_status="failed",
+            vision_error_code="timeout",
+            vision_latency_ms=90000,
+            state_snapshot_id=None,
+        )
 
     with patch("aw_coach.cli.load_config", return_value=cfg), \
          patch("aw_coach.cli.shutil.which", return_value=None):
@@ -581,6 +605,9 @@ def test_health_command_reads_local_state(tmp_path):
     assert "inbox:" in result.output
     assert "messages:" in result.output
     assert "scheduler_error: none" in result.output
+    assert "vision:         enabled cadence=5m timeout=90s limit=12/h,144/24h" in result.output
+    assert "vision_today:" in result.output
+    assert "timeout" in result.output
 
 
 def test_inbox_accept_records_distinct_terminal_state(tmp_path):

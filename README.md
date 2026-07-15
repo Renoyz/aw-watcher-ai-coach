@@ -163,11 +163,17 @@ provider = "openai_compatible"
 api_key = "${KIMI_API_KEY}"
 base_url = "https://api.moonshot.cn/v1"
 model = "kimi-k2.7-code"
+timeout_seconds = 90
 interval_minutes = 10
 max_per_hour = 6
 max_per_day = 72
 min_confidence = 0.55
 ```
+
+The interval is enforced against the latest persisted attempt, so daemon restarts
+do not trigger an early request. `aw-coach health` and the visual workbench report
+attempt counts, latency, request IDs, and safe error categories without storing
+the source screenshot.
 
 With the default `hybrid` backend, the classifier stays local-only until
 `ai.openai.api_key` is configured. Without an API key it falls back to rule-only

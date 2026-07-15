@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import base64
 import json
+import socket
+import time
 import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass, field
@@ -38,12 +40,46 @@ class VisionActivityResult:
     confidence: float = 0.0
     concerns: List[str] = field(default_factory=list)
     raw_response: str = ""
+    request_id: str = ""
+    latency_ms: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
         if not self.raw_response:
             data.pop("raw_response", None)
+        if not self.request_id:
+            data.pop("request_id", None)
+        if not self.latency_ms:
+            data.pop("latency_ms", None)
         return data
+
+
+@dataclass
+class ChatCompletionResponse:
+    payload: Dict[str, Any]
+    request_id: str = ""
+    latency_ms: int = 0
+    http_status: int = 200
+
+
+class VisionRequestError(RuntimeError):
+    """Safe, structured failure raised by the remote vision client."""
+
+    def __init__(
+        self,
+        code: str,
+        *,
+        http_status: Optional[int] = None,
+        latency_ms: int = 0,
+        request_id: str = "",
+        raw_response: str = "",
+    ) -> None:
+        super().__init__(code)
+        self.code = code
+        self.http_status = http_status
+        self.latency_ms = max(0, int(latency_ms))
+        self.request_id = str(request_id or "")
+        self.raw_response = str(raw_response or "")[:32768]
 
 
 def build_headers(api_key: str) -> Dict[str, str]:
@@ -141,7 +177,21 @@ def call_chat_completions(
     api_key: str,
     payload: Dict[str, Any],
     timeout: float,
-) -> Dict[str, Any]:
+) -> ChatCompletionResponse:
+    started = time.monotonic()
+
+    def elapsed_ms() -> int:
+        return max(0, round((time.monotonic() - started) * 1000))
+
+    def header_request_id(headers: Any) -> str:
+        if headers is None:
+            return ""
+        for name in ("x-request-id", "request-id", "x-moonshot-request-id"):
+            value = headers.get(name)
+            if value:
+                return str(value)
+        return ""
+
     body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         endpoint_url(base_url),
@@ -152,14 +202,53 @@ def call_chat_completions(
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             response_body = response.read().decode("utf-8", errors="replace")
+            status = int(getattr(response, "status", 200) or 200)
+            request_id = header_request_id(getattr(response, "headers", None))
     except urllib.error.HTTPError as exc:
-        raise RuntimeError(f"http_{exc.code}") from exc
+        try:
+            error_body = exc.read(32769).decode("utf-8", errors="replace")
+        except (OSError, ValueError):
+            error_body = ""
+        raise VisionRequestError(
+            "http_error",
+            http_status=exc.code,
+            latency_ms=elapsed_ms(),
+            request_id=header_request_id(getattr(exc, "headers", None)),
+            raw_response=error_body,
+        ) from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError("request_failed") from exc
-    parsed = json.loads(response_body)
+        code = (
+            "timeout"
+            if isinstance(exc.reason, (TimeoutError, socket.timeout))
+            else "network_error"
+        )
+        raise VisionRequestError(code, latency_ms=elapsed_ms()) from exc
+    except (TimeoutError, socket.timeout) as exc:
+        raise VisionRequestError("timeout", latency_ms=elapsed_ms()) from exc
+    try:
+        parsed = json.loads(response_body)
+    except json.JSONDecodeError as exc:
+        raise VisionRequestError(
+            "invalid_http_json",
+            http_status=status,
+            latency_ms=elapsed_ms(),
+            request_id=request_id,
+            raw_response=response_body,
+        ) from exc
     if not isinstance(parsed, dict):
-        raise RuntimeError("API response must be a JSON object")
-    return parsed
+        raise VisionRequestError(
+            "invalid_response",
+            http_status=status,
+            latency_ms=elapsed_ms(),
+            request_id=request_id,
+            raw_response=response_body,
+        )
+    return ChatCompletionResponse(
+        payload=parsed,
+        request_id=request_id or str(parsed.get("id") or ""),
+        latency_ms=elapsed_ms(),
+        http_status=status,
+    )
 
 
 def extract_message_content(response: Dict[str, Any]) -> str:
@@ -212,15 +301,45 @@ class OpenAICompatibleVisionClient:
             max_tokens=self.max_tokens,
             temperature=self.temperature,
         )
-        response = call_chat_completions(
+        called = call_chat_completions(
             base_url=self.base_url,
             api_key=self.api_key,
             payload=payload,
             timeout=self.timeout_seconds,
         )
-        raw_response = extract_message_content(response)
-        result = normalize_vision_result(parse_vision_json(raw_response))
+        if isinstance(called, ChatCompletionResponse):
+            response = called.payload
+            request_id = called.request_id
+            latency_ms = called.latency_ms
+            http_status = called.http_status
+        else:
+            # Preserve compatibility with small injected test doubles.
+            response = called
+            request_id = str(response.get("id") or "")
+            latency_ms = 0
+            http_status = 200
+        try:
+            raw_response = extract_message_content(response)
+        except RuntimeError as exc:
+            raise VisionRequestError(
+                "invalid_response",
+                http_status=http_status,
+                latency_ms=latency_ms,
+                request_id=request_id,
+            ) from exc
+        try:
+            result = normalize_vision_result(parse_vision_json(raw_response))
+        except (json.JSONDecodeError, ValueError) as exc:
+            raise VisionRequestError(
+                "invalid_model_json",
+                http_status=http_status,
+                latency_ms=latency_ms,
+                request_id=request_id,
+                raw_response=raw_response,
+            ) from exc
         result.raw_response = raw_response
+        result.request_id = request_id
+        result.latency_ms = latency_ms
         return result
 
 

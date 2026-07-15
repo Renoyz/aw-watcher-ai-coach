@@ -93,6 +93,10 @@
 
       <section class="timeline-panel card" id="visual-panel" role="tabpanel" aria-labelledby="visual-tab">
         <div class="panel-heading"><div><span class="eyebrow">视觉时间线</span><h2>按工作阶段回顾今天</h2></div><span class="count-pill" id="stage-count">0 个阶段</span></div>
+        <section class="vision-health" id="vision-health" aria-label="视觉采样状态">
+          <div class="vision-health-copy"><strong>视觉采样状态</strong><span id="vision-health-summary">正在加载…</span></div>
+          <div class="vision-attempts" id="vision-attempts" aria-label="最近视觉调用"></div>
+        </section>
         <div class="loading-state" id="timeline-loading"><span></span><p>正在融合活动与视觉证据…</p></div>
         <div class="timeline" id="stage-list"></div>
         <div class="empty-state" id="stage-empty" hidden><strong>没有符合条件的工作阶段</strong><p>调整筛选条件，或查看原始记录。</p><button id="empty-reset" type="button">重置筛选</button></div>

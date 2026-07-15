@@ -35,6 +35,7 @@ from aw_coach.notify import send_notification
 from aw_coach.policy import ActionDecision, PolicyEngine
 from aw_coach.report import ReportGenerator, generate_html_dashboard
 from aw_coach.state import AgentState, CoachAgentStateMachine
+from aw_coach.time_utils import parse_stored_timestamp
 
 logger = logging.getLogger(__name__)
 TASK_TRACKER_STATE_KEY = "task_tracker"
@@ -662,6 +663,21 @@ class CoachScheduler:
             )
             return
 
+        latest_event = self.storage.get_latest_screenshot_event()
+        if latest_event and latest_event.get("timestamp"):
+            try:
+                latest_at = parse_stored_timestamp(str(latest_event["timestamp"]))
+                current = now.astimezone() if now.tzinfo is None else now
+                elapsed = (current - latest_at.astimezone(current.tzinfo)).total_seconds()
+                if elapsed < vision_config.interval_minutes * 60:
+                    logger.debug(
+                        "Screenshot skipped by persisted interval: elapsed=%.1fs",
+                        elapsed,
+                    )
+                    return
+            except (TypeError, ValueError):
+                logger.warning("Invalid latest screenshot timestamp; ignoring interval")
+
         self._screenshot_future = self._screenshot_executor.submit(
             self._run_screenshot_job,
             state,
@@ -710,6 +726,10 @@ class CoachScheduler:
                     event_id,
                     result.vision.to_dict() if result.vision is not None else {},
                     result.vision_status,
+                    error_code=result.vision_error_code,
+                    http_status=result.vision_http_status,
+                    latency_ms=result.vision_latency_ms,
+                    request_id=result.vision_request_id,
                 )
             return result, diff_reference
         finally:
@@ -731,6 +751,12 @@ class CoachScheduler:
         if result is None:
             return None
         self._record_component_success("screenshot")
+        if result.vision_status == "failed":
+            self._record_component_error(
+                "vision", RuntimeError(result.vision_error_code or "unknown")
+            )
+        elif result.vision_status == "ok":
+            self._record_component_success("vision")
         return result
 
     def _persist_screenshot_event(self, now, latest, rule, screenshot_result) -> None:
@@ -776,6 +802,18 @@ class CoachScheduler:
                 else {}
             ),
             vision_status=getattr(screenshot_result, "vision_status", ""),
+            vision_error_code=getattr(
+                screenshot_result, "vision_error_code", ""
+            ),
+            vision_http_status=getattr(
+                screenshot_result, "vision_http_status", None
+            ),
+            vision_latency_ms=getattr(
+                screenshot_result, "vision_latency_ms", None
+            ),
+            vision_request_id=getattr(
+                screenshot_result, "vision_request_id", ""
+            ),
             state_snapshot_id=None,
         )
         return int(event_id)
@@ -1957,6 +1995,14 @@ class CoachScheduler:
         self._save_last_hourly(last_hourly)
         logger.info(f"  last_hourly restored: {last_hourly.strftime('%Y-%m-%d %H:%M')}")
         logger.info(f"  last_summary restored: {last_summary.strftime('%H:%M')}")
+        cutoff = datetime.now().astimezone() - timedelta(
+            seconds=int(self.config.vision.timeout_seconds) + 10
+        )
+        interrupted = self.storage.mark_stale_vision_pending(cutoff.isoformat())
+        if interrupted:
+            logger.warning(
+                "Marked %s stale visual request(s) as interrupted", interrupted
+            )
 
         while self._running:
             now = datetime.now()

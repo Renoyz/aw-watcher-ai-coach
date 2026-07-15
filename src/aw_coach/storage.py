@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from aw_coach.task_models import TaskSession, stable_session_uid, task_local_date
 from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
 
-SCHEMA_VERSION = 15
+SCHEMA_VERSION = 16
 
 INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
 MESSAGE_STATUSES = frozenset({"unread", "read"})
@@ -295,6 +295,25 @@ class Storage:
             except Exception:
                 self._conn.rollback()
                 raise
+
+        if version < 16:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 16:
+                    self._migrate_visual_request_diagnostics()
+                    self._conn.execute("PRAGMA user_version = 16")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         self._conn.commit()
 
     def _backup_before_migration(self, version: int) -> None:
@@ -387,6 +406,17 @@ class Storage:
             CREATE INDEX IF NOT EXISTS idx_stage_correction_actions_stage
                 ON stage_correction_actions(stage_key, status);
         """)
+
+    def _migrate_visual_request_diagnostics(self) -> None:
+        if not self._table_exists("screenshot_events"):
+            return
+        for name, definition in (
+            ("vision_error_code", "TEXT NOT NULL DEFAULT ''"),
+            ("vision_http_status", "INTEGER"),
+            ("vision_latency_ms", "INTEGER"),
+            ("vision_request_id", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            self._add_column_if_missing("screenshot_events", name, definition)
 
     def _migrate_task_session_ledger(self) -> None:
         self._add_column_if_missing("task_sessions", "session_uid", "TEXT")
@@ -753,6 +783,10 @@ class Storage:
                 state_snapshot_id INTEGER,
                 vision_json TEXT NOT NULL DEFAULT '{}',
                 vision_status TEXT NOT NULL DEFAULT '',
+                vision_error_code TEXT NOT NULL DEFAULT '',
+                vision_http_status INTEGER,
+                vision_latency_ms INTEGER,
+                vision_request_id TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )""",
         )
@@ -786,6 +820,7 @@ class Storage:
         self._add_column_if_missing(
             "screenshot_events", "vision_status", "TEXT NOT NULL DEFAULT ''"
         )
+        self._migrate_visual_request_diagnostics()
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_screenshot_events_time "
             "ON screenshot_events(timestamp)"
@@ -2038,13 +2073,18 @@ class Storage:
         state_snapshot_id: Optional[int],
         vision_json: Optional[Dict[str, Any]] = None,
         vision_status: str = "",
+        vision_error_code: str = "",
+        vision_http_status: Optional[int] = None,
+        vision_latency_ms: Optional[int] = None,
+        vision_request_id: str = "",
     ) -> int:
         cursor = self._conn.execute(
             "INSERT INTO screenshot_events "
             "(timestamp, app, title, activity_type, confidence, trigger_reason, "
             "diff_ratio, content_type, brightness, ocr_text, state_snapshot_id, "
-            "vision_json, vision_status) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "vision_json, vision_status, vision_error_code, vision_http_status, "
+            "vision_latency_ms, vision_request_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 timestamp,
                 app or "",
@@ -2062,6 +2102,10 @@ class Storage:
                     ensure_ascii=False,
                 ),
                 vision_status or "",
+                vision_error_code or "",
+                vision_http_status,
+                vision_latency_ms,
+                vision_request_id or "",
             ),
         )
         self._conn.commit()
@@ -2072,7 +2116,8 @@ class Storage:
         rows = self._conn.execute(
             "SELECT id, timestamp, app, title, activity_type, confidence, "
             "trigger_reason, diff_ratio, content_type, brightness, ocr_text, "
-            "state_snapshot_id, vision_json, vision_status, created_at "
+            "state_snapshot_id, vision_json, vision_status, vision_error_code, "
+            "vision_http_status, vision_latency_ms, vision_request_id, created_at "
             "FROM screenshot_events WHERE substr(timestamp, 1, 10) = ? "
             "ORDER BY timestamp ASC, id ASC LIMIT ?",
             (day, limit),
@@ -2089,9 +2134,16 @@ class Storage:
         event_id: int,
         vision_json: Optional[Dict[str, Any]],
         vision_status: str,
+        *,
+        error_code: str = "",
+        http_status: Optional[int] = None,
+        latency_ms: Optional[int] = None,
+        request_id: str = "",
     ) -> bool:
         cursor = self._conn.execute(
-            "UPDATE screenshot_events SET vision_json = ?, vision_status = ? "
+            "UPDATE screenshot_events SET vision_json = ?, vision_status = ?, "
+            "vision_error_code = ?, vision_http_status = ?, vision_latency_ms = ?, "
+            "vision_request_id = ? "
             "WHERE id = ?",
             (
                 json.dumps(
@@ -2099,11 +2151,39 @@ class Storage:
                     ensure_ascii=False,
                 ),
                 vision_status,
+                error_code or "",
+                http_status,
+                latency_ms,
+                request_id or "",
                 event_id,
             ),
         )
         self._conn.commit()
         return cursor.rowcount == 1
+
+    def get_latest_screenshot_event(self) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT id, timestamp, app, title, vision_json, vision_status, "
+            "vision_error_code, vision_http_status, vision_latency_ms, "
+            "vision_request_id, created_at FROM screenshot_events "
+            "ORDER BY timestamp DESC, id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["vision"] = self._safe_json_dict(item.get("vision_json"))
+        return item
+
+    def mark_stale_vision_pending(self, cutoff: str) -> int:
+        cursor = self._conn.execute(
+            "UPDATE screenshot_events SET vision_status = 'failed', "
+            "vision_error_code = 'interrupted' "
+            "WHERE vision_status = 'pending' "
+            "AND julianday(timestamp) < julianday(?)",
+            (cutoff,),
+        )
+        self._conn.commit()
+        return cursor.rowcount
 
     def count_screenshot_events_since(self, timestamp: str) -> int:
         row = self._conn.execute(

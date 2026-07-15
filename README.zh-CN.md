@@ -158,11 +158,16 @@ provider = "openai_compatible"
 api_key = "${KIMI_API_KEY}"
 base_url = "https://api.moonshot.cn/v1"
 model = "kimi-k2.7-code"
+timeout_seconds = 90
 interval_minutes = 10
 max_per_hour = 6
 max_per_day = 72
 min_confidence = 0.55
 ```
+
+调度间隔会以 SQLite 中最后一次实际尝试为基准，daemon 重启不会触发提前调用。
+`aw-coach health` 和视觉工作台会展示调用数、耗时、Request ID 与脱敏错误分类，
+但仍不保存原始截图。
 
 默认 `hybrid` 后端在未配置 `ai.openai.api_key` 时仍保持本地优先：不会发起外部 AI 调用，而是回退到纯规则分类。
 

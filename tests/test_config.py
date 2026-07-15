@@ -31,6 +31,7 @@ def test_default_config_no_file():
     assert config.vision.enabled is False
     assert config.vision.api_key == ""
     assert config.vision.provider == "openai_compatible"
+    assert config.vision.timeout_seconds == 90
     assert config.vision.interval_minutes == 10
     assert config.vision.max_per_hour == 6
     assert config.vision.max_per_day == 72

@@ -270,7 +270,7 @@ class TestStorageInit:
 
         migrated = Storage(db_path)
 
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 16
         backups = list(tmp_path.glob("legacy-v11.db.bak-v11-*"))
         assert len(backups) == 1
         assert backups[0].stat().st_mode & 0o777 == 0o600
@@ -301,7 +301,7 @@ class TestStorageInit:
     def test_rejects_unknown_newer_schema_without_backup(self, tmp_path):
         db_path = tmp_path / "future.db"
         with closing(sqlite3.connect(db_path)) as conn:
-            conn.execute("PRAGMA user_version = 16")
+            conn.execute("PRAGMA user_version = 17")
 
         with pytest.raises(RuntimeError, match="newer than supported"):
             Storage(db_path)
@@ -317,7 +317,7 @@ class TestStorageInit:
 
         storage = Storage(db_path)
 
-        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 15
+        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 16
         backups = list(tmp_path.glob("version-zero.db.bak-v0-*"))
         assert len(backups) == 1
         with closing(sqlite3.connect(backups[0])) as backup:
@@ -593,12 +593,39 @@ def test_v14_adds_message_feed_and_inbox_semantic_columns(tmp_path):
 
     migrated = Storage(db_path)
 
-    assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 15
+    assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 16
     assert migrated._table_exists("message_feed")
     item = migrated.get_inbox_item(item_id)
     assert item["occurrence_count"] == 1
     assert item["last_seen_at"] == item["timestamp"]
     assert len(list(tmp_path.glob("legacy-v13.db.bak-v13-*"))) == 1
+
+
+def test_v16_adds_visual_request_diagnostics(tmp_path):
+    db_path = tmp_path / "legacy-v15.db"
+    storage = Storage(db_path)
+    storage._conn.execute("PRAGMA user_version = 15")
+    for column in (
+        "vision_error_code",
+        "vision_http_status",
+        "vision_latency_ms",
+        "vision_request_id",
+    ):
+        storage._conn.execute(f"ALTER TABLE screenshot_events DROP COLUMN {column}")
+    storage._conn.commit()
+    storage.close()
+
+    with Storage(db_path) as migrated:
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 16
+        columns = migrated._table_columns("screenshot_events")
+
+    assert {
+        "vision_error_code",
+        "vision_http_status",
+        "vision_latency_ms",
+        "vision_request_id",
+    } <= columns
+    assert len(list(tmp_path.glob("legacy-v15.db.bak-v15-*"))) == 1
 
 
 class TestDeliveryLog:
@@ -729,10 +756,42 @@ class TestScreenshotEventsStorage:
             event_id,
             {"summary": "implemented", "confidence": 0.9},
             "ok",
+            error_code="",
+            http_status=200,
+            latency_ms=1234,
+            request_id="request-123",
         )
         row = storage.get_screenshot_events("2026-07-05")[0]
         assert row["vision_status"] == "ok"
         assert row["vision"]["summary"] == "implemented"
+        assert row["vision_http_status"] == 200
+        assert row["vision_latency_ms"] == 1234
+        assert row["vision_request_id"] == "request-123"
+        assert storage.get_latest_screenshot_event()["id"] == event_id
+
+    def test_stale_pending_vision_attempts_are_interrupted(self, storage):
+        event_id = storage.save_screenshot_event(
+            timestamp="2026-07-05T09:58:00+08:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.8,
+            trigger_reason="periodic_5min",
+            diff_ratio=0.2,
+            content_type="scrolling",
+            brightness=0.5,
+            ocr_text=None,
+            vision_status="pending",
+            state_snapshot_id=None,
+        )
+
+        assert storage.mark_stale_vision_pending(
+            "2026-07-05T10:00:00+08:00"
+        ) == 1
+        row = storage.get_screenshot_events("2026-07-05")[0]
+        assert row["id"] == event_id
+        assert row["vision_status"] == "failed"
+        assert row["vision_error_code"] == "interrupted"
 
     def test_model_response_survives_scrub_but_legacy_raw_text_does_not(self, tmp_path):
         db_path = tmp_path / "vision.db"

@@ -568,6 +568,11 @@ def _visual_evidence(
         "confidence": confidence,
         "concerns": string_list(vision.get("concerns")),
         "raw_response": str(vision.get("raw_response") or ""),
+        "request_id": str(
+            event.get("vision_request_id") or vision.get("request_id") or ""
+        ),
+        "latency_ms": event.get("vision_latency_ms") or vision.get("latency_ms"),
+        "http_status": event.get("vision_http_status"),
         "app": str(event.get("app") or ""),
         "title": str(event.get("title") or ""),
     }

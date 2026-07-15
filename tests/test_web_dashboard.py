@@ -145,9 +145,13 @@ def test_dashboard_templates_are_package_data():
     assert "Kimi 视觉分析" in script
     assert "查看 Kimi 原始返回" in script
     assert "历史记录仅保留结构化摘要" in script
+    assert "vision-health-summary" in script
+    assert "visual_attempts" in script
+    assert "vision-health" in script
     stylesheet = static_dir.joinpath("visual-timeline.css").read_text(encoding="utf-8")
     assert ".visual-analysis" in stylesheet
     assert ".raw-response pre" in stylesheet
+    assert ".vision-health" in stylesheet
 
 
 def test_generate_html_dashboard_uses_template(tmp_path):
@@ -856,6 +860,12 @@ def test_static_report_server_exposes_authenticated_dashboard_v2_api(tmp_path):
         def get_raw_events(self, day, **_kwargs):
             return {"date": day, "items": [], "next_cursor": None}
 
+        def get_visual_attempt(self, event_id, day):
+            return {
+                "attempt": {"id": event_id, "error_code": "timeout"},
+                "date": day,
+            }
+
         def set_stage_key(self, stage_id, day, is_key, version):
             return {
                 "ok": True,
@@ -887,6 +897,11 @@ def test_static_report_server_exposes_authenticated_dashboard_v2_api(tmp_path):
         ) as response:
             payload = json.loads(response.read())
         assert payload["stages"][0]["id"] == "stage-1"
+        with opener.open(
+            f"{origin}/api/v2/visual-attempts/7?date=2026-07-15", timeout=5
+        ) as response:
+            attempt = json.loads(response.read())
+        assert attempt["attempt"] == {"id": 7, "error_code": "timeout"}
 
         mark_key = request.Request(
             f"{origin}/api/v2/stages/stage-1/key",

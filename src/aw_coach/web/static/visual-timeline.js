@@ -124,6 +124,7 @@ function renderDay(day) {
   $("#stage-count").textContent = `${day.counts.stages} 个阶段`;
   $("#open-report").href = `reports/${encodeURIComponent(day.date)}.html`;
   renderPrivacy(day.status);
+  renderVisionHealth(day.status?.visual || {}, day.visual_attempts || []);
   renderTimeMap(day.time_map);
   renderFilterCounts(day.stages);
   renderStages();
@@ -137,6 +138,70 @@ function renderPrivacy(status) {
   const copy = status.state === "disabled" ? "视觉分析未开启" : status.state === "ready" ? "视觉分析已开启" : "视觉数据采集中";
   $("span:last-child", button).textContent = copy;
   button.dataset.message = `${copy}。原始截图不持久化；Kimi 返回 JSON 仅保存在本机并可在证据详情中展开。`;
+}
+
+function renderVisionHealth(metrics, visual_attempts) {
+  const attempts = Number(metrics.attempts) || 0;
+  const succeeded = Number(metrics.succeeded) || 0;
+  const failed = Number(metrics.failed) || 0;
+  const cadence = Number(metrics.interval_minutes) || 0;
+  const latest = metrics.latest_success_at ? String(metrics.latest_success_at).slice(11, 16) : "暂无";
+  $("#vision-health-summary").textContent = `成功 ${succeeded}/${attempts} · 失败 ${failed} · ${cadence}分钟周期 · 最近成功 ${latest}`;
+  const list = $("#vision-attempts");
+  list.replaceChildren();
+  visual_attempts.slice(-16).forEach(item => {
+    const button = node("button", `vision-attempt status-${item.status || "unknown"}`, item.time || "--:--");
+    button.type = "button";
+    button.dataset.attemptId = item.id;
+    const latency = item.latency_ms ? ` · ${(Number(item.latency_ms) / 1000).toFixed(1)}s` : "";
+    button.title = `${item.time || ""} · ${visualStatusLabel(item.status, item.error_code)}${latency}`;
+    button.addEventListener("click", () => openVisualAttempt(item.id));
+    list.append(button);
+  });
+  if (!visual_attempts.length) list.append(node("span", "vision-attempt-empty", "当天暂无调用"));
+}
+
+function visualStatusLabel(status, errorCode = "") {
+  if (status === "ok") return "成功";
+  if (status === "pending") return "处理中";
+  if (status === "failed") return `失败：${visualErrorLabel(errorCode)}`;
+  if (status === "disabled") return "本地分析";
+  return status || "未知";
+}
+
+function visualErrorLabel(code) {
+  return {
+    timeout: "超时", http_error: "HTTP 错误", network_error: "网络错误",
+    invalid_http_json: "HTTP 响应无效", invalid_response: "响应结构无效",
+    invalid_model_json: "模型 JSON 无效", interrupted: "服务中断", no_key: "缺少密钥",
+    unknown: "未知错误"
+  }[code] || code || "未知错误";
+}
+
+async function openVisualAttempt(attemptId) {
+  const list = $("#feed-list");
+  $("#feed-title").textContent = "视觉调用详情";
+  list.replaceChildren(node("div", "feed-empty", "加载中…"));
+  openLayer($("#feed-modal"), $("[data-close-feed]"));
+  try {
+    const payload = await api(`/api/v2/visual-attempts/${encodeURIComponent(attemptId)}?date=${encodeURIComponent(state.date)}`);
+    const item = payload.attempt;
+    const card = node("article", "feed-item visual-attempt-detail");
+    card.append(
+      node("h3", "", `${item.time || "--:--"} · ${visualStatusLabel(item.status, item.error_code)}`),
+      node("p", "", [item.app, item.title].filter(Boolean).join(" / ") || "无应用上下文"),
+      node("small", "", `耗时 ${item.latency_ms ? `${(Number(item.latency_ms) / 1000).toFixed(1)}s` : "未知"} · HTTP ${item.http_status || "—"} · Request ID ${item.request_id || "—"}`)
+    );
+    if (item.raw_response) {
+      const details = node("details", "raw-response");
+      details.append(node("summary", "", "查看 Kimi 原始返回"));
+      const raw = node("pre", ""); raw.textContent = prettyRawResponse(item.raw_response);
+      details.append(raw); card.append(details);
+    }
+    list.replaceChildren(card);
+  } catch (error) {
+    list.replaceChildren(node("div", "feed-empty", error.message));
+  }
 }
 
 function renderTimeMap(items) {
@@ -324,7 +389,14 @@ function visualEvidenceCard(item, index) {
     card.append(tagList);
   }
   (item.concerns || []).forEach(value => card.append(node("p", "evidence-concern", `注意：${value}`)));
-  card.append(node("small", "", `${item.app || "未知应用"} · 置信度 ${Math.round((Number(item.confidence) || 0) * 100)}% · 原图未保存`));
+  const diagnostic = [
+    item.app || "未知应用",
+    `置信度 ${Math.round((Number(item.confidence) || 0) * 100)}%`,
+    item.latency_ms ? `耗时 ${(Number(item.latency_ms) / 1000).toFixed(1)}s` : "",
+    item.request_id ? `Request ID ${item.request_id}` : "",
+    "原图未保存"
+  ].filter(Boolean).join(" · ");
+  card.append(node("small", "", diagnostic));
   if (item.raw_response) {
     const details = node("details", "raw-response");
     details.append(node("summary", "", "查看 Kimi 原始返回"));

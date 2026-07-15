@@ -29,7 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, List, Optional, Set, Tuple, cast
 
-from aw_coach.vision import VisionActivityResult
+from aw_coach.vision import VisionActivityResult, VisionRequestError
 
 if TYPE_CHECKING:
     from PIL import Image
@@ -97,6 +97,10 @@ class ScreenshotAnalysisResult:
     trigger_reason: str
     vision: Optional[VisionActivityResult] = None
     vision_status: str = ""
+    vision_error_code: str = ""
+    vision_http_status: Optional[int] = None
+    vision_latency_ms: Optional[int] = None
+    vision_request_id: str = ""
 
 
 # ---------------------------------------------------------------------------
@@ -522,13 +526,41 @@ def capture_and_analyze(
 
     if vision_analyzer is not None:
         try:
-            result.vision = vision_analyzer.analyze_image(img)
+            vision_result = vision_analyzer.analyze_image(img)
+            result.vision = vision_result
             result.vision_status = "ok"
+            result.vision_http_status = 200
+            result.vision_latency_ms = vision_result.latency_ms
+            result.vision_request_id = vision_result.request_id
+        except VisionRequestError as error:
+            result.vision_status = "failed"
+            result.vision_error_code = error.code
+            result.vision_http_status = error.http_status
+            result.vision_latency_ms = error.latency_ms
+            result.vision_request_id = error.request_id
+            if error.raw_response:
+                result.vision = VisionActivityResult(
+                    raw_response=error.raw_response,
+                    request_id=error.request_id,
+                    latency_ms=error.latency_ms,
+                )
+            logger.warning(
+                "Screenshot vision analysis failed: code=%s status=%s "
+                "elapsed_ms=%s request_id=%s",
+                error.code,
+                error.http_status or "none",
+                error.latency_ms,
+                error.request_id or "none",
+            )
         except Exception as error:
             result.vision_status = (
                 "no_key" if str(error) == "no_api_key" else "failed"
             )
+            result.vision_error_code = (
+                "no_key" if result.vision_status == "no_key" else "unknown"
+            )
             logger.warning(
-                "Screenshot vision analysis failed: %s", result.vision_status
+                "Screenshot vision analysis failed: code=%s",
+                result.vision_error_code,
             )
     return result, diff_reference

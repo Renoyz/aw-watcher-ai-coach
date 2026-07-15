@@ -72,6 +72,24 @@ def _service(tmp_path):
             vision_status="ok",
             state_snapshot_id=None,
         )
+        storage.save_screenshot_event(
+            timestamp=(start + timedelta(minutes=15)).isoformat(),
+            app="Code",
+            title="dashboard_data.py",
+            activity_type="programming",
+            confidence=0.9,
+            trigger_reason="periodic_10min",
+            diff_ratio=0.1,
+            content_type="code",
+            brightness=0.5,
+            ocr_text=None,
+            vision_json={"raw_response": "not valid json"},
+            vision_status="failed",
+            vision_error_code="timeout",
+            vision_latency_ms=90001,
+            vision_request_id="request-timeout",
+            state_snapshot_id=None,
+        )
     config = SimpleNamespace(
         db_path=db_path,
         analysis=AnalysisConfig(),
@@ -95,6 +113,29 @@ def test_dashboard_data_exposes_overview_stage_evidence_and_pagination(tmp_path)
     assert day["counts"]["raw_events"] == 2
     assert day["status"]["state"] == "ready"
     assert day["status"]["raw_images_persisted"] is False
+    assert day["status"]["visual"] == {
+        "interval_minutes": 10,
+        "timeout_seconds": 90,
+        "attempts": 2,
+        "succeeded": 1,
+        "failed": 1,
+        "pending": 0,
+        "latest_attempt_at": "2026-07-15T09:15:00+08:00",
+        "latest_success_at": "2026-07-15T09:10:00+08:00",
+        "earliest_next_attempt_at": None,
+        "last_error": {
+            "timestamp": "2026-07-15T09:15:00+08:00",
+            "code": "timeout",
+            "http_status": None,
+            "latency_ms": 90001,
+            "request_id": "request-timeout",
+        },
+    }
+    assert day["visual_attempts"][-1]["error_code"] == "timeout"
+    assert day["visual_attempts"][-1]["request_id"] == "request-timeout"
+    failed_detail = service.get_visual_attempt(2, "2026-07-15")
+    assert failed_detail["attempt"]["error_code"] == "timeout"
+    assert failed_detail["attempt"]["raw_response"] == "not valid json"
     assert day["stages"][0]["summary"] == "正在接入真实工作阶段"
     assert day["stages"][0]["visual_observations"] == [
         {

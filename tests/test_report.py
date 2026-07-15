@@ -146,6 +146,8 @@ class TestDailyReport:
                     "app": "Firefox",
                     "title": "Broken | window",
                     "vision_status": "failed",
+                    "vision_error_code": "timeout",
+                    "vision_latency_ms": 90012,
                     "vision": {},
                     "ocr_text": "SECRET_FAILED_OCR",
                 },
@@ -194,6 +196,8 @@ class TestDailyReport:
         assert "成功 1" in report
         assert "低置信度 1" in report
         assert "失败 1" in report
+        assert "超时" in report
+        assert "90.0s" in report
         assert "处理中 1" in report
         assert "本地分析 1" in report
         assert "实现 视觉日报明细" in report

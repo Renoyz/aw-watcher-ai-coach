@@ -149,6 +149,16 @@ class _SecureReportHandler(SimpleHTTPRequestHandler):
                 )
                 return
             parts = path.strip("/").split("/")
+            if (
+                len(parts) == 4
+                and parts[:3] == ["api", "v2", "visual-attempts"]
+            ):
+                self._send_json(
+                    service.get_visual_attempt(
+                        self._positive_int(int(parts[3]), "id"), day
+                    )
+                )
+                return
             if len(parts) == 4 and parts[:3] == ["api", "v2", "stages"]:
                 self._send_json(service.get_stage(parts[3], day))
                 return

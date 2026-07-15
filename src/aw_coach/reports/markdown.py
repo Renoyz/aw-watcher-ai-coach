@@ -107,6 +107,14 @@ def render_visual_activity_details(
             headline.append(f"视觉置信度 {confidence:.2f}")
         lines.append("- " + " · ".join(headline))
 
+        if status == "failed":
+            error_code = str(event.get("vision_error_code") or "unknown")
+            latency_ms = event.get("vision_latency_ms")
+            error_line = f"  - 失败原因：{_visual_error_label(error_code)}"
+            if isinstance(latency_ms, (int, float)) and latency_ms >= 0:
+                error_line += f" · {float(latency_ms) / 1000:.1f}s"
+            lines.append(error_line)
+
         task_label = _clean_visual_text(vision.get("task_label"), 120)
         project_hint = _clean_visual_text(vision.get("project_hint"), 120)
         task_parts = [value for value in (task_label, project_hint) if value]
@@ -172,6 +180,19 @@ def _visual_status_label(status: str, low_confidence: bool) -> str:
     if low_confidence:
         label += "（低置信度）"
     return label
+
+
+def _visual_error_label(code: str) -> str:
+    return {
+        "timeout": "超时",
+        "http_error": "HTTP 错误",
+        "network_error": "网络错误",
+        "invalid_http_json": "HTTP 响应无效",
+        "invalid_response": "响应结构无效",
+        "invalid_model_json": "模型 JSON 无效",
+        "interrupted": "服务中断",
+        "unknown": "未知错误",
+    }.get(code, code or "未知错误")
 
 
 def _visual_event_time(value: Any) -> str:

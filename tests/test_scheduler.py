@@ -66,6 +66,10 @@ def test_persist_screenshot_event_writes_expected_metadata():
             "concerns": [],
         },
         vision_status="ok",
+        vision_error_code="",
+        vision_http_status=None,
+        vision_latency_ms=None,
+        vision_request_id="",
         state_snapshot_id=None,
     )
 
@@ -135,6 +139,7 @@ def _screenshot_scheduler_for_submission():
     scheduler = CoachScheduler.__new__(CoachScheduler)
     scheduler.config = Config(screenshot=ScreenshotConfig(enabled=True))
     scheduler._storage = Mock()
+    scheduler._storage.get_latest_screenshot_event.return_value = None
     scheduler._screenshot_trigger = None
     scheduler._screenshot_future = None
     scheduler._last_screenshot_image = None
@@ -177,6 +182,49 @@ def test_persisted_rate_limit_survives_scheduler_restart():
     )
 
     scheduler._screenshot_executor.submit.assert_not_called()
+
+
+def test_persisted_interval_survives_scheduler_restart():
+    scheduler = _screenshot_scheduler_for_submission()
+    scheduler.config.vision.interval_minutes = 5
+    scheduler._storage.count_screenshot_events_since.side_effect = [1, 1]
+    scheduler._storage.get_latest_screenshot_event.return_value = {
+        "timestamp": "2026-07-05T09:58:00+00:00"
+    }
+    state = SimpleNamespace(current_app="Code", current_title="main.py")
+    latest = SimpleNamespace(primary_app="Code", primary_title="main.py")
+    rule = SimpleNamespace(skip_screenshot=False)
+
+    scheduler._maybe_schedule_screenshot(
+        state,
+        latest,
+        rule,
+        datetime(2026, 7, 5, 10, 2, tzinfo=timezone.utc),
+    )
+
+    scheduler._screenshot_executor.submit.assert_not_called()
+
+
+def test_persisted_interval_allows_capture_at_next_deadline():
+    scheduler = _screenshot_scheduler_for_submission()
+    scheduler.config.vision.interval_minutes = 5
+    scheduler._storage.count_screenshot_events_since.side_effect = [1, 1]
+    scheduler._storage.get_latest_screenshot_event.return_value = {
+        "timestamp": "2026-07-05T09:58:00+00:00"
+    }
+    scheduler._screenshot_executor.submit.return_value = Mock()
+    state = SimpleNamespace(current_app="Code", current_title="main.py")
+    latest = SimpleNamespace(primary_app="Code", primary_title="main.py")
+    rule = SimpleNamespace(skip_screenshot=False)
+
+    scheduler._maybe_schedule_screenshot(
+        state,
+        latest,
+        rule,
+        datetime(2026, 7, 5, 10, 3, tzinfo=timezone.utc),
+    )
+
+    scheduler._screenshot_executor.submit.assert_called_once()
 
 
 def test_daily_report_visual_events_load_all_rows_for_target_day():

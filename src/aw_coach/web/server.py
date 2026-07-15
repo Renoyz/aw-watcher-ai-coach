@@ -626,6 +626,8 @@ class InteractiveReportServer:
                 query=str(query.get("q", [""])[-1]),
             )
         parts = path.strip("/").split("/")
+        if len(parts) == 4 and parts[:3] == ["api", "v2", "visual-attempts"]:
+            return self.dashboard_data.get_visual_attempt(int(parts[3]), day)
         if len(parts) == 4 and parts[:3] == ["api", "v2", "stages"]:
             return self.dashboard_data.get_stage(parts[3], day)
         raise DashboardNotFoundError("Dashboard endpoint not found")

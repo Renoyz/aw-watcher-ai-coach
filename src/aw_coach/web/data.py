@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional
 
 from aw_coach.ai.cost import CostController
@@ -71,7 +71,9 @@ class DashboardDataService:
         review_count = sum(bool(stage.get("needs_review")) for stage in stages)
         key_count = sum(bool(stage.get("is_key")) for stage in stages)
         status = self._vision_status(
-            any(int(stage.get("sources", {}).get("visual", 0)) > 0 for stage in stages)
+            any(int(stage.get("sources", {}).get("visual", 0)) > 0 for stage in stages),
+            loaded["screenshot_events"],
+            day,
         )
         return {
             "date": day,
@@ -87,6 +89,10 @@ class DashboardDataService:
                 "review_count": review_count,
             },
             "status": status,
+            "visual_attempts": [
+                self._public_visual_attempt(item)
+                for item in loaded["screenshot_events"]
+            ],
             "counts": {
                 "stages": len(stages),
                 "raw_events": len(loaded["raw_rows"]),
@@ -173,6 +179,36 @@ class DashboardDataService:
             "items": page,
             "total": len(rows),
             "next_cursor": str(next_offset) if next_offset < len(rows) else None,
+        }
+
+    def get_visual_attempt(self, event_id: int, day_value: str) -> Dict[str, Any]:
+        day = self._validate_day(day_value)
+        with Storage(self.config.db_path) as storage:
+            events = storage.get_screenshot_events(day, limit=1000)
+        event = next(
+            (item for item in events if int(item.get("id") or 0) == int(event_id)),
+            None,
+        )
+        if event is None:
+            raise DashboardNotFoundError("Visual attempt not found")
+        attempt = self._public_visual_attempt(event)
+        vision_value = event.get("vision")
+        vision: Dict[str, Any] = (
+            vision_value if isinstance(vision_value, dict) else {}
+        )
+        attempt.update(
+            {
+                "app": str(event.get("app") or ""),
+                "title": str(event.get("title") or ""),
+                "raw_response": str(vision.get("raw_response") or ""),
+            }
+        )
+        return {
+            "attempt": attempt,
+            "privacy": {
+                "raw_image_persisted": False,
+                "message": "原始截图未保存；失败响应仅在模型曾返回文本时可用。",
+            },
         }
 
     def set_stage_key(
@@ -333,6 +369,7 @@ class DashboardDataService:
                 "inbox": inbox["counts"],
                 "messages": messages["counts"],
             },
+            "screenshot_events": screenshot_events,
         }
         self._cache[day] = (time.monotonic(), loaded)
         return loaded
@@ -448,7 +485,12 @@ class DashboardDataService:
             "confidence": round(float(rule.confidence or 0.0), 2),
         }
 
-    def _vision_status(self, has_stages: bool) -> Dict[str, Any]:
+    def _vision_status(
+        self,
+        has_stages: bool,
+        events: List[Dict[str, Any]],
+        day: str,
+    ) -> Dict[str, Any]:
         screenshot_enabled = bool(
             getattr(getattr(self.config, "screenshot", None), "enabled", False)
         )
@@ -462,11 +504,82 @@ class DashboardDataService:
             if vision_enabled and has_stages
             else "collecting"
         )
+        remote_events = [
+            item
+            for item in events
+            if str(item.get("vision_status") or "") in {"pending", "ok", "failed"}
+        ]
+        succeeded = [
+            item for item in remote_events if item.get("vision_status") == "ok"
+        ]
+        failed = [
+            item for item in remote_events if item.get("vision_status") == "failed"
+        ]
+        pending = [
+            item for item in remote_events if item.get("vision_status") == "pending"
+        ]
+        vision_config = getattr(self.config, "vision", None)
+        interval = int(getattr(vision_config, "interval_minutes", 10))
+        latest = remote_events[-1] if remote_events else None
+        latest_success = succeeded[-1] if succeeded else None
+        last_error = failed[-1] if failed else None
+        earliest_next = None
+        if latest and day == date.today().isoformat():
+            try:
+                deadline = datetime.fromisoformat(str(latest["timestamp"])) + timedelta(
+                    minutes=interval
+                )
+                current = datetime.now().astimezone()
+                if deadline.tzinfo is None:
+                    deadline = deadline.astimezone()
+                if deadline > current:
+                    earliest_next = deadline.isoformat(timespec="seconds")
+            except (TypeError, ValueError):
+                pass
+        visual = {
+            "interval_minutes": interval,
+            "timeout_seconds": int(getattr(vision_config, "timeout_seconds", 90)),
+            "attempts": len(remote_events),
+            "succeeded": len(succeeded),
+            "failed": len(failed),
+            "pending": len(pending),
+            "latest_attempt_at": str(latest.get("timestamp")) if latest else None,
+            "latest_success_at": (
+                str(latest_success.get("timestamp")) if latest_success else None
+            ),
+            "earliest_next_attempt_at": earliest_next,
+            "last_error": (
+                {
+                    "timestamp": str(last_error.get("timestamp") or ""),
+                    "code": str(last_error.get("vision_error_code") or "unknown"),
+                    "http_status": last_error.get("vision_http_status"),
+                    "latency_ms": last_error.get("vision_latency_ms"),
+                    "request_id": str(last_error.get("vision_request_id") or ""),
+                }
+                if last_error
+                else None
+            ),
+        }
         return {
             "state": state,
             "screenshot_enabled": screenshot_enabled,
             "vision_enabled": vision_enabled,
             "raw_images_persisted": False,
+            "visual": visual,
+        }
+
+    @staticmethod
+    def _public_visual_attempt(item: Dict[str, Any]) -> Dict[str, Any]:
+        timestamp = str(item.get("timestamp") or "")
+        return {
+            "id": int(item.get("id") or 0),
+            "timestamp": timestamp,
+            "time": timestamp[11:16] if len(timestamp) >= 16 else timestamp,
+            "status": str(item.get("vision_status") or "unknown"),
+            "error_code": str(item.get("vision_error_code") or ""),
+            "http_status": item.get("vision_http_status"),
+            "latency_ms": item.get("vision_latency_ms"),
+            "request_id": str(item.get("vision_request_id") or ""),
         }
 
     @staticmethod
