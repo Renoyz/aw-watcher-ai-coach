@@ -49,10 +49,25 @@ async function api(path, options = {}) {
 
 function formatDuration(seconds) {
   const total = Math.max(0, Math.round(Number(seconds) || 0));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.round((total % 3600) / 60);
+  if (total < 60) return "<1m";
+  const totalMinutes = Math.round(total / 60);
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
   if (hours) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
   return `${minutes}m`;
+}
+
+function stageDurationLabel(stage) {
+  const active = Math.max(0, Number(stage.duration_sec) || 0);
+  const span = Math.max(0, Number(stage.span_sec) || 0);
+  if (!(stage.sources?.window > 0)) {
+    return span >= 60 ? `视觉跨度 ${formatDuration(span)}` : "瞬时视觉证据";
+  }
+  const activeLabel = `有效 ${formatDuration(active)}`;
+  if (span > 0 && Math.abs(span - active) >= 60) {
+    return `${activeLabel} / 跨度 ${formatDuration(span)}`;
+  }
+  return activeLabel;
 }
 
 function formatChineseDate(value) {
@@ -179,10 +194,10 @@ function buildStage(stage) {
   const top = node("div", "stage-top");
   const badges = node("div", "stage-labels");
   badges.append(node("span", "stage-badge", labels[stage.activity_type] || stage.category || "其他"));
-  if (stage.confidence >= .8) badges.append(node("span", "confidence-badge", "高置信度"));
+  if (stage.confidence >= .8 && !stage.needs_review) badges.append(node("span", "confidence-badge", "高置信度"));
   if (stage.needs_review) badges.append(node("span", "stage-badge review-badge", "待确认"));
   if (stage.is_key) badges.append(node("span", "confidence-badge", "关键事件"));
-  top.append(badges, node("time", "", `${stage.start}–${stage.end} · ${formatDuration(stage.duration_sec)}`));
+  top.append(badges, node("time", "", `${stage.start}–${stage.end} · ${stageDurationLabel(stage)}`));
   card.append(top, node("h3", "", stage.task_label || "未命名工作阶段"), node("p", "", stage.summary || "暂无结构化摘要"));
   const meta = node("div", "stage-meta");
   const sources = stage.sources || {};
@@ -251,7 +266,7 @@ function renderDrawer(payload) {
   $("#drawer-category").textContent = labels[stage.activity_type] || stage.category || "其他";
   $("#drawer-event-title").textContent = stage.task_label || "工作阶段";
   $("#drawer-description").textContent = stage.summary || "暂无摘要";
-  $("#drawer-time").textContent = `${stage.start}–${stage.end} · ${formatDuration(stage.duration_sec)}`;
+  $("#drawer-time").textContent = `${stage.start}–${stage.end} · ${stageDurationLabel(stage)}`;
   $("#mark-key").textContent = stage.is_key ? "取消关键事件" : "标记为关键事件";
   const visual = payload.evidence?.visual || [];
   const grid = $("#evidence-grid"); grid.replaceChildren();

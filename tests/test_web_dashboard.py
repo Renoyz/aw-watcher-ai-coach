@@ -139,6 +139,9 @@ def test_dashboard_templates_are_package_data():
     assert static_dir.joinpath("visual-timeline.js").is_file()
     script = static_dir.joinpath("visual-timeline.js").read_text(encoding="utf-8")
     assert ".innerHTML" not in script
+    assert 'if (total < 60) return "<1m"' in script
+    assert "function stageDurationLabel(stage)" in script
+    assert "stage.confidence >= .8 && !stage.needs_review" in script
 
 
 def test_generate_html_dashboard_uses_template(tmp_path):

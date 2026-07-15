@@ -42,6 +42,10 @@ def test_build_visual_timeline_merges_adjacent_same_activity():
     assert timeline[0]["summary"] == "用户正在补充视觉时间线测试"
     assert timeline[0]["evidence_count"] == 2
     assert timeline[0]["apps"] == ["Code"]
+    assert timeline[0]["start"] == "17:00"
+    assert timeline[0]["end"] == "17:10"
+    assert timeline[0]["time"] == "17:00:00"
+    assert timeline[0]["span_sec"] == 600
 
 
 def test_build_visual_timeline_filters_low_confidence_as_primary_summary():
@@ -113,6 +117,7 @@ def test_build_visual_timeline_falls_back_to_activitywatch_without_vision():
     assert timeline[0]["category"] == "开发"
     assert timeline[0]["task_label"] == "实现视觉时间线"
     assert timeline[0]["duration_sec"] == 1200
+    assert timeline[0]["span_sec"] == 1200
     assert timeline[0]["sources"]["window"] == 1
     assert timeline[0]["sources"]["visual"] == 0
     assert timeline[0]["id"]
@@ -183,3 +188,102 @@ def test_build_visual_timeline_fuses_task_and_visual_evidence():
     assert timeline[0]["evidence_count"] == 3
     assert timeline[0]["apps"] == ["Code", "Terminal"]
     assert timeline[0]["_source_refs"][0]["slice_key"]
+
+
+def test_build_visual_timeline_sorts_mixed_orphan_evidence_chronologically():
+    start = datetime.fromisoformat("2026-07-15T09:00:00+08:00")
+    slices = [
+        ActivitySlice(
+            start=start,
+            end=start + timedelta(minutes=10),
+            duration=600,
+            is_afk=False,
+            primary_app="Code",
+            primary_title="main.py",
+        ),
+        ActivitySlice(
+            start=start + timedelta(hours=1),
+            end=start + timedelta(hours=1, minutes=10),
+            duration=600,
+            is_afk=False,
+            primary_app="Firefox",
+            primary_title="Documentation",
+        ),
+    ]
+    rules = [
+        RuleResult("programming", 0.9, "rule_app_exact"),
+        RuleResult("research", 0.9, "rule_app_exact"),
+    ]
+    screenshots = [
+        {
+            "id": 9,
+            "timestamp": (start + timedelta(minutes=30)).isoformat(),
+            "app": "Firefox",
+            "title": "V2EX",
+            "vision": {
+                "category": "其他",
+                "task_label": "research",
+                "summary": "浏览技术社区",
+                "confidence": 0.92,
+            },
+        }
+    ]
+
+    timeline = build_visual_timeline(
+        [], screenshots, activity_slices=slices, rules=rules
+    )
+
+    assert [item["start"] for item in timeline] == ["09:00", "09:30", "10:00"]
+    assert all(
+        right["time"] >= left["time"]
+        for left, right in zip(timeline, timeline[1:])
+    )
+
+
+def test_build_visual_timeline_absorbs_visual_event_in_tiny_window_gap():
+    start = datetime.fromisoformat("2026-07-15T09:00:00+08:00")
+    slices = [
+        ActivitySlice(
+            start=start,
+            end=start + timedelta(minutes=10),
+            duration=600,
+            is_afk=False,
+            primary_app="Code",
+            primary_title="main.py",
+        ),
+        ActivitySlice(
+            start=start + timedelta(minutes=10, seconds=1),
+            end=start + timedelta(minutes=20),
+            duration=599,
+            is_afk=False,
+            primary_app="Firefox",
+            primary_title="V2EX",
+        ),
+    ]
+    rules = [
+        RuleResult("programming", 0.9, "rule_app_exact"),
+        RuleResult("research", 0.9, "rule_app_exact"),
+    ]
+    screenshots = [
+        {
+            "id": 9,
+            "timestamp": (
+                start + timedelta(minutes=10, milliseconds=800)
+            ).isoformat(),
+            "app": "Firefox",
+            "title": "V2EX",
+            "vision": {
+                "category": "调研",
+                "summary": "浏览技术社区",
+                "confidence": 0.92,
+            },
+        }
+    ]
+
+    timeline = build_visual_timeline(
+        [], screenshots, activity_slices=slices, rules=rules
+    )
+
+    assert len(timeline) == 2
+    assert timeline[1]["sources"]["visual"] == 1
+    assert timeline[1]["summary"] == "浏览技术社区"

@@ -35,6 +35,8 @@ VISION_ACTIVITY_TYPES = {
     "其他": "unknown",
 }
 
+VISUAL_BOUNDARY_TOLERANCE_SECONDS = 2.0
+
 
 def build_visual_timeline(
     task_sessions: List[Dict[str, Any]],
@@ -90,7 +92,7 @@ def build_visual_timeline(
             merge_gap_minutes=merge_gap_minutes,
         )
     )
-    stages.sort(key=lambda item: str(item.get("start") or ""))
+    stages.sort(key=_stage_sort_seconds)
     return [
         _finalize_stage(stage, annotations or {})
         if "_start_timestamp" in stage
@@ -237,14 +239,7 @@ def _attach_visual_evidence(
         timestamp = _parse_datetime(event.get("timestamp"))
         if timestamp is None:
             continue
-        stage = next(
-            (
-                candidate
-                for candidate in stages
-                if candidate["_start_timestamp"] <= timestamp <= candidate["_end_timestamp"]
-            ),
-            None,
-        )
+        stage = _find_activity_stage(stages, timestamp, event)
         if stage is None:
             continue
         category = str(vision.get("category") or "其他")
@@ -320,6 +315,7 @@ def _finalize_stage(
     stage["start"] = start.strftime("%H:%M")
     stage["end"] = end.strftime("%H:%M")
     stage["time"] = start.strftime("%H:%M:%S")
+    stage["span_sec"] = max(0.0, (end - start).total_seconds())
     stage["content_version"] = _digest(
         "|".join(
             [
@@ -378,7 +374,10 @@ def _build_screenshot_only(
         ):
             item = items[-1]
             item["end"] = timestamp.strftime("%H:%M")
-            item["time"] = timestamp.strftime("%H:%M:%S")
+            item["span_sec"] = max(
+                0.0,
+                (timestamp - item["_first_timestamp"]).total_seconds(),
+            )
             item["summary"] = summary or item["summary"]
             item["confidence"] = max(float(item["confidence"]), confidence)
             item["evidence_count"] += 1
@@ -414,6 +413,7 @@ def _build_screenshot_only(
                 "summary": summary,
                 "confidence": confidence,
                 "duration_sec": 0.0,
+                "span_sec": 0.0,
                 "evidence_count": 1,
                 "apps": [app] if app else [],
                 "titles": [title] if title else [],
@@ -423,18 +423,76 @@ def _build_screenshot_only(
                     _visual_evidence(event, timestamp, vision, confidence)
                 ],
                 "_source_refs": [event_ref],
+                "_first_timestamp": timestamp,
                 "_last_timestamp": timestamp,
                 "content_version": "",
             }
         )
 
     for item in items:
+        item.pop("_first_timestamp", None)
         item.pop("_last_timestamp", None)
         item["content_version"] = _digest(
             f"{item['id']}|{item['end']}|{item['summary']}|{item['evidence_count']}",
             12,
         )
     return [_apply_annotation(item, annotations) for item in items]
+
+
+def _find_activity_stage(
+    stages: List[Dict[str, Any]],
+    timestamp: datetime,
+    event: Dict[str, Any],
+) -> Optional[Dict[str, Any]]:
+    for candidate in stages:
+        if candidate["_start_timestamp"] <= timestamp <= candidate["_end_timestamp"]:
+            return candidate
+
+    event_app = str(event.get("app") or "").casefold()
+    event_title = str(event.get("title") or "").casefold()
+    nearby = []
+    for index, candidate in enumerate(stages):
+        start = candidate["_start_timestamp"]
+        end = candidate["_end_timestamp"]
+        distance = min(
+            abs((timestamp - start).total_seconds()),
+            abs((timestamp - end).total_seconds()),
+        )
+        if distance > VISUAL_BOUNDARY_TOLERANCE_SECONDS:
+            continue
+        apps = {str(value).casefold() for value in candidate.get("apps", [])}
+        titles = {str(value).casefold() for value in candidate.get("titles", [])}
+        nearby.append(
+            (
+                0 if event_title and event_title in titles else 1,
+                0 if event_app and event_app in apps else 1,
+                distance,
+                index,
+                candidate,
+            )
+        )
+    if not nearby:
+        return None
+    return min(nearby, key=lambda item: item[:4])[-1]
+
+
+def _stage_sort_seconds(stage: Dict[str, Any]) -> float:
+    timestamp = stage.get("_start_timestamp")
+    if isinstance(timestamp, datetime):
+        return (
+            timestamp.hour * 3600
+            + timestamp.minute * 60
+            + timestamp.second
+            + timestamp.microsecond / 1_000_000
+        )
+    value = str(stage.get("time") or stage.get("start") or "")
+    try:
+        parts = [float(part) for part in value.split(":")]
+    except ValueError:
+        return float("inf")
+    if len(parts) < 2:
+        return float("inf")
+    return parts[0] * 3600 + parts[1] * 60 + (parts[2] if len(parts) > 2 else 0)
 
 
 def _apply_annotation(
