@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from aw_coach.screenshot import (
     ScreenshotTrigger,
+    VisionActivityResult,
     capture_and_analyze,
     classify_content_type,
     compute_brightness,
@@ -141,6 +142,51 @@ class TestScreenshotTrigger:
         assert not should
         assert reason == "cooldown"
 
+    def test_periodic_capture_uses_configured_interval(self):
+        trigger = ScreenshotTrigger()
+        now = datetime.now(timezone.utc).astimezone()
+        state = self._make_state("coding", "normal", block_min=1)
+
+        should, reason = trigger.should_capture_periodic(
+            state,
+            now,
+            interval_minutes=10,
+            max_per_hour=6,
+            max_per_day=72,
+        )
+        assert should
+        assert reason == "periodic_10min"
+
+        trigger.record_capture(now, "Code", "test")
+        later = now + timedelta(minutes=9)
+        should, reason = trigger.should_capture_periodic(
+            state,
+            later,
+            interval_minutes=10,
+            max_per_hour=6,
+            max_per_day=72,
+        )
+        assert not should
+        assert reason == "periodic_interval"
+
+    def test_periodic_capture_respects_configured_rate_limit(self):
+        trigger = ScreenshotTrigger()
+        now = datetime.now(timezone.utc).astimezone()
+        state = self._make_state("coding", "normal", block_min=1)
+        for minutes_ago in (50, 40, 30, 20, 10, 1):
+            trigger.record_capture(now - timedelta(minutes=minutes_ago), "Code", "test")
+
+        should, reason = trigger.should_capture_periodic(
+            state,
+            now,
+            interval_minutes=0,
+            max_per_hour=6,
+            max_per_day=72,
+        )
+
+        assert not should
+        assert reason == "rate_limit_hour"
+
 
 class TestCaptureAndAnalyze:
     @patch("aw_coach.screenshot.capture_screen")
@@ -191,6 +237,65 @@ class TestCaptureAndAnalyze:
         result, img = capture_and_analyze(state, trigger)
         assert result is None
         assert img is None
+
+    @patch("aw_coach.screenshot.capture_screen")
+    @patch("aw_coach.screenshot._is_tesseract_available")
+    def test_capture_runs_vision_analyzer_when_provided(self, mock_tesseract, mock_capture):
+        from PIL import Image
+
+        persisted_statuses = []
+
+        class FakeVisionAnalyzer:
+            def analyze_image(self, image):
+                assert image.size == (100, 100)
+                assert persisted_statuses == ["pending"]
+                return VisionActivityResult(
+                    activity="editing tests",
+                    category="开发",
+                    summary="用户正在编辑测试文件",
+                    task_label="测试视觉时间线",
+                    project_hint="aw-coach",
+                    visible_text=["pytest"],
+                    ui_entities=["VS Code"],
+                    confidence=0.86,
+                    concerns=[],
+                )
+
+        mock_tesseract.return_value = False
+        mock_capture.return_value = Image.new("RGB", (100, 100), color=(128, 128, 128))
+
+        from aw_coach.enriched_state import SemanticWorkState
+
+        state = SemanticWorkState(
+            updated_at=datetime.now(timezone.utc).astimezone(),
+            current_app="Code",
+            current_title="test",
+            likely_mode="coding",
+            risk_level="normal",
+            active_block_minutes=1,
+        )
+        trigger = ScreenshotTrigger()
+
+        def persist_pending(local_result):
+            local_result.vision_status = "pending"
+            persisted_statuses.append(local_result.vision_status)
+
+        result, _img = capture_and_analyze(
+            state,
+            trigger,
+            scheduled=True,
+            interval_minutes=10,
+            max_per_hour=6,
+            max_per_day=72,
+            vision_analyzer=FakeVisionAnalyzer(),
+            on_local_result=persist_pending,
+        )
+
+        assert result is not None
+        assert persisted_statuses == ["pending"]
+        assert result.vision is not None
+        assert result.vision.summary == "用户正在编辑测试文件"
+        assert result.vision_status == "ok"
 
 
 class TestScreenshotConfig:

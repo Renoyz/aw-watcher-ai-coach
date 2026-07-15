@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import html as html_lib
 import json
+from collections import defaultdict
 from datetime import timedelta
+from typing import Any, Dict, Iterable, List, Optional
+
+from aw_coach.analyzer import AnalysisResult
 
 EDITABLE_ACTIVITY_TYPES = (
     "programming",
@@ -18,7 +22,7 @@ EDITABLE_ACTIVITY_TYPES = (
 )
 
 
-def safe_json(value) -> str:
+def safe_json(value: Any) -> str:
     return (
         json.dumps(value, ensure_ascii=False)
         .replace("<", "\\u003c")
@@ -37,6 +41,8 @@ def activity_color(activity: str) -> str:
         "admin": "#64748b",
         "social": "#dc2626",
         "entertainment": "#4f46e5",
+        "terminal": "#0ea5e9",
+        "ai_assisted": "#0891b2",
     }
     return colors.get(activity, "#94a3b8")
 
@@ -64,11 +70,15 @@ def split_slice_by_hour(s):
 def build_hourly_timeline(slices, rules):
     if not slices or not rules:
         return []
-    from collections import defaultdict
-
     hourly = defaultdict(
-        lambda: {"duration": 0, "apps": set(), "titles": set(), "activities": defaultdict(float)}
+        lambda: {
+            "duration": 0.0,
+            "apps": set(),
+            "titles": set(),
+            "activities": defaultdict(float),
+        }
     )
+
     for s, r in zip(slices, rules):
         if getattr(s, "is_afk", False) or getattr(r, "skip_analysis", False):
             continue
@@ -79,13 +89,15 @@ def build_hourly_timeline(slices, rules):
             title = getattr(s, "primary_title", "")
             if title:
                 hourly[hour]["titles"].add(title)
-            hourly[hour]["activities"][r.activity_type] += duration
+            hourly[hour]["activities"][str(getattr(r, "activity_type", "unknown"))] += duration
 
     result = []
     for hour in sorted(hourly.keys()):
         info = hourly[hour]
         activities = info["activities"]
-        top_activity = max(activities.items(), key=lambda x: x[1])[0] if activities else "unknown"
+        top_activity = (
+            max(activities.items(), key=lambda x: x[1])[0] if activities else "unknown"
+        )
         result.append(
             {
                 "hour": hour,
@@ -124,9 +136,9 @@ def build_slice_timeline(slices, rules):
     return items
 
 
-def render_hourly_timeline(items) -> str:
+def render_hourly_timeline(items: List[Dict[str, Any]]) -> str:
     if not items:
-        return '<p class="empty">暂无详细时间段数据</p>'
+        return '<p class="empty">No clear hourly timeline for this day.</p>'
 
     html_items = []
     for item in items:
@@ -136,22 +148,22 @@ def render_hourly_timeline(items) -> str:
         activity = html_lib.escape(str(item["activity"]), quote=True)
         color = activity_color(str(item["activity"]))
         html_items.append(
-            f"""<div class="timeline-item" style="border-left-color:{color}">
-  <div class="timeline-time">{item["hour"]:02d}:00</div>
-  <div class="timeline-content">
-    <div class="timeline-activity">{activity}</div>
-    <div class="timeline-apps">{apps}</div>
+            f"""<div class=\"timeline-item\" style=\"border-left-color:{color}\">
+  <div class=\"timeline-time\">{item["hour"]:02d}:00</div>
+  <div class=\"timeline-content\">
+    <div class=\"timeline-activity\">{activity}</div>
+    <div class=\"timeline-apps\">{apps}</div>
     {title_html}
-    <div class="timeline-duration">{item["duration"]:.1f}h</div>
+    <div class=\"timeline-duration\">{item["duration"]:.1f}h</div>
   </div>
 </div>"""
         )
     return "\n".join(html_items)
 
 
-def render_slice_timeline(items, interactive: bool = False) -> str:
+def render_slice_timeline(items: List[Dict[str, Any]], interactive: bool = False) -> str:
     if not items:
-        return '<p class="empty">暂无详细时间段数据</p>'
+        return '<p class="empty">No clear timeline slices for this day.</p>'
 
     html_items = []
     for item in items:
@@ -219,24 +231,160 @@ def render_activity_breakdown(breakdown) -> str:
     return "".join(rows)
 
 
-def render_death_loops(loops) -> str:
+def render_death_loops(loops: Iterable[Dict[str, Any]]) -> str:
     if not loops:
-        return '<p class="empty">今日未检测到切换循环</p>'
+        return '<p class="empty">No task-switch loops detected.</p>'
 
     rendered = []
-    for loop in loops[:5]:
-        apps = html_lib.escape(" ↔ ".join(str(a) for a in loop.get("apps", [])), quote=True)
+    for loop in list(loops)[:5]:
+        apps = html_lib.escape(" / ".join(str(a) for a in loop.get("apps", [])), quote=True)
         count = html_lib.escape(
             str(loop.get("alternations", loop.get("count", 0))), quote=True
         )
-        rendered.append(f'<div class="loop-item">⚠️ {apps} （{count} 次切换）</div>')
+        rendered.append(f'<div class="loop-item">{apps} - count {count}</div>')
     return "\n".join(rendered)
 
 
-def render_suggestions(suggestions) -> str:
+def render_suggestions(suggestions: Iterable[str]) -> str:
+    suggestions = list(suggestions)
     if not suggestions:
-        return "<li>今日表现不错，继续保持！</li>"
+        return "<li>No suggestions this round.</li>"
     return "".join(
         f"<li>{html_lib.escape(str(suggestion), quote=True)}</li>"
         for suggestion in suggestions
     )
+
+
+def build_daily_overview(analysis: AnalysisResult) -> Dict[str, Any]:
+    effective_hours = max(float(getattr(analysis, "effective_hours", 0.0)), 0.0)
+    deep_work_hours = max(float(getattr(analysis, "deep_work_hours", 0.0)), 0.0)
+    focus_score = int(getattr(analysis, "focus_score", 0))
+    productivity_score = int(getattr(analysis, "productivity_score", 0))
+    switch_count = int(getattr(analysis, "switch_count", 0))
+    breakdown = getattr(analysis, "activity_breakdown", {}) or {}
+
+    if effective_hours == 0:
+        focus_level = "未检测到有效工作时间"
+    elif focus_score >= 85:
+        focus_level = "优秀"
+    elif focus_score >= 70:
+        focus_level = "良好"
+    elif focus_score >= 55:
+        focus_level = "一般"
+    else:
+        focus_level = "需要关注"
+
+    deep_ratio = round((deep_work_hours / effective_hours) * 100, 1) if effective_hours else 0.0
+    top_activity = max(breakdown, key=lambda item: breakdown[item]) if breakdown else "暂无数据"
+    if breakdown:
+        top_hours = round(float(breakdown[top_activity]), 2)
+        summary = (
+            f"Today is mainly {top_activity} work ({top_hours:.1f}h), "
+            f"deep-work ratio {deep_ratio:.1f}%, with {focus_level} focus level."
+        )
+    else:
+        summary = "No activity distribution yet; capture more data for a daily work overview."
+
+    if effective_hours == 0:
+        summary = "暂无数据。未检测到有效工作时间，请确认采集与本地分析是否正常。"
+
+    return {
+        "effective_hours": f"{effective_hours:.1f}h",
+        "deep_work_hours": f"{deep_work_hours:.1f}h",
+        "deep_ratio": f"{deep_ratio:.1f}%",
+        "focus_score": focus_score,
+        "focus_level": focus_level,
+        "productivity_score": productivity_score,
+        "switch_count": switch_count,
+        "top_activity": top_activity,
+        "summary": summary,
+    }
+
+
+def build_activity_heatmap(slices, rules) -> Dict[str, Any]:
+    cells: List[Dict[str, Any]] = [
+        {
+            "hour": hour,
+            "value": 0.0,
+            "duration_minutes": 0.0,
+            "activity": "",
+            "intensity": 0.0,
+            "activities": {},
+        }
+        for hour in range(24)
+    ]
+    by_hour: Dict[int, Dict[str, Any]] = {
+        hour: {"value": 0.0, "activities": defaultdict(float)}
+        for hour in range(24)
+    }
+
+    for s, r in zip(slices or [], rules or []):
+        if getattr(s, "is_afk", False) or getattr(r, "skip_analysis", False):
+            continue
+        act = str(getattr(r, "activity_type", "unknown"))
+        for start, duration in split_slice_by_hour(s):
+            hour = start.hour
+            info = by_hour[hour]
+            info["value"] += float(duration)
+            info["activities"][act] += float(duration)
+
+    max_value = max((info["value"] for info in by_hour.values()), default=0.0)
+    for hour in range(24):
+        info = by_hour[hour]
+        dominant_activity = ""
+        if info["activities"]:
+            dominant_activity = max(info["activities"].items(), key=lambda x: x[1])[0]
+        cells[hour]["value"] = round(info["value"] / 3600, 2)
+        cells[hour]["duration_minutes"] = round(info["value"] / 60, 1)
+        cells[hour]["activity"] = dominant_activity
+        if max_value > 0:
+            cells[hour]["intensity"] = round(min(info["value"] / max_value, 1.0), 3)
+
+    return {"cells": cells, "max_value": round(max_value, 2)}
+
+
+def render_activity_heatmap(heatmap: Dict[str, Any]) -> str:
+    cells: Optional[List[Dict[str, Any]]] = (
+        heatmap.get("cells") if isinstance(heatmap, dict) else None
+    )
+    has_activity = any(float(cell.get("value", 0.0)) > 0 for cell in (cells or []))
+    if not cells or not has_activity:
+        return '<div class="heatmap-grid"><p class="empty">本日暂无活动切片</p></div>'
+
+    items = []
+    for cell in cells:
+        hour = int(cell.get("hour", 0))
+        intensity = max(0.0, min(float(cell.get("intensity", 0.0)), 1.0))
+        duration = html_lib.escape(
+            str(cell.get("duration_minutes", 0.0)),
+            quote=True,
+        )
+        activity = html_lib.escape(str(cell.get("activity", "") or "idle"), quote=True)
+        label = f"{hour:02d}:00 · {duration} min · {activity}"
+        items.append(
+            f"""<span class=\"heatmap-cell\" style=\"--heat:{intensity:.3f}\" """
+            f"""title=\"{html_lib.escape(label, quote=True)}\">{hour:02d}</span>"""
+        )
+    return '<div class="heatmap-grid">' + "".join(items) + "</div>"
+
+
+def render_evidence_panel(interactive: bool = False) -> str:
+    if not interactive:
+        return (
+            "<p class=\"empty\">"
+            "视觉证据仅在显式开启后采集；截图不在本地持久化。"
+            "开启远程视觉时，截图会发送到所配置的模型服务。</p>"
+        )
+
+    return """
+    <div class=\"evidence-section\">
+      <p id=\"evidence-loading\" class=\"note\">加载截图证据与每日洞察中...</p>
+      <div id=\"evidence-panels\" style=\"display:none\">
+        <h4>截图证据</h4>
+        <ul id=\"screenshot-events-list\" class=\"evidence-list\"></ul>
+        <h4>AI 建议</h4>
+        <h4>每日洞察</h4>
+        <ul id=\"daily-insights-list\" class=\"evidence-list\"></ul>
+      </div>
+    </div>
+    """

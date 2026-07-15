@@ -136,6 +136,17 @@ capture_git = true
 
 [screenshot]
 enabled = false    # 默认关闭，保护隐私
+
+[vision]
+enabled = false
+provider = "openai_compatible"
+api_key = "${KIMI_API_KEY}"
+base_url = "https://api.moonshot.cn/v1"
+model = "kimi-k2.7-code"
+interval_minutes = 10
+max_per_hour = 6
+max_per_day = 72
+min_confidence = 0.55
 ```
 
 默认 `hybrid` 后端在未配置 `ai.openai.api_key` 时仍保持本地优先：不会发起外部 AI 调用，而是回退到纯规则分类。
@@ -165,6 +176,9 @@ enabled = false    # 默认关闭，保护隐私
 - 旧 AI 队列中已处理记录会清理，未处理记录保留 7 天，语义状态快照保留 30 天，投递日志保留 90 天；持久化 OCR 文本会被脱敏清除。
 - 上下文采集只保存本地 cwd、Git repo/branch 和命令摘要，不读取文件内容。
 - 截图分析是可选功能，默认关闭。
+- 只有显式开启截图和远程视觉后，截图才会在内存中发送到配置的视觉端点。
+  原始图片不写入磁盘或 SQLite，但结构化事件、OCR 和模型输出会保存。
+- 视觉密钥与 `ai.openai.api_key` 完全独立，不会回退使用 DeepSeek/OpenAI 文本模型密钥。
 - 内置规则可以把敏感上下文标记为 `skip_screenshot`。
 - 不要提交本地数据库、报告、截图、日志或密钥。
 

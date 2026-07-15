@@ -156,6 +156,7 @@ class TestStorageInit:
             }
         )
         storage._conn.executescript("""
+            DROP TABLE screenshot_events;
             CREATE TABLE screenshot_events (
                 id INTEGER PRIMARY KEY,
                 timestamp TEXT NOT NULL,
@@ -440,6 +441,88 @@ class TestDeliveryLog:
 
         assert second == first
         assert len(storage.get_recent_delivery_logs()) == 1
+
+
+class TestScreenshotEventsStorage:
+    def test_save_and_read_screenshot_events_for_day(self, storage):
+        storage.save_screenshot_event(
+            timestamp="2026-07-05T09:58:00+08:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.82,
+            trigger_reason="unknown_15min",
+            diff_ratio=0.42,
+            content_type="scrolling",
+            brightness=0.55,
+            ocr_text="Traceback failed assertion",
+            vision_json={
+                "activity": "editing tests",
+                "category": "开发",
+                "summary": "用户正在编辑测试文件",
+                "confidence": 0.86,
+            },
+            vision_status="ok",
+            state_snapshot_id=None,
+        )
+        storage.save_screenshot_event(
+            timestamp="2026-07-06T09:58:00+08:00",
+            app="Chrome",
+            title="docs",
+            activity_type="research",
+            confidence=0.7,
+            trigger_reason="same_title_30min",
+            diff_ratio=0.01,
+            content_type="static",
+            brightness=0.8,
+            ocr_text=None,
+            vision_status="no_key",
+            state_snapshot_id=None,
+        )
+
+        rows = storage.get_screenshot_events("2026-07-05")
+
+        assert len(rows) == 1
+        assert rows[0]["app"] == "Code"
+        assert rows[0]["title"] == "main.py"
+        assert rows[0]["activity_type"] == "programming"
+        assert rows[0]["confidence"] == pytest.approx(0.82)
+        assert rows[0]["trigger_reason"] == "unknown_15min"
+        assert rows[0]["diff_ratio"] == pytest.approx(0.42)
+        assert rows[0]["content_type"] == "scrolling"
+        assert rows[0]["brightness"] == pytest.approx(0.55)
+        assert rows[0]["ocr_text"] == "Traceback failed assertion"
+        assert rows[0]["vision_status"] == "ok"
+        assert rows[0]["vision"]["summary"] == "用户正在编辑测试文件"
+        assert "raw_image_path" not in rows[0]
+
+    def test_update_vision_result_and_persisted_rate_count(self, storage):
+        event_id = storage.save_screenshot_event(
+            timestamp="2026-07-05T09:58:00+08:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.82,
+            trigger_reason="periodic_10min",
+            diff_ratio=0.2,
+            content_type="scrolling",
+            brightness=0.55,
+            ocr_text=None,
+            vision_status="pending",
+            state_snapshot_id=None,
+        )
+
+        assert storage.count_screenshot_events_since(
+            "2026-07-05T09:00:00+08:00"
+        ) == 1
+        assert storage.update_screenshot_event_vision(
+            event_id,
+            {"summary": "implemented", "confidence": 0.9},
+            "ok",
+        )
+        row = storage.get_screenshot_events("2026-07-05")[0]
+        assert row["vision_status"] == "ok"
+        assert row["vision"]["summary"] == "implemented"
 
 
 class TestTaskSessionLedger:

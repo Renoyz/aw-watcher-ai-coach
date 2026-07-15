@@ -11,10 +11,14 @@ from aw_coach.analyzer import AnalysisResult
 from aw_coach.config import Config
 from aw_coach.reports.markdown import ReportGenerator
 from aw_coach.web.helpers import (
+    build_activity_heatmap,
+    build_daily_overview,
     build_hourly_timeline,
     build_slice_timeline,
     render_activity_breakdown,
+    render_activity_heatmap,
     render_death_loops,
+    render_evidence_panel,
     render_hourly_timeline,
     render_slice_timeline,
     render_suggestions,
@@ -59,6 +63,10 @@ def dashboard_html(
     continuous_focus_hours = getattr(analysis, "continuous_focus_hours", None)
     if continuous_focus_hours is None:
         continuous_focus_hours = analysis.deep_work_hours
+    overview = build_daily_overview(analysis)
+    heatmap = build_activity_heatmap(slices, rules)
+    heatmap_html = render_activity_heatmap(heatmap)
+    evidence_panel = render_evidence_panel(interactive=interactive)
     correction_panel = (
         '<div id="correction-status" class="correction-status" '
         'role="status" aria-live="polite"></div>'
@@ -66,14 +74,14 @@ def dashboard_html(
         else ""
     )
     ai_summary_hint = (
-        "基于今日活动、切换循环与近期纠错生成。"
+        "AI summary is generated from local activity analysis."
         if interactive
-        else "静态页面不调用 LLM；运行 aw-coach serve 后可生成。"
+        else "Static report does not include LLM features; run `aw-coach serve` for AI summary."
     )
     ai_summary_placeholder = (
-        "点击按钮后会生成本次工作总结。"
+        "Click button to generate AI summary."
         if interactive
-        else "本页为静态只读面板。"
+        else "Static report mode: AI summary is disabled."
     )
     interactive_script = _interactive_script() if interactive else ""
     escaped_nonce = html_lib.escape(script_nonce, quote=True)
@@ -87,16 +95,22 @@ def dashboard_html(
         "dashboard.html",
         {
             "target_date": target.isoformat(),
-            "effective_hours": f"{analysis.effective_hours:.1f}",
-            "continuous_focus_hours": f"{continuous_focus_hours:.1f}",
-            "focus_score": analysis.focus_score,
-            "productivity_score": analysis.productivity_score,
-            "switch_count": analysis.switch_count,
+            "effective_hours": overview["effective_hours"],
+            "continuous_focus_hours": f"{continuous_focus_hours:.1f}h",
+            "focus_score": overview["focus_score"],
+            "productivity_score": overview["productivity_score"],
+            "switch_count": overview["switch_count"],
             "death_loop_count": len(analysis.death_loops),
             "breakdown_html": render_activity_breakdown(breakdown),
             "timeline_html": timeline_html,
             "death_loops_html": render_death_loops(analysis.death_loops),
             "suggestions_html": render_suggestions(suggestions),
+            "workbench_summary": html_lib.escape(overview["summary"], quote=True),
+            "focus_level": overview["focus_level"],
+            "deep_work_ratio": overview["deep_ratio"],
+            "top_activity": overview["top_activity"],
+            "heatmap_html": heatmap_html,
+            "evidence_panel_html": evidence_panel,
             "correction_panel": correction_panel,
             "ai_summary_hint": ai_summary_hint,
             "ai_summary_disabled": "" if interactive else "disabled",
@@ -147,11 +161,23 @@ const activityColors = {
   research: "#d97706", meeting: "#059669", admin: "#64748b",
   social: "#dc2626", entertainment: "#4f46e5"
 };
+const endpoint = {
+  summary: "/api/summary",
+  corrections: "/api/corrections",
+  screenshotEvents: "/api/screenshot-events",
+  dailyInsights: "/api/daily-insights",
+  visualTimeline: "/api/visual-timeline"
+};
 const statusBox = document.getElementById("correction-status");
 const summaryButton = document.getElementById("ai-summary-button");
 const summaryStatus = document.getElementById("ai-summary-status");
 const summaryOutput = document.getElementById("ai-summary-output");
 const timeline = document.querySelector(".timeline");
+const evidenceLoading = document.getElementById("evidence-loading");
+const evidencePanels = document.getElementById("evidence-panels");
+const screenshotEventsList = document.getElementById("screenshot-events-list");
+const dailyInsightsList = document.getElementById("daily-insights-list");
+const visualTimelineList = document.getElementById("visual-timeline-list");
 
 function showStatus(message, isError = false) {
   if (!statusBox) return;
@@ -182,15 +208,112 @@ function renderSummary(payload) {
     summaryOutput.appendChild(list);
     return;
   }
-  summaryOutput.textContent = "暂无总结。";
+  summaryOutput.textContent = "No summary available.";
+}
+
+function renderEvidenceList(events, listNode) {
+  if (!listNode) return;
+  listNode.replaceChildren();
+  if (!Array.isArray(events) || events.length === 0) {
+    const empty = document.createElement("li");
+    empty.textContent = "暂无可展示证据。";
+    listNode.appendChild(empty);
+    return;
+  }
+  events.forEach((event) => {
+    const li = document.createElement("li");
+    const time = event.time || "";
+    const note = event.note || event.text || event.summary || "";
+    li.textContent = `${time} ${note}`.trim();
+    listNode.appendChild(li);
+  });
+}
+
+function renderVisualTimeline(items, status) {
+  if (!visualTimelineList) return;
+  visualTimelineList.replaceChildren();
+  if (!Array.isArray(items) || items.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = status === "disabled"
+      ? "视觉采集未启用；上方 ActivityWatch 时间线仍可用。"
+      : "当天暂无视觉数据；上方 ActivityWatch 时间线仍可用。";
+    visualTimelineList.appendChild(empty);
+    return;
+  }
+  items.forEach((item) => {
+    const row = document.createElement("div");
+    row.className = "visual-timeline-item";
+
+    const marker = document.createElement("div");
+    marker.className = "visual-timeline-marker";
+    const time = document.createElement("div");
+    time.className = "visual-timeline-time";
+    time.textContent = item.time || item.start || "";
+    marker.appendChild(time);
+
+    const card = document.createElement("div");
+    card.className = "visual-timeline-card";
+    const summary = document.createElement("div");
+    summary.className = "visual-timeline-summary";
+    summary.textContent = item.summary || "";
+    const meta = document.createElement("div");
+    meta.className = "visual-timeline-meta";
+    const confidence = Number(item.confidence || 0).toFixed(2);
+    meta.textContent = `${item.category || "其他"} · confidence ${confidence}`;
+
+    card.appendChild(summary);
+    card.appendChild(meta);
+    row.appendChild(marker);
+    row.appendChild(card);
+    visualTimelineList.appendChild(row);
+  });
+}
+
+async function loadWorkbenchData() {
+  if (!evidenceLoading || !evidencePanels) {
+    return;
+  }
+
+  evidenceLoading.textContent = "Loading screenshot evidence and insights...";
+  try {
+    const [screenshotResponse, insightsResponse, visualTimelineResponse] = await Promise.all([
+      fetch(endpoint.screenshotEvents, {method: "GET"}),
+      fetch(endpoint.dailyInsights, {method: "GET"}),
+      fetch(endpoint.visualTimeline, {method: "GET"}),
+    ]);
+    const screenshots = await screenshotResponse.json().catch(() => ({}));
+    const insights = await insightsResponse.json().catch(() => ({}));
+    const visualTimeline = await visualTimelineResponse.json().catch(() => ({}));
+
+    if (!screenshotResponse.ok || !insightsResponse.ok || !visualTimelineResponse.ok) {
+      showSummaryStatus("Workbench data failed to load.", true);
+      return;
+    }
+
+    renderEvidenceList(screenshots.events || screenshots, screenshotEventsList);
+    renderEvidenceList(
+      insights.items || insights.insights || insights,
+      dailyInsightsList
+    );
+    renderVisualTimeline(
+      visualTimeline.items || visualTimeline,
+      visualTimeline.status || "collecting"
+    );
+    evidencePanels.style.display = "block";
+  } catch (error) {
+    showSummaryStatus(error.message || "Workbench load failed", true);
+  } finally {
+    evidenceLoading.style.display = "none";
+  }
 }
 
 if (summaryButton) {
   summaryButton.addEventListener("click", async () => {
     summaryButton.disabled = true;
-    showSummaryStatus("生成中...");
+    showSummaryStatus("Generating...");
     try {
-      const response = await fetch("/api/summary", {
+      const response = await fetch(endpoint.summary, {
         method: "POST",
         headers: {"Accept": "application/json"}
       });
@@ -199,9 +322,9 @@ if (summaryButton) {
         throw new Error(payload.error || "生成失败");
       }
       renderSummary(payload);
-      showSummaryStatus("已生成");
+      showSummaryStatus("Done");
     } catch (error) {
-      showSummaryStatus(error.message || "生成失败", true);
+      showSummaryStatus(error.message || "Generation failed", true);
     } finally {
       summaryButton.disabled = false;
     }
@@ -328,4 +451,5 @@ async function refreshTimeline() {
 }
 
 window.setInterval(refreshTimeline, 60000);
+loadWorkbenchData();
 """

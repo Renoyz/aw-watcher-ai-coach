@@ -39,6 +39,20 @@ CODE_DIAGNOSIS_TERMS = {
     "ruff",
     "test",
 }
+SCREENSHOT_EVIDENCE_LIMIT = 5
+SCREENSHOT_SNIPPET_LIMIT = 120
+SCREENSHOT_EVIDENCE_KEYS = {
+    "timestamp",
+    "time",
+    "app",
+    "title",
+    "activity_type",
+    "trigger_reason",
+    "content_type",
+    "diff_ratio",
+    "confidence",
+    "ocr_text",
+}
 
 
 @dataclass
@@ -71,6 +85,124 @@ class DailyInsight:
         )
 
 
+def _load_screenshot_events(storage, day: str) -> List[Dict[str, Any]]:
+    try:
+        getter = getattr(storage, "get_screenshot_events", None)
+        if not callable(getter):
+            return []
+        rows = getter(day)
+    except Exception:
+        return []
+    return _coerce_screenshot_events(rows)
+
+
+def _coerce_screenshot_events(rows: Any) -> List[Dict[str, Any]]:
+    if not isinstance(rows, (list, tuple)):
+        return []
+
+    events = []
+    for row in rows:
+        if isinstance(row, dict):
+            source = row
+        elif hasattr(row, "keys"):
+            source = dict(row)
+        else:
+            continue
+        events.append(_normalize_screenshot_event(source))
+    return [event for event in events if event]
+
+
+def _normalize_screenshot_event(event: Dict[str, Any]) -> Dict[str, Any]:
+    if not isinstance(event, dict):
+        return {}
+    value = {
+        "timestamp": event.get("timestamp") or event.get("time"),
+        "app": event.get("app"),
+        "title": event.get("title"),
+        "activity_type": event.get("activity_type"),
+        "trigger_reason": event.get("trigger_reason"),
+        "content_type": event.get("content_type"),
+        "diff_ratio": _round_value(event.get("diff_ratio"), 3),
+        "confidence": _round_value(event.get("confidence"), 2),
+    }
+    snippet = _trim_ocr_snippet(event.get("ocr_text"))
+    if snippet:
+        value["ocr_text"] = snippet
+    normalized = _normalize_screenshot_evidence_time(value)
+    return {key: normalized[key] for key in SCREENSHOT_EVIDENCE_KEYS if key in normalized}
+
+
+def _normalize_screenshot_evidence_time(event: Dict[str, Any]) -> Dict[str, Any]:
+    timestamp = event.get("timestamp")
+    if not timestamp:
+        return event
+
+    if isinstance(timestamp, datetime):
+        event["time"] = timestamp.strftime("%H:%M")
+    else:
+        value = str(timestamp)
+        if len(value) >= 16 and "T" in value:
+            event["time"] = value.replace("T", " ")[11:16]
+        elif len(value) >= 5:
+            event["time"] = value[:16]
+        else:
+            event["time"] = value
+    return event
+
+
+def _round_value(value: Any, digits: int) -> Optional[float]:
+    try:
+        return round(float(value), digits)
+    except (TypeError, ValueError):
+        return None
+
+
+def _trim_ocr_snippet(ocr_text: Any) -> Optional[str]:
+    if not ocr_text:
+        return None
+    text = str(ocr_text).strip()
+    if not text:
+        return None
+    return text[:SCREENSHOT_SNIPPET_LIMIT]
+
+
+def _visual_signal_insight(day: str, events: List[Dict[str, Any]]) -> Optional[DailyInsight]:
+    if not events:
+        return None
+
+    evidence = events[:SCREENSHOT_EVIDENCE_LIMIT]
+    if not evidence:
+        return None
+
+    total = len(events)
+    top_content = Counter(event.get("content_type") for event in evidence).most_common(1)
+    summary = top_content[0][0] if top_content else None
+    body = f"Visual context captured for {total} event(s)"
+    if summary:
+        body += f" (dominant content: {summary})"
+
+    severity = min(1.0, min(total, 5) / 5)
+    confidence_values = [
+        float(value)
+        for event in evidence
+        if isinstance((value := event.get("confidence")), (int, float))
+    ]
+    confidence = max(
+        0.4,
+        sum(confidence_values) / max(1, len(evidence)),
+    )
+    return DailyInsight(
+        date=day,
+        kind="screenshot_context",
+        title="Visual context signals detected",
+        body=body,
+        evidence=evidence,
+        suggestion="Use app/title + OCR snippets to review any blocked work context quickly.",
+        severity=severity,
+        confidence=min(1.0, confidence),
+    )
+
+
 def generate_daily_insights(
     day: date | str,
     storage,
@@ -79,10 +211,12 @@ def generate_daily_insights(
     """Generate evidence-backed daily insights from persisted local data."""
     day_str = day.isoformat() if isinstance(day, date) else str(day)
     sessions = _load_sessions(storage, day_str)
-    if not sessions:
+    screenshot_events = _load_screenshot_events(storage, day_str)
+
+    if not sessions and not screenshot_events:
         return []
 
-    insights = [
+    raw_task_insights: List[Optional[DailyInsight]] = [
         _misleading_deep_work_gap(day_str, sessions, analysis),
         _external_state_blind_spot(day_str, sessions),
         _fragmented_main_task(day_str, sessions),
@@ -91,8 +225,32 @@ def generate_daily_insights(
         _productive_closure(day_str, sessions),
         _ignored_prompt(day_str, storage),
     ]
-    ranked = [item for item in insights if item is not None]
-    ranked.sort(key=lambda item: (item.severity, item.confidence), reverse=True)
+    task_insights: List[DailyInsight] = [
+        item for item in raw_task_insights if item is not None
+    ]
+
+    ranked: List[DailyInsight] = []
+    ranked.extend(task_insights)
+
+    if not sessions:
+        ranked = []
+
+    screenshot_insight = _visual_signal_insight(day_str, screenshot_events)
+    if screenshot_insight:
+        if sessions:
+            if len(ranked) < 4:
+                ranked.append(screenshot_insight)
+        else:
+            ranked.append(screenshot_insight)
+
+    ranked = sorted(
+        ranked,
+        key=lambda item: (item.severity, item.confidence),
+        reverse=True,
+    )
+
+    if not ranked:
+        return []
 
     selected: List[DailyInsight] = []
     selected_kinds: set[str] = set()
@@ -499,7 +657,18 @@ def _coerce_insight(item: DailyInsight | Dict[str, Any]) -> Optional[DailyInsigh
 def _format_evidence(evidence: List[Dict[str, Any]]) -> str:
     parts = []
     for item in evidence:
-        if "task" in item and "minutes" in item:
+        if "app" in item and "title" in item:
+            app = item.get("app") or "unknown_app"
+            title = item.get("title") or "unknown_title"
+            label = f"{app} / {title}"
+            if item.get("time"):
+                label += f" ({item['time']})"
+            if item.get("content_type"):
+                label += f" [{item['content_type']}]"
+            if item.get("ocr_text"):
+                label += f" OCR: {item['ocr_text']}"
+            parts.append(label)
+        elif "task" in item and "minutes" in item:
             parts.append(f"{item['task']} {item['minutes']} 分钟")
         elif "segments" in item:
             parts.append(

@@ -307,6 +307,56 @@ class ScreenshotConfig(BaseModel):
         return v
 
 
+class VisionConfig(BaseModel):
+    enabled: bool = False
+    provider: str = "openai_compatible"
+    api_key: str = ""
+    base_url: str = "https://api.moonshot.cn/v1"
+    model: str = "kimi-k2.7-code"
+    timeout_seconds: int = 30
+    max_tokens: int = 1600
+    temperature: float = 0.1
+    interval_minutes: int = 10
+    max_per_hour: int = 6
+    max_per_day: int = 72
+    min_confidence: float = 0.55
+
+    @field_validator("provider")
+    @classmethod
+    def validate_provider(cls, v: str) -> str:
+        if v != "openai_compatible":
+            raise ValueError("vision.provider must be 'openai_compatible'")
+        return v
+
+    @field_validator("timeout_seconds", "max_tokens", "interval_minutes")
+    @classmethod
+    def validate_positive_number(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("value must be greater than 0")
+        return v
+
+    @field_validator("max_per_hour", "max_per_day")
+    @classmethod
+    def validate_capture_limit(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("capture limit must not be negative")
+        return v
+
+    @field_validator("temperature")
+    @classmethod
+    def validate_temperature(cls, v: float) -> float:
+        if not math.isfinite(v) or v < 0 or v > 2:
+            raise ValueError("vision.temperature must be between 0 and 2")
+        return v
+
+    @field_validator("min_confidence")
+    @classmethod
+    def validate_min_confidence(cls, v: float) -> float:
+        if not math.isfinite(v) or v < 0 or v > 1:
+            raise ValueError("vision.min_confidence must be between 0 and 1")
+        return v
+
+
 class Config(BaseModel):
     analysis: AnalysisConfig = AnalysisConfig()
     report: ReportConfig = ReportConfig()
@@ -316,6 +366,7 @@ class Config(BaseModel):
     ai: AIConfig = AIConfig()
     cost: CostConfig = CostConfig()
     screenshot: ScreenshotConfig = ScreenshotConfig()
+    vision: VisionConfig = VisionConfig()
     context_capture: ContextCaptureConfig = ContextCaptureConfig()
     _missing_env_vars: List[str] = PrivateAttr(default_factory=list)
 
@@ -436,5 +487,14 @@ def load_config(config_path: Optional[Path] = None) -> Config:
         logger.warning(
             "Missing environment variable(s) %s; affected config values were left empty.",
             ", ".join(sorted(missing)),
+        )
+    if config.vision.enabled and not config.screenshot.enabled:
+        logger.warning(
+            "vision.enabled=true has no effect while screenshot.enabled=false"
+        )
+    elif config.vision.enabled and not config.vision.api_key:
+        logger.warning(
+            "Vision is enabled without vision.api_key; screenshot events will be "
+            "stored locally with vision_status=no_key"
         )
     return config

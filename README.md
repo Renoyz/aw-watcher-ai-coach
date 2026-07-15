@@ -139,6 +139,17 @@ capture_git = true
 
 [screenshot]
 enabled = false
+
+[vision]
+enabled = false
+provider = "openai_compatible"
+api_key = "${KIMI_API_KEY}"
+base_url = "https://api.moonshot.cn/v1"
+model = "kimi-k2.7-code"
+interval_minutes = 10
+max_per_hour = 6
+max_per_day = 72
+min_confidence = 0.55
 ```
 
 With the default `hybrid` backend, the classifier stays local-only until
@@ -176,6 +187,11 @@ This tool is local-first, but it can still process sensitive local activity meta
 - Context capture stores local cwd, Git repo/branch, and a command summary only;
   it does not read file contents.
 - Screenshot analysis is optional and disabled by default.
+- When both screenshot capture and remote vision are explicitly enabled, the
+  screenshot is sent in memory to the configured vision endpoint. Raw images are
+  not written to disk or SQLite; structured event metadata, OCR, and model output are.
+- Vision credentials are independent from `ai.openai.api_key` and never fall back to
+  the DeepSeek/OpenAI text-model credential.
 - Built-in rules can mark sensitive contexts as `skip_screenshot`.
 - Do not commit local databases, reports, screenshots, logs, or secrets.
 

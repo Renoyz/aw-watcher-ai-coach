@@ -256,7 +256,6 @@ class Storage:
             except Exception:
                 self._conn.rollback()
                 raise
-
         self._conn.commit()
 
     def _backup_before_migration(self, version: int) -> None:
@@ -628,6 +627,23 @@ class Storage:
                 total_sec REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY (date, task_id)
             )""",
+            """CREATE TABLE IF NOT EXISTS screenshot_events (
+                id INTEGER PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                app TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                activity_type TEXT,
+                confidence REAL,
+                trigger_reason TEXT,
+                diff_ratio REAL,
+                content_type TEXT,
+                brightness REAL,
+                ocr_text TEXT,
+                state_snapshot_id INTEGER,
+                vision_json TEXT NOT NULL DEFAULT '{}',
+                vision_status TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )""",
         )
         for statement in statements:
             self._conn.execute(statement)
@@ -639,6 +655,30 @@ class Storage:
         self._add_column_if_missing("corrections", "slice_key", "TEXT")
         self._add_column_if_missing("delivery_log", "dedupe_key", "TEXT")
         self._add_column_if_missing("inbox", "dedupe_key", "TEXT")
+        for name, definition in (
+            ("app", "TEXT NOT NULL DEFAULT ''"),
+            ("title", "TEXT NOT NULL DEFAULT ''"),
+            ("activity_type", "TEXT"),
+            ("confidence", "REAL"),
+            ("trigger_reason", "TEXT"),
+            ("diff_ratio", "REAL"),
+            ("content_type", "TEXT"),
+            ("brightness", "REAL"),
+            ("ocr_text", "TEXT"),
+            ("state_snapshot_id", "INTEGER"),
+            ("created_at", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            self._add_column_if_missing("screenshot_events", name, definition)
+        self._add_column_if_missing(
+            "screenshot_events", "vision_json", "TEXT NOT NULL DEFAULT '{}'"
+        )
+        self._add_column_if_missing(
+            "screenshot_events", "vision_status", "TEXT NOT NULL DEFAULT ''"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_screenshot_events_time "
+            "ON screenshot_events(timestamp)"
+        )
         self._deduplicate_task_sessions()
 
         task_rows = self._conn.execute(
@@ -1369,6 +1409,92 @@ class Storage:
             "ORDER BY id DESC LIMIT 1"
         ).fetchone()
         return dict(row) if row else None
+
+    # === Screenshot events ===
+
+    def save_screenshot_event(
+        self,
+        timestamp: str,
+        app: Optional[str],
+        title: Optional[str],
+        activity_type: Optional[str],
+        confidence: Optional[float],
+        trigger_reason: Optional[str],
+        diff_ratio: Optional[float],
+        content_type: Optional[str],
+        brightness: Optional[float],
+        ocr_text: Optional[str],
+        state_snapshot_id: Optional[int],
+        vision_json: Optional[Dict[str, Any]] = None,
+        vision_status: str = "",
+    ) -> int:
+        cursor = self._conn.execute(
+            "INSERT INTO screenshot_events "
+            "(timestamp, app, title, activity_type, confidence, trigger_reason, "
+            "diff_ratio, content_type, brightness, ocr_text, state_snapshot_id, "
+            "vision_json, vision_status) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                timestamp,
+                app or "",
+                title or "",
+                activity_type,
+                confidence,
+                trigger_reason,
+                diff_ratio,
+                content_type,
+                brightness,
+                ocr_text,
+                state_snapshot_id,
+                json.dumps(vision_json or {}, ensure_ascii=False),
+                vision_status or "",
+            ),
+        )
+        self._conn.commit()
+        return int(cursor.lastrowid or 0)
+
+    def get_screenshot_events(self, day: str, limit: int = 100) -> List[Dict]:
+        limit = max(1, min(int(limit), 1000))
+        rows = self._conn.execute(
+            "SELECT id, timestamp, app, title, activity_type, confidence, "
+            "trigger_reason, diff_ratio, content_type, brightness, ocr_text, "
+            "state_snapshot_id, vision_json, vision_status, created_at "
+            "FROM screenshot_events WHERE substr(timestamp, 1, 10) = ? "
+            "ORDER BY timestamp ASC, id ASC LIMIT ?",
+            (day, limit),
+        ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["vision"] = self._safe_json_dict(item.get("vision_json"))
+            result.append(item)
+        return result
+
+    def update_screenshot_event_vision(
+        self,
+        event_id: int,
+        vision_json: Optional[Dict[str, Any]],
+        vision_status: str,
+    ) -> bool:
+        cursor = self._conn.execute(
+            "UPDATE screenshot_events SET vision_json = ?, vision_status = ? "
+            "WHERE id = ?",
+            (
+                json.dumps(vision_json or {}, ensure_ascii=False),
+                vision_status,
+                event_id,
+            ),
+        )
+        self._conn.commit()
+        return cursor.rowcount == 1
+
+    def count_screenshot_events_since(self, timestamp: str) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS count FROM screenshot_events "
+            "WHERE julianday(timestamp) >= julianday(?)",
+            (timestamp,),
+        ).fetchone()
+        return int(row["count"] if row else 0)
 
     # === Daily insights ===
 

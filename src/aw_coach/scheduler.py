@@ -107,6 +107,11 @@ class CoachScheduler:
         # Screenshot analysis (lightweight visual signal)
         self._screenshot_trigger: Optional["ScreenshotTrigger"] = None
         self._last_screenshot_image: Optional["Image.Image"] = None
+        self._vision_client: Optional[Any] = None
+        self._screenshot_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="aw-coach-vision"
+        )
+        self._screenshot_future: Optional[Future[Any]] = None
 
         # Change-only snapshot tracking
         self._last_snapshot_payload: Optional[Dict] = None
@@ -440,34 +445,16 @@ class CoachScheduler:
                 terminal_command=live_terminal_cmd,
             )
 
-            # --- Screenshot analysis (optional lightweight visual signal) ---
-            screenshot_result = None
-            try:
-                from aw_coach.screenshot import (
-                    ScreenshotTrigger,
-                    capture_and_analyze,
-                )
-
-                if self.config.screenshot.enabled:
-                    if self._screenshot_trigger is None:
-                        self._screenshot_trigger = ScreenshotTrigger(
-                            enabled=self.config.screenshot.enabled,
-                            blocklist_apps=self.config.screenshot.blocklist_apps,
-                        )
-                    # Feed per-minute state history for same-title trigger
-                    self._screenshot_trigger.record_state(
-                        now, latest.primary_app, latest.primary_title
-                    )
-                    screenshot_result, captured_img = capture_and_analyze(
-                        prelim_state,
-                        self._screenshot_trigger,
-                        self._last_screenshot_image,
-                        rule_skip_screenshot=getattr(rule, "skip_screenshot", False),
-                    )
-                    if captured_img is not None:
-                        self._last_screenshot_image = captured_img
-            except Exception:
-                logger.debug("Screenshot analysis failed", exc_info=True)
+            # Screenshot capture/OCR/remote vision runs on its own bounded worker.
+            # A completed result may enrich this tick when it still matches the
+            # foreground window; all results are persisted independently.
+            screenshot_result = self._poll_screenshot_job()
+            if screenshot_result is not None and (
+                screenshot_result.app != latest.primary_app
+                or screenshot_result.title != latest.primary_title
+            ):
+                screenshot_result = None
+            self._maybe_schedule_screenshot(prelim_state, latest, rule, now)
             # ---------------------------------------------------------------
 
             # --- Build history for detectors (last 9 *prior* slices) ----
@@ -504,7 +491,12 @@ class CoachScheduler:
                 history=history_records,
             )
             self._apply_context_snapshot_to_state(state, context_snapshot)
-            state = self._apply_task_perception(state, rule, now)
+            state = self._apply_task_perception(
+                state,
+                rule,
+                now,
+                screenshot_result=screenshot_result,
+            )
 
             # --- Context Stack update -------------------------------------
             if self._context_stack is None:
@@ -557,6 +549,12 @@ class CoachScheduler:
                     "brightness": screenshot_result.brightness,
                     "ocr_text": screenshot_result.ocr_text,
                     "trigger_reason": screenshot_result.trigger_reason,
+                    "vision": (
+                        screenshot_result.vision.to_dict()
+                        if screenshot_result.vision is not None
+                        else {}
+                    ),
+                    "vision_status": screenshot_result.vision_status,
                 }
             self._semantic_state_json = json.dumps(payload, ensure_ascii=False)
             self._semantic_payload = payload
@@ -623,6 +621,180 @@ class CoachScheduler:
         except Exception as error:
             logger.debug("Semantic state update failed", exc_info=True)
             self._record_component_error("semantic_state", error)
+
+    def _maybe_schedule_screenshot(self, state, latest, rule, now: datetime) -> None:
+        if not self.config.screenshot.enabled or self._screenshot_future is not None:
+            return
+
+        from aw_coach.screenshot import ScreenshotTrigger
+
+        if self._screenshot_trigger is None:
+            self._screenshot_trigger = ScreenshotTrigger(
+                enabled=True,
+                blocklist_apps=self.config.screenshot.blocklist_apps,
+            )
+        self._screenshot_trigger.record_state(
+            now,
+            latest.primary_app,
+            latest.primary_title,
+        )
+
+        vision_config = self.config.vision
+        try:
+            hour_count = self.storage.count_screenshot_events_since(
+                (now - timedelta(hours=1)).isoformat()
+            )
+            day_count = self.storage.count_screenshot_events_since(
+                (now - timedelta(days=1)).isoformat()
+            )
+        except Exception:
+            logger.warning("Screenshot rate-limit lookup failed; skipping capture")
+            return
+        if (
+            hour_count >= vision_config.max_per_hour
+            or day_count >= vision_config.max_per_day
+        ):
+            logger.debug(
+                "Screenshot skipped by persisted rate limit: hour=%s day=%s",
+                hour_count,
+                day_count,
+            )
+            return
+
+        self._screenshot_future = self._screenshot_executor.submit(
+            self._run_screenshot_job,
+            state,
+            latest,
+            rule,
+            self._last_screenshot_image,
+        )
+
+    def _run_screenshot_job(self, state, latest, rule, previous_image):
+        from aw_coach.screenshot import capture_and_analyze
+        from aw_coach.storage import Storage
+
+        vision_config = self.config.vision
+        vision_client = self._get_vision_client()
+        worker_storage = Storage(self.config.db_path)
+        event_id: Optional[int] = None
+
+        def persist_local_result(local_result) -> None:
+            nonlocal event_id
+            local_result.vision_status = (
+                "pending" if vision_client is not None else "disabled"
+            )
+            event_id = self._save_screenshot_event(
+                worker_storage,
+                local_result.captured_at,
+                latest,
+                rule,
+                local_result,
+            )
+
+        try:
+            result, diff_reference = capture_and_analyze(
+                state,
+                self._screenshot_trigger,
+                previous_image,
+                scheduled=True,
+                interval_minutes=vision_config.interval_minutes,
+                max_per_hour=vision_config.max_per_hour,
+                max_per_day=vision_config.max_per_day,
+                vision_analyzer=vision_client,
+                on_local_result=persist_local_result,
+                rule_skip_screenshot=getattr(rule, "skip_screenshot", False),
+            )
+            if result is not None and event_id is not None:
+                worker_storage.update_screenshot_event_vision(
+                    event_id,
+                    result.vision.to_dict() if result.vision is not None else {},
+                    result.vision_status,
+                )
+            return result, diff_reference
+        finally:
+            worker_storage.close()
+
+    def _poll_screenshot_job(self):
+        future = self._screenshot_future
+        if future is None or not future.done():
+            return None
+        self._screenshot_future = None
+        try:
+            result, diff_reference = future.result()
+        except Exception as error:
+            logger.debug("Screenshot worker failed", exc_info=True)
+            self._record_component_error("screenshot", error)
+            return None
+        if diff_reference is not None:
+            self._last_screenshot_image = diff_reference
+        if result is None:
+            return None
+        self._record_component_success("screenshot")
+        return result
+
+    def _persist_screenshot_event(self, now, latest, rule, screenshot_result) -> None:
+        if screenshot_result is None:
+            return
+
+        try:
+            self._save_screenshot_event(
+                self.storage,
+                now,
+                latest,
+                rule,
+                screenshot_result,
+            )
+        except Exception:
+            logger.debug("Screenshot event persistence failed", exc_info=True)
+
+    @staticmethod
+    def _save_screenshot_event(storage, now, latest, rule, screenshot_result) -> int:
+        timestamp = getattr(screenshot_result, "captured_at", None)
+        app = getattr(screenshot_result, "app", None) or getattr(
+            latest, "primary_app", None
+        )
+        title = getattr(screenshot_result, "title", None) or getattr(
+            latest, "primary_title", None
+        )
+        event_id = storage.save_screenshot_event(
+            timestamp=(
+                timestamp.isoformat() if timestamp is not None else now.isoformat()
+            ),
+            app=app,
+            title=title,
+            activity_type=getattr(rule, "activity_type", None),
+            confidence=getattr(rule, "confidence", None),
+            trigger_reason=getattr(screenshot_result, "trigger_reason", None),
+            diff_ratio=getattr(screenshot_result, "diff_ratio", None),
+            content_type=getattr(screenshot_result, "content_type", None),
+            brightness=getattr(screenshot_result, "brightness", None),
+            ocr_text=getattr(screenshot_result, "ocr_text", None),
+            vision_json=(
+                screenshot_result.vision.to_dict()
+                if getattr(screenshot_result, "vision", None) is not None
+                else {}
+            ),
+            vision_status=getattr(screenshot_result, "vision_status", ""),
+            state_snapshot_id=None,
+        )
+        return int(event_id)
+
+    def _get_vision_client(self):
+        vision_config = getattr(self.config, "vision", None)
+        if vision_config is None or not getattr(vision_config, "enabled", False):
+            return None
+        if self._vision_client is None:
+            from aw_coach.vision import OpenAICompatibleVisionClient
+
+            self._vision_client = OpenAICompatibleVisionClient(
+                api_key=getattr(vision_config, "api_key", ""),
+                base_url=getattr(vision_config, "base_url", "https://api.moonshot.cn/v1"),
+                model=getattr(vision_config, "model", "kimi-k2.7-code"),
+                timeout_seconds=getattr(vision_config, "timeout_seconds", 30),
+                max_tokens=getattr(vision_config, "max_tokens", 1600),
+                temperature=getattr(vision_config, "temperature", 0.1),
+            )
+        return self._vision_client
 
     def _get_state_machine(self) -> CoachAgentStateMachine:
         if self._state_machine is None:
@@ -757,7 +929,7 @@ class CoachScheduler:
         target.task_intent = source.task_intent
         target.task_confidence = source.task_confidence
 
-    def _apply_task_perception(self, state, rule, now: datetime):
+    def _apply_task_perception(self, state, rule, now: datetime, screenshot_result=None):
         if not self.config.tasks.enabled:
             return state
         from aw_coach.git_context import GitContext, get_git_context_for_project
@@ -814,7 +986,17 @@ class CoachScheduler:
             project=state.semantic_project,
         )
         task = self._task_fusion.resolve(candidate)
-        evidence = self._task_session_evidence(candidate, task, rule)
+        evidence = self._task_session_evidence(
+            candidate,
+            task,
+            rule,
+            screenshot_result,
+            min_vision_confidence=getattr(
+                getattr(self.config, "vision", None),
+                "min_confidence",
+                0.55,
+            ),
+        )
         source = self._task_session_source(state, rule)
         self._task_tracker.update(
             task,
@@ -942,7 +1124,14 @@ class CoachScheduler:
         return parsed.astimezone(timezone.utc)
 
     @staticmethod
-    def _task_session_evidence(candidate, task, rule):
+    def _task_session_evidence(
+        candidate,
+        task,
+        rule,
+        screenshot_result=None,
+        *,
+        min_vision_confidence: float = 0.55,
+    ):
         from aw_coach.task_models import TaskEvidence
 
         evidence = []
@@ -957,6 +1146,15 @@ class CoachScheduler:
                 )
             )
         evidence.append(TaskEvidence("rule", rule.activity_type, rule.confidence))
+        vision = getattr(screenshot_result, "vision", None)
+        if (
+            vision is not None
+            and getattr(screenshot_result, "vision_status", "") == "ok"
+            and getattr(vision, "confidence", 0.0) >= min_vision_confidence
+        ):
+            summary = getattr(vision, "summary", "") or getattr(vision, "activity", "")
+            if summary:
+                evidence.append(TaskEvidence("vision", summary, vision.confidence))
         return evidence
 
     @staticmethod
@@ -1785,6 +1983,11 @@ class CoachScheduler:
             pass
         try:
             self._hourly_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        try:
+            self._poll_screenshot_job()
+            self._screenshot_executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
         storage = getattr(self, "_storage", None)
