@@ -50,6 +50,12 @@ SWITCH_THRESHOLD_SEC = 300  # 5 minutes
 MAX_INACTIVE_HISTORY = 2
 
 
+def _to_aware_local(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value.astimezone()
+    return value.astimezone()
+
+
 # ---------------------------------------------------------------------------
 # Data structures
 # ---------------------------------------------------------------------------
@@ -128,6 +134,8 @@ class ContextStack:
         """
         if now is None:
             now = datetime.now(timezone.utc).astimezone()
+        else:
+            now = _to_aware_local(now)
 
         primary = self.primary
 
@@ -138,9 +146,12 @@ class ContextStack:
             return
 
         # Calculate elapsed time since last update (cap at 5 min to avoid spikes)
-        elapsed_sec = 60
+        elapsed_sec = 60.0
         if self._last_update_at is not None:
-            elapsed_sec = min((now - self._last_update_at).total_seconds(), 300)
+            elapsed_sec = max(
+                0,
+                min((now - _to_aware_local(self._last_update_at)).total_seconds(), 300),
+            )
         self._last_update_at = now
 
         # --- Still in primary context ----------------------------------------
@@ -233,7 +244,9 @@ class ContextStack:
     def get_interruption_summary(self) -> Optional[str]:
         """Human-readable summary of current interrupt state."""
         if self._interrupt_mode and self._left_primary_at:
-            elapsed = datetime.now(timezone.utc).astimezone() - self._left_primary_at
+            elapsed = datetime.now(timezone.utc).astimezone() - _to_aware_local(
+                self._left_primary_at
+            )
             away_min = int(elapsed.total_seconds() / 60)
             return f"临时切换至 {self._interrupt_mode}（{away_min} 分钟）"
         return None

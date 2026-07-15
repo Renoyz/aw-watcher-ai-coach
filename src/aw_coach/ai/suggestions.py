@@ -139,7 +139,6 @@ def _build_prompt(
 {scope}工作数据：
 - 总工作时长: {analysis.total_hours:.1f}h
 - 有效工作时长: {analysis.effective_hours:.1f}h
-- 深度工作时长: {analysis.deep_work_hours:.1f}h
 - 专注得分: {analysis.focus_score}/100
 - 生产力得分: {analysis.productivity_score}/100 (加权计算，1.0=高效编程，-0.5=娱乐)
 - 任务切换次数: {analysis.switch_count}{death_loops_text}
@@ -272,10 +271,8 @@ def _fallback_suggestions(analysis: AnalysisResult, is_weekly: bool) -> List[str
 
     if is_weekly:
         suggestions = []
-        if analysis.deep_work_hours < 1.0:
-            suggestions.append("深度工作时长不足，尝试划出无打扰时间段。")
         if analysis.switch_count > 20:
-            suggestions.append("任务切换较频繁，建议使用番茄工作法。")
+            suggestions.append("任务切换较频繁，优先找出反复恢复上下文的任务或外部卡点。")
         if not suggestions:
             suggestions.append("本周表现不错，继续保持！")
         return suggestions

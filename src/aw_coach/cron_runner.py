@@ -19,7 +19,7 @@ class CronJobState:
 @dataclass
 class CronRunner:
     jobs: List[CronJobState] = field(default_factory=list)
-    _intervals: Dict[str, timedelta] = field(default_factory=dict)
+    _intervals: Dict[int, timedelta] = field(default_factory=dict)
 
     @classmethod
     def from_config(cls, cron_jobs: list) -> "CronRunner":

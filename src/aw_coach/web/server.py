@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import logging
+import secrets
 import threading
 from datetime import date as date_type
 from datetime import datetime
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Optional
-from urllib.parse import urlparse
+from typing import Any, Dict, List, Optional
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from aw_coach.ai.cost import CostController
 from aw_coach.ai.summary import generate_ai_summary
@@ -18,11 +21,15 @@ from aw_coach.collector import DataCollector
 from aw_coach.correction import VALID_ACTIVITY_TYPES
 from aw_coach.rules.engine import RuleEngine
 from aw_coach.storage import Storage
-from aw_coach.time_utils import format_local_timestamp
+from aw_coach.time_utils import format_local_timestamp, parse_stored_timestamp
+from aw_coach.vision_timeline import build_visual_timeline
 from aw_coach.web.dashboard import dashboard_html
 from aw_coach.web.helpers import build_slice_timeline
 
 logger = logging.getLogger(__name__)
+
+MAX_REQUEST_BODY = 64 * 1024
+SESSION_COOKIE = "aw_coach_session"
 
 
 class InteractiveReportServer:
@@ -33,41 +40,74 @@ class InteractiveReportServer:
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
         self._html = ""
-        self._slices = []
-        self._rules = []
-        self._analysis = None
-        self._timeline_by_id = {}
+        self._slices: List[Any] = []
+        self._rules: List[Any] = []
+        self._analysis: Optional[Any] = None
+        self._timeline_by_id: Dict[str, Dict[str, Any]] = {}
+        self._bootstrap_token = secrets.token_urlsafe(32)
+        self._session_token = secrets.token_urlsafe(32)
+        self._bootstrap_consumed = False
+        self._bootstrap_lock = threading.Lock()
+        self._script_nonce = secrets.token_urlsafe(24)
+        self._refresh_lock = threading.RLock()
 
     @property
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}/"
 
-    def refresh(self) -> None:
-        collector = DataCollector(client_name="aw-coach-web")
-        start = datetime.combine(self.target, datetime.min.time())
-        end = datetime.now() if self.target == date_type.today() else datetime.combine(
-            self.target,
-            datetime.max.time(),
-        )
-        self._slices = collector.fetch_range(start, end)
+    @property
+    def bootstrap_url(self) -> str:
+        return f"{self.url}?{urlencode({'token': self._bootstrap_token})}"
 
-        engine = RuleEngine.with_all_rules()
-        self._rules = [
-            engine.classify(s.primary_app, s.primary_title, s.web_url)
-            for s in self._slices
-        ]
-        analysis = PatternAnalyzer(self.config.analysis).analyze(self._slices, self._rules)
-        self._analysis = analysis
-        timeline = build_slice_timeline(self._slices, self._rules)
-        self._timeline_by_id = {item["id"]: item for item in timeline}
-        self._html = dashboard_html(
-            self.config,
-            self.target,
-            analysis,
-            slices=self._slices,
-            rules=self._rules,
-            interactive=True,
-        )
+    def _consume_bootstrap_token(self, supplied: str) -> bool:
+        """Atomically exchange the one-time bootstrap token."""
+        with self._bootstrap_lock:
+            if self._bootstrap_consumed:
+                return False
+            if not hmac.compare_digest(supplied, self._bootstrap_token):
+                return False
+            self._bootstrap_consumed = True
+            return True
+
+    def _rotate_auth_tokens(self) -> None:
+        """Start a fresh auth session when this server object is restarted."""
+        with self._bootstrap_lock:
+            self._bootstrap_token = secrets.token_urlsafe(32)
+            self._session_token = secrets.token_urlsafe(32)
+            self._bootstrap_consumed = False
+            self._script_nonce = secrets.token_urlsafe(24)
+
+    def refresh(self) -> None:
+        with self._refresh_lock:
+            collector = DataCollector(client_name="aw-coach-web")
+            start = datetime.combine(self.target, datetime.min.time())
+            end = (
+                datetime.now()
+                if self.target == date_type.today()
+                else datetime.combine(self.target, datetime.max.time())
+            )
+            slices = collector.fetch_range(start, end)
+
+            engine = RuleEngine.with_all_rules()
+            rules = [
+                engine.classify(s.primary_app, s.primary_title, s.web_url) for s in slices
+            ]
+            analysis = PatternAnalyzer(self.config.analysis).analyze(slices, rules)
+            timeline = build_slice_timeline(slices, rules)
+            html = dashboard_html(
+                self.config,
+                self.target,
+                analysis,
+                slices=slices,
+                rules=rules,
+                interactive=True,
+                script_nonce=self._script_nonce,
+            )
+            self._slices = slices
+            self._rules = rules
+            self._analysis = analysis
+            self._timeline_by_id = {item["id"]: item for item in timeline}
+            self._html = html
 
     def start(self) -> None:
         if self._httpd is not None:
@@ -78,58 +118,136 @@ class InteractiveReportServer:
 
         class Handler(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
+                if not self._authorize_request():
+                    return
                 path = urlparse(self.path).path
                 if path in {"/", "/index.html"}:
+                    try:
+                        server.refresh()
+                    except Exception:
+                        logger.exception("Dashboard refresh failed")
+                        self._send_json({"error": "Dashboard refresh failed"}, status=503)
+                        return
                     self._send_html(server._html)
                     return
                 if path == "/api/timeline":
+                    try:
+                        server.refresh()
+                    except Exception:
+                        logger.exception("Timeline refresh failed")
+                        self._send_json({"error": "Timeline refresh failed"}, status=503)
+                        return
                     self._send_json({"items": list(server._timeline_by_id.values())})
                     return
                 if path == "/api/inbox":
                     storage = Storage(server.config.db_path)
-                    items = storage.get_inbox_items(dismissed=False, limit=50)
-                    for item in items:
-                        item["local_timestamp"] = format_local_timestamp(item["timestamp"])
+                    try:
+                        items = storage.get_inbox_items(limit=50)
+                        for item in items:
+                            item["local_timestamp"] = format_local_timestamp(
+                                item["timestamp"]
+                            )
+                    finally:
+                        storage.close()
                     self._send_json({"items": items})
                     return
                 if path == "/api/tasks":
                     storage = Storage(server.config.db_path)
-                    day = server.target.isoformat()
-                    summary = storage.get_task_daily_summary(day)
-                    sessions = storage.get_task_sessions_for_day(day)
+                    try:
+                        day = server.target.isoformat()
+                        summary = storage.get_task_daily_summary(day)
+                        sessions = storage.get_task_sessions_for_day(day)
+                    finally:
+                        storage.close()
                     self._send_json({"summary": summary, "sessions": sessions})
+                    return
+                if path == "/api/screenshot-events":
+                    try:
+                        self._send_json(server.get_screenshot_events())
+                    except Exception:
+                        logger.exception("Screenshot events API failed")
+                        self._send_json(
+                            {"error": "Screenshot events unavailable"}, status=500
+                        )
+                    return
+                if path == "/api/daily-insights":
+                    try:
+                        self._send_json(server.get_daily_insights())
+                    except Exception:
+                        logger.exception("Daily insights API failed")
+                        self._send_json(
+                            {"error": "Daily insights unavailable"}, status=500
+                        )
+                    return
+                if path == "/api/visual-timeline":
+                    try:
+                        self._send_json(server.get_visual_timeline())
+                    except Exception:
+                        logger.exception("Visual timeline API failed")
+                        self._send_json(
+                            {"error": "Visual timeline unavailable"}, status=500
+                        )
                     return
                 self.send_error(404)
 
             def do_POST(self) -> None:
+                if not self._authorize_request() or not self._validate_origin():
+                    return
+                payload = self._read_json_body()
+                if payload is None:
+                    return
                 path = urlparse(self.path).path
                 if path == "/api/summary":
                     try:
+                        server.refresh()
                         response = server.generate_summary()
                     except ValueError as e:
                         self._send_json({"error": str(e)}, status=400)
                         return
-                    except Exception as e:
+                    except Exception:
                         logger.exception("Summary API failed")
-                        self._send_json({"error": str(e)}, status=500)
+                        self._send_json({"error": "Summary generation failed"}, status=500)
                         return
 
                     self._send_json(response)
                     return
 
-                if path == "/api/inbox/dismiss":
+                if path in {"/api/inbox/respond", "/api/inbox/dismiss"}:
                     try:
-                        length = int(self.headers.get("Content-Length", "0"))
-                        payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                         item_id = int(payload.get("id", 0))
+                        if item_id <= 0:
+                            raise ValueError("id must be a positive integer")
+                        action = (
+                            "dismissed"
+                            if path == "/api/inbox/dismiss"
+                            else str(payload.get("action", "")).strip().lower()
+                        )
+                        action = {"accept": "accepted", "dismiss": "dismissed"}.get(
+                            action, action
+                        )
+                        if action not in {"accepted", "dismissed"}:
+                            raise ValueError("action must be accept or dismiss")
                         storage = Storage(server.config.db_path)
-                        storage.dismiss_inbox_item(item_id)
-                        self._send_json({"ok": True, "id": item_id})
+                        try:
+                            result = storage.resolve_inbox_item(item_id, action)
+                        finally:
+                            storage.close()
+                        if result == "not_found":
+                            self._send_json({"error": "Inbox item not found"}, status=404)
+                            return
+                        if result == "conflict":
+                            self._send_json(
+                                {"error": "Inbox item is already resolved"}, status=409
+                            )
+                            return
+                        self._send_json(
+                            {"ok": True, "id": item_id, "status": action}
+                        )
                     except (ValueError, TypeError) as e:
                         self._send_json({"error": str(e)}, status=400)
-                    except Exception as e:
+                    except Exception:
                         logger.exception("Inbox dismiss API failed")
-                        self._send_json({"error": str(e)}, status=500)
+                        self._send_json({"error": "Inbox update failed"}, status=500)
                     return
 
                 if path != "/api/corrections":
@@ -137,8 +255,6 @@ class InteractiveReportServer:
                     return
 
                 try:
-                    length = int(self.headers.get("Content-Length", "0"))
-                    payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
                     response = server.add_correction(
                         str(payload.get("slice_id", "")),
                         str(payload.get("corrected_type", "")),
@@ -146,15 +262,109 @@ class InteractiveReportServer:
                 except ValueError as e:
                     self._send_json({"error": str(e)}, status=400)
                     return
-                except Exception as e:
+                except Exception:
                     logger.exception("Correction API failed")
-                    self._send_json({"error": str(e)}, status=500)
+                    self._send_json({"error": "Correction save failed"}, status=500)
                     return
 
                 self._send_json(response)
 
             def log_message(self, format: str, *args) -> None:
                 logger.debug(format % args)
+
+            def end_headers(self) -> None:
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
+                self.send_header(
+                    "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+                )
+                self.send_header(
+                    "Content-Security-Policy",
+                    "default-src 'none'; "
+                    f"script-src 'nonce-{server._script_nonce}'; "
+                    "style-src 'unsafe-inline'; connect-src 'self'; "
+                    "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; "
+                    "form-action 'none'",
+                )
+                super().end_headers()
+
+            def _authorize_request(self) -> bool:
+                host = self.headers.get("Host", "")
+                allowed_hosts = {
+                    f"127.0.0.1:{server.port}",
+                    f"localhost:{server.port}",
+                }
+                if host.lower() not in allowed_hosts:
+                    self.send_error(421, "Invalid Host header")
+                    return False
+
+                parsed = urlparse(self.path)
+                cookie = SimpleCookie()
+                try:
+                    cookie.load(self.headers.get("Cookie", ""))
+                    morsel = cookie.get(SESSION_COOKIE)
+                    authenticated = bool(
+                        morsel
+                        and hmac.compare_digest(morsel.value, server._session_token)
+                    )
+                except Exception:
+                    authenticated = False
+                if authenticated:
+                    return True
+
+                supplied = parse_qs(parsed.query).get("token", [])
+                if supplied and server._consume_bootstrap_token(supplied[-1]):
+                    location = parsed.path or "/"
+                    self.send_response(303)
+                    self.send_header("Location", location)
+                    self.send_header(
+                        "Set-Cookie",
+                        f"{SESSION_COOKIE}={server._session_token}; Path=/; "
+                        "HttpOnly; SameSite=Strict",
+                    )
+                    self.end_headers()
+                    return False
+
+                self.send_error(401, "Authentication required")
+                return False
+
+            def _validate_origin(self) -> bool:
+                host = self.headers.get("Host", "")
+                origin = self.headers.get("Origin", "")
+                parsed = urlparse(origin)
+                if parsed.scheme != "http" or parsed.netloc.lower() != host.lower():
+                    self.send_error(403, "Cross-origin request rejected")
+                    return False
+                return True
+
+            def _read_json_body(self) -> Optional[dict]:
+                try:
+                    length = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    self._send_json({"error": "Invalid Content-Length"}, status=400)
+                    return None
+                if length < 0:
+                    self._send_json({"error": "Invalid Content-Length"}, status=400)
+                    return None
+                if length > MAX_REQUEST_BODY:
+                    self._send_json({"error": "Request body too large"}, status=413)
+                    return None
+                content_type = self.headers.get("Content-Type", "")
+                if length and not content_type.lower().startswith("application/json"):
+                    self._send_json({"error": "Content-Type must be application/json"}, status=415)
+                    return None
+                try:
+                    decoded = self.rfile.read(length).decode("utf-8") if length else "{}"
+                    payload = json.loads(decoded or "{}")
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    self._send_json({"error": "Invalid JSON body"}, status=400)
+                    return None
+                if not isinstance(payload, dict):
+                    self._send_json({"error": "JSON body must be an object"}, status=400)
+                    return None
+                return payload
 
             def _send_html(self, body: str, status: int = 200) -> None:
                 data = body.encode("utf-8")
@@ -194,20 +404,27 @@ class InteractiveReportServer:
         if corrected_type not in VALID_ACTIVITY_TYPES:
             raise ValueError(f"Invalid corrected_type: {corrected_type}")
 
-        item = self._timeline_by_id.get(slice_id)
-        if item is None:
-            raise ValueError(f"Unknown slice_id: {slice_id}")
+        with self._refresh_lock:
+            item = self._timeline_by_id.get(slice_id)
+            if item is None:
+                raise ValueError(f"Unknown slice_id: {slice_id}")
 
-        index = int(slice_id)
-        source_slice = self._slices[index]
-        source_rule = self._rules[index]
-        Storage(self.config.db_path).add_correction(
-            timestamp=source_slice.start.isoformat(),
-            app=source_slice.primary_app,
-            title=source_slice.primary_title,
-            original_type=source_rule.activity_type,
-            corrected_type=corrected_type,
-        )
+            index = int(slice_id)
+            source_slice = self._slices[index]
+            source_rule = self._rules[index]
+            if corrected_type == source_rule.activity_type:
+                raise ValueError("The corrected type is identical to the current type")
+            storage = Storage(self.config.db_path)
+            try:
+                storage.add_correction(
+                    timestamp=source_slice.start.isoformat(),
+                    app=source_slice.primary_app,
+                    title=source_slice.primary_title,
+                    original_type=source_rule.activity_type,
+                    corrected_type=corrected_type,
+                )
+            finally:
+                storage.close()
         return {
             "ok": True,
             "slice_id": slice_id,
@@ -238,9 +455,100 @@ class InteractiveReportServer:
             "summary": summary,
         }
 
+    def get_screenshot_events(self) -> dict:
+        storage = Storage(self.config.db_path)
+        try:
+            day = self.target.isoformat()
+            rows = storage.get_screenshot_events(day)
+            return {"events": [self._format_screenshot_event(row) for row in rows]}
+        finally:
+            storage.close()
+
+    def get_daily_insights(self) -> dict:
+        storage = Storage(self.config.db_path)
+        try:
+            day = self.target.isoformat()
+            rows = storage.get_daily_insights(day)
+            if not rows:
+                from aw_coach.daily_insights import generate_daily_insights
+
+                insights = generate_daily_insights(self.target, storage, self._analysis)
+                rows = [item.to_dict() for item in insights]
+            return {"items": [self._format_daily_insight(row) for row in rows]}
+        finally:
+            storage.close()
+
+    def get_visual_timeline(self) -> dict:
+        storage = Storage(self.config.db_path)
+        try:
+            day = self.target.isoformat()
+            min_confidence = getattr(
+                getattr(self.config, "vision", None),
+                "min_confidence",
+                0.55,
+            )
+            items = build_visual_timeline(
+                storage.get_task_timeline(day),
+                storage.get_screenshot_events(day),
+                min_confidence=min_confidence,
+            )
+            screenshot_enabled = bool(self.config.screenshot.enabled)
+            return {
+                "items": items,
+                "status": (
+                    "disabled"
+                    if not screenshot_enabled
+                    else "ready"
+                    if items
+                    else "collecting"
+                ),
+                "screenshot_enabled": screenshot_enabled,
+                "vision_enabled": bool(self.config.vision.enabled),
+            }
+        finally:
+            storage.close()
+
+    @staticmethod
+    def _format_screenshot_event(row: dict) -> dict:
+        item = dict(row)
+        timestamp = str(item.get("timestamp") or "")
+        if timestamp:
+            try:
+                item["local_timestamp"] = format_local_timestamp(timestamp)
+                item["time"] = parse_stored_timestamp(timestamp).astimezone().strftime("%H:%M")
+            except (TypeError, ValueError):
+                item["time"] = timestamp[11:16] if len(timestamp) >= 16 else timestamp
+
+        app = item.get("app") or "unknown_app"
+        title = item.get("title") or "unknown_title"
+        note_parts = [f"{app} / {title}"]
+        if item.get("content_type"):
+            note_parts.append(f"[{item['content_type']}]")
+        if item.get("trigger_reason"):
+            note_parts.append(f"trigger={item['trigger_reason']}")
+        if item.get("ocr_text"):
+            text = str(item["ocr_text"]).strip().replace("\n", " ")
+            if len(text) > 120:
+                text = text[:117] + "..."
+            note_parts.append(f"OCR: {text}")
+        item["note"] = " ".join(note_parts)
+        return item
+
+    @staticmethod
+    def _format_daily_insight(row: dict) -> dict:
+        item = dict(row)
+        title = str(item.get("title") or "")
+        body = str(item.get("body") or "")
+        item["summary"] = f"{title}: {body}" if title and body else title or body
+        return item
+
     def stop(self) -> None:
         if self._httpd is not None:
+            thread = self._thread
             self._httpd.shutdown()
             self._httpd.server_close()
             self._httpd = None
+            if thread is not None and thread is not threading.current_thread():
+                thread.join(timeout=5)
             self._thread = None
+            self._rotate_auth_tokens()

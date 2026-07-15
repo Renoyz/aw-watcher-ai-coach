@@ -45,6 +45,7 @@ class RuleSuggestion:
             "default_type": self.corrected_type,
             "confidence": round(self.confidence, 2),
             "weight": DEFAULT_WEIGHTS.get(self.corrected_type, 0.0),
+            "priority": 100,
             "source": {
                 "type": "correction_history",
                 "correction_count": self.correction_count,
@@ -79,7 +80,11 @@ def build_pending_rule_suggestions(
         status = decisions.get((app.lower(), corrected_type), "pending")
         if status in {"accepted", "rejected"}:
             continue
-        if engine.classify(app, "", None).confidence >= 0.85:
+        current = engine.classify(app, "", None)
+        if (
+            current.confidence >= 0.85
+            and current.activity_type == corrected_type
+        ):
             continue
 
         count = int(row["correction_count"])

@@ -2,15 +2,27 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import sqlite3
-from datetime import datetime
+from datetime import date, datetime, time, timedelta, timezone
 from os import PathLike
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from aw_coach.task_models import TaskSession, stable_session_uid
-from aw_coach.time_utils import now_local_iso
+from aw_coach.task_models import TaskSession, stable_session_uid, task_local_date
+from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
+
+SCHEMA_VERSION = 13
+
+INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
+INBOX_EXPIRY_DAYS = {
+    "task_confirm": 7,
+    "summary": 30,
+    "morning_brief": 30,
+    "daily_report": 30,
+}
 
 
 class Storage:
@@ -21,14 +33,33 @@ class Storage:
             )
         db_path = Path(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
+        os.chmod(db_path.parent, 0o700)
+        existed = db_path.exists() and db_path.stat().st_size > 0
+        self.db_path = db_path
+        self._closed = False
         self._conn = sqlite3.connect(str(db_path))
+        os.chmod(db_path, 0o600)
         self._conn.row_factory = sqlite3.Row
-        self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
-        self._migrate()
+        try:
+            self._migrate(existed=existed)
+            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._run_startup_maintenance()
+            self._secure_database_files()
+        except Exception:
+            self._conn.close()
+            self._closed = True
+            raise
 
-    def _migrate(self) -> None:
+    def _migrate(self, *, existed: bool) -> None:
         version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+        if version > SCHEMA_VERSION:
+            raise RuntimeError(
+                f"Database schema {version} is newer than supported schema "
+                f"{SCHEMA_VERSION}"
+            )
+        if existed and version < SCHEMA_VERSION:
+            self._backup_before_migration(version)
 
         if version < 1:
             self._conn.executescript("""
@@ -185,11 +216,104 @@ class Storage:
                 PRAGMA user_version = 9;
             """)
 
+        # Versions 10-11 existed in an installed pre-release and added
+        # screenshot metadata outside this repository.  Use v12 for this
+        # migration so those databases are upgraded instead of rejected.
+        if version < 12:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 12:
+                    self._migrate_privacy_and_identity()
+                    self._conn.execute("PRAGMA user_version = 12")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+        if version < 13:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 13:
+                    self._migrate_runtime_stability()
+                    self._conn.execute("PRAGMA user_version = 13")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         self._conn.commit()
+
+    def _backup_before_migration(self, version: int) -> None:
+        """Create a consistent SQLite backup before a destructive migration."""
+        self._assert_database_integrity(self._conn, "source database")
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        backup_path = self.db_path.with_name(
+            f"{self.db_path.name}.bak-v{version}-{stamp}"
+        )
+        backup = sqlite3.connect(str(backup_path))
+        os.chmod(backup_path, 0o600)
+        try:
+            self._conn.backup(backup)
+            # SQLite backup copies the source journal-mode header.  Convert the
+            # standalone backup back to DELETE mode so it does not depend on
+            # empty -wal/-shm sidecars when restored later.
+            backup.execute("PRAGMA journal_mode=DELETE")
+            backup.commit()
+            self._assert_database_integrity(backup, "migration backup")
+        except Exception:
+            backup.close()
+            backup_path.unlink(missing_ok=True)
+            raise
+        finally:
+            try:
+                backup.close()
+            except Exception:
+                pass
+        os.chmod(backup_path, 0o600)
+
+    @staticmethod
+    def _assert_database_integrity(connection: sqlite3.Connection, label: str) -> None:
+        rows = connection.execute("PRAGMA quick_check").fetchall()
+        messages = [str(row[0]) for row in rows]
+        if messages != ["ok"]:
+            detail = "; ".join(messages[:3]) or "no result"
+            raise RuntimeError(f"{label} failed SQLite quick_check: {detail}")
+
+    def _secure_database_files(self) -> None:
+        """Restrict the database and SQLite sidecars to the current user."""
+        for path in (
+            self.db_path,
+            self.db_path.with_name(f"{self.db_path.name}-wal"),
+            self.db_path.with_name(f"{self.db_path.name}-shm"),
+        ):
+            if path.exists():
+                os.chmod(path, 0o600)
 
     def _table_columns(self, table: str) -> set[str]:
         rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
         return {row["name"] for row in rows}
+
+    def _table_exists(self, table: str) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        return row is not None
 
     def _add_column_if_missing(self, table: str, name: str, definition: str) -> None:
         if name not in self._table_columns(table):
@@ -248,6 +372,715 @@ class Storage:
             "ON task_sessions(outcome, started_at)"
         )
 
+    @staticmethod
+    def _inbox_expiry_days(signal_type: str) -> int:
+        return INBOX_EXPIRY_DAYS.get(signal_type, 14)
+
+    def _migrate_runtime_stability(self) -> None:
+        self._add_column_if_missing(
+            "inbox", "status", "TEXT NOT NULL DEFAULT 'open'"
+        )
+        self._add_column_if_missing("inbox", "resolved_at", "TEXT")
+        self._add_column_if_missing("inbox", "expires_at", "TEXT")
+
+        now = datetime.now().astimezone()
+        rows = self._conn.execute(
+            "SELECT id, timestamp, signal_type, dismissed FROM inbox"
+        ).fetchall()
+        for row in rows:
+            try:
+                created = parse_stored_timestamp(str(row["timestamp"]))
+            except (TypeError, ValueError):
+                created = now
+            expires = created + timedelta(
+                days=self._inbox_expiry_days(str(row["signal_type"]))
+            )
+            if bool(row["dismissed"]):
+                status = "dismissed"
+                resolved_at = str(row["timestamp"])
+            elif expires <= now:
+                status = "expired"
+                resolved_at = expires.isoformat()
+            else:
+                status = "open"
+                resolved_at = None
+            self._conn.execute(
+                "UPDATE inbox SET status = ?, resolved_at = ?, expires_at = ?, "
+                "dismissed = ? WHERE id = ?",
+                (
+                    status,
+                    resolved_at,
+                    expires.isoformat(),
+                    0 if status == "open" else 1,
+                    row["id"],
+                ),
+            )
+
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_inbox_status_expiry "
+            "ON inbox(status, expires_at)"
+        )
+
+        task_rows = self._conn.execute(
+            "SELECT id, ended_at, accumulated_sec, blockers_json, outcome "
+            "FROM task_sessions"
+        ).fetchall()
+        for row in task_rows:
+            blockers = [
+                item
+                for item in self._safe_json_list(row["blockers_json"])
+                if item not in {"fragmented", "distracted"}
+            ]
+            outcome = str(row["outcome"])
+            if row["ended_at"] is not None and outcome == "blocked" and not blockers:
+                outcome = (
+                    "progressed"
+                    if float(row["accumulated_sec"] or 0.0) >= 600
+                    else "abandoned"
+                )
+            self._conn.execute(
+                "UPDATE task_sessions SET blockers_json = ?, outcome = ? WHERE id = ?",
+                (json.dumps(blockers, ensure_ascii=False), outcome, row["id"]),
+            )
+        self._rebuild_all_task_summaries_no_commit()
+
+        self._conn.execute("DROP TABLE IF EXISTS batch_queue")
+
+    def _deduplicate_task_sessions(self) -> None:
+        """Collapse replayed legacy rows without double-counting their duration."""
+        rows = self._conn.execute(
+            "SELECT * FROM task_sessions ORDER BY id"
+        ).fetchall()
+        groups: Dict[Tuple[str, str], List[sqlite3.Row]] = {}
+        for row in rows:
+            try:
+                started = datetime.fromisoformat(row["started_at"])
+                canonical = self._canonical_datetime_key(started)
+            except (TypeError, ValueError):
+                continue
+            groups.setdefault((str(row["task_id"]), canonical), []).append(row)
+
+        for (task_id, _), replay_rows in groups.items():
+            if len(replay_rows) < 2:
+                continue
+            winner = max(
+                replay_rows,
+                key=lambda row: (float(row["accumulated_sec"] or 0.0), row["id"]),
+            )
+            loser_ids = [row["id"] for row in replay_rows if row["id"] != winner["id"]]
+
+            modes: List[Any] = []
+            blockers: List[Any] = []
+            evidence: List[Any] = []
+            evidence_seen: set[str] = set()
+            source: Dict[str, Any] = {}
+            for row in replay_rows:
+                for item in self._safe_json_list(row["modes_json"]):
+                    if item not in modes:
+                        modes.append(item)
+                for item in self._safe_json_list(row["blockers_json"]):
+                    if item not in blockers:
+                        blockers.append(item)
+                for item in self._safe_json_list(row["evidence_json"]):
+                    marker = json.dumps(item, ensure_ascii=False, sort_keys=True)
+                    if marker not in evidence_seen:
+                        evidence_seen.add(marker)
+                        evidence.append(item)
+                source.update(self._safe_json_dict(row["source_json"]))
+            source["migration_deduplicated"] = True
+
+            ended_at = self._latest_timestamp(
+                [row["ended_at"] for row in replay_rows]
+            )
+            last_observed_at = self._latest_timestamp(
+                [row["last_observed_at"] for row in replay_rows]
+            )
+            outcomes = {str(row["outcome"]) for row in replay_rows}
+            if blockers:
+                outcome = "blocked"
+            elif ended_at is None and "in_progress" in outcomes:
+                outcome = "in_progress"
+            elif "progressed" in outcomes:
+                outcome = "progressed"
+            else:
+                outcome = str(winner["outcome"])
+
+            placeholders = ",".join("?" for _ in loser_ids)
+            self._conn.execute(
+                f"DELETE FROM task_sessions WHERE id IN ({placeholders})",
+                loser_ids,
+            )
+            started_at = datetime.fromisoformat(winner["started_at"])
+            self._conn.execute(
+                "UPDATE task_sessions SET session_uid = ?, accumulated_sec = ?, "
+                "ended_at = ?, last_observed_at = ?, modes_json = ?, blockers_json = ?, "
+                "evidence_json = ?, source_json = ?, outcome = ?, confidence = ?, "
+                "version = ?, updated_at = datetime('now') WHERE id = ?",
+                (
+                    stable_session_uid(task_id, started_at),
+                    max(float(row["accumulated_sec"] or 0.0) for row in replay_rows),
+                    ended_at,
+                    last_observed_at,
+                    json.dumps(modes, ensure_ascii=False),
+                    json.dumps(blockers, ensure_ascii=False),
+                    json.dumps(evidence, ensure_ascii=False),
+                    json.dumps(source, ensure_ascii=False),
+                    outcome,
+                    max(float(row["confidence"] or 0.0) for row in replay_rows),
+                    max(int(row["version"] or 1) for row in replay_rows),
+                    winner["id"],
+                ),
+            )
+
+    @staticmethod
+    def _canonical_datetime_key(value: datetime) -> str:
+        if value.tzinfo is None:
+            value = value.astimezone()
+        return value.astimezone(timezone.utc).isoformat()
+
+    @classmethod
+    def _latest_timestamp(cls, values: List[Any]) -> Optional[str]:
+        parsed = []
+        for value in values:
+            if not value:
+                continue
+            try:
+                dt = datetime.fromisoformat(str(value))
+                parsed.append((cls._canonical_datetime_key(dt), str(value)))
+            except ValueError:
+                continue
+        return max(parsed)[1] if parsed else None
+
+    def _migrate_privacy_and_identity(self) -> None:
+        """Add stable identities, local-day semantics, and trim legacy payloads."""
+        # A few early development builds could advance user_version after only
+        # creating the feature-specific table.  Repair those partial schemas
+        # before applying column/index changes.
+        statements = (
+            """CREATE TABLE IF NOT EXISTS batch_queue (
+                id INTEGER PRIMARY KEY,
+                slice_start TEXT NOT NULL,
+                slice_end TEXT NOT NULL,
+                app TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT,
+                rule_confidence REAL NOT NULL,
+                processed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )""",
+            """CREATE TABLE IF NOT EXISTS corrections (
+                id INTEGER PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                app TEXT NOT NULL,
+                title TEXT NOT NULL,
+                original_type TEXT NOT NULL,
+                corrected_type TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )""",
+            """CREATE TABLE IF NOT EXISTS scheduler_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )""",
+            """CREATE TABLE IF NOT EXISTS state_snapshots (
+                id INTEGER PRIMARY KEY,
+                timestamp TEXT NOT NULL DEFAULT (datetime('now')),
+                state_json TEXT NOT NULL,
+                change_reason TEXT NOT NULL DEFAULT 'first_run'
+            )""",
+            """CREATE TABLE IF NOT EXISTS inbox (
+                id INTEGER PRIMARY KEY,
+                timestamp TEXT NOT NULL DEFAULT (datetime('now')),
+                signal_type TEXT NOT NULL,
+                severity REAL NOT NULL,
+                evidence TEXT NOT NULL DEFAULT '',
+                reason TEXT NOT NULL DEFAULT '',
+                dismissed INTEGER NOT NULL DEFAULT 0
+            )""",
+            """CREATE TABLE IF NOT EXISTS delivery_log (
+                id INTEGER PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                status TEXT NOT NULL,
+                reason TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT ''
+            )""",
+            """CREATE TABLE IF NOT EXISTS task_sessions (
+                id INTEGER PRIMARY KEY,
+                task_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                project TEXT,
+                intent TEXT NOT NULL DEFAULT 'unknown',
+                started_at TEXT NOT NULL,
+                ended_at TEXT,
+                accumulated_sec REAL NOT NULL DEFAULT 0,
+                modes_json TEXT NOT NULL DEFAULT '[]',
+                blockers_json TEXT NOT NULL DEFAULT '[]',
+                outcome TEXT NOT NULL DEFAULT 'in_progress',
+                confidence REAL NOT NULL DEFAULT 0
+            )""",
+            """CREATE TABLE IF NOT EXISTS task_daily_summary (
+                date TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                label TEXT NOT NULL,
+                total_sec REAL NOT NULL DEFAULT 0,
+                PRIMARY KEY (date, task_id)
+            )""",
+            """CREATE TABLE IF NOT EXISTS screenshot_events (
+                id INTEGER PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                app TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                activity_type TEXT,
+                confidence REAL,
+                trigger_reason TEXT,
+                diff_ratio REAL,
+                content_type TEXT,
+                brightness REAL,
+                ocr_text TEXT,
+                state_snapshot_id INTEGER,
+                vision_json TEXT NOT NULL DEFAULT '{}',
+                vision_status TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            )""",
+        )
+        for statement in statements:
+            self._conn.execute(statement)
+        self._migrate_task_session_ledger()
+        self._add_column_if_missing(
+            "task_sessions", "local_date", "TEXT NOT NULL DEFAULT ''"
+        )
+        self._add_column_if_missing("task_sessions", "last_observed_at", "TEXT")
+        self._add_column_if_missing("corrections", "slice_key", "TEXT")
+        self._add_column_if_missing("delivery_log", "dedupe_key", "TEXT")
+        self._add_column_if_missing("inbox", "dedupe_key", "TEXT")
+        for name, definition in (
+            ("app", "TEXT NOT NULL DEFAULT ''"),
+            ("title", "TEXT NOT NULL DEFAULT ''"),
+            ("activity_type", "TEXT"),
+            ("confidence", "REAL"),
+            ("trigger_reason", "TEXT"),
+            ("diff_ratio", "REAL"),
+            ("content_type", "TEXT"),
+            ("brightness", "REAL"),
+            ("ocr_text", "TEXT"),
+            ("state_snapshot_id", "INTEGER"),
+            ("created_at", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            self._add_column_if_missing("screenshot_events", name, definition)
+        self._add_column_if_missing(
+            "screenshot_events", "vision_json", "TEXT NOT NULL DEFAULT '{}'"
+        )
+        self._add_column_if_missing(
+            "screenshot_events", "vision_status", "TEXT NOT NULL DEFAULT ''"
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_screenshot_events_time "
+            "ON screenshot_events(timestamp)"
+        )
+        self._deduplicate_task_sessions()
+
+        task_rows = self._conn.execute(
+            "SELECT id, started_at, ended_at, local_date, last_observed_at, updated_at "
+            "FROM task_sessions"
+        ).fetchall()
+        for row in task_rows:
+            if row["local_date"]:
+                local_date = str(row["local_date"])
+            else:
+                try:
+                    started_at = datetime.fromisoformat(row["started_at"])
+                    local_date = task_local_date(started_at)
+                except (TypeError, ValueError):
+                    raw_start = str(row["started_at"] or "")
+                    local_date = (
+                        raw_start[:10]
+                        if len(raw_start) >= 10 and raw_start[4:5] == "-"
+                        else "1970-01-01"
+                    )
+            last_observed_at = row["last_observed_at"] or row["ended_at"]
+            if not last_observed_at and row["updated_at"]:
+                try:
+                    last_observed_at = parse_stored_timestamp(
+                        str(row["updated_at"])
+                    ).astimezone().isoformat()
+                except (TypeError, ValueError):
+                    pass
+            last_observed_at = last_observed_at or row["started_at"]
+            self._conn.execute(
+                "UPDATE task_sessions SET local_date = ?, last_observed_at = ? "
+                "WHERE id = ?",
+                (local_date, last_observed_at, row["id"]),
+            )
+
+        self._split_cross_midnight_task_sessions()
+        self._normalize_task_session_state()
+        self._rebuild_all_task_summaries_no_commit()
+
+        # Keep the newest answer when legacy UI retries created duplicate
+        # corrections for the exact same ActivityWatch slice.
+        correction_rows = self._conn.execute(
+            "SELECT id, timestamp, app, title, slice_key "
+            "FROM corrections ORDER BY id DESC"
+        ).fetchall()
+        seen_keys: set[str] = set()
+        for row in correction_rows:
+            key = row["slice_key"] or self._correction_slice_key(
+                row["timestamp"], row["app"], row["title"]
+            )
+            if key in seen_keys:
+                self._conn.execute(
+                    "DELETE FROM corrections WHERE id = ?", (row["id"],)
+                )
+                continue
+            seen_keys.add(key)
+            if not row["slice_key"]:
+                self._conn.execute(
+                    "UPDATE corrections SET slice_key = ? WHERE id = ?",
+                    (key, row["id"]),
+                )
+
+        for statement in (
+            "CREATE INDEX IF NOT EXISTS idx_task_sessions_local_date "
+            "ON task_sessions(local_date, started_at)",
+            "CREATE INDEX IF NOT EXISTS idx_batch_queue_pending "
+            "ON batch_queue(processed, created_at)",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_corrections_slice_key "
+            "ON corrections(slice_key) WHERE slice_key IS NOT NULL",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_delivery_log_dedupe_key "
+            "ON delivery_log(dedupe_key) WHERE dedupe_key IS NOT NULL",
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_dedupe_key "
+            "ON inbox(dedupe_key) WHERE dedupe_key IS NOT NULL",
+        ):
+            self._conn.execute(statement)
+
+        self._cleanup_retention_no_commit()
+        self._scrub_persisted_ocr_no_commit()
+
+    def _split_cross_midnight_task_sessions(self) -> None:
+        """Approximate legacy sessions at local midnights without losing seconds."""
+        rows = self._conn.execute("SELECT * FROM task_sessions ORDER BY id").fetchall()
+        for row in rows:
+            raw_end = row["ended_at"] or row["last_observed_at"]
+            if not raw_end:
+                continue
+            try:
+                started = datetime.fromisoformat(row["started_at"])
+                observed_end = datetime.fromisoformat(raw_end)
+            except (TypeError, ValueError):
+                continue
+            if self._seconds_between(started, observed_end) <= 0:
+                continue
+
+            boundaries: List[datetime] = []
+            cursor_day = date.fromisoformat(task_local_date(started)) + timedelta(days=1)
+            while True:
+                boundary = self._local_midnight(cursor_day, aware=started.tzinfo is not None)
+                if self._seconds_between(boundary, observed_end) <= 0:
+                    break
+                boundaries.append(boundary)
+                cursor_day += timedelta(days=1)
+            if not boundaries:
+                continue
+
+            points = [started, *boundaries, observed_end]
+            durations = [
+                self._seconds_between(segment_start, segment_end)
+                for segment_start, segment_end in zip(points, points[1:])
+            ]
+            total_wall = sum(durations)
+            if total_wall <= 0:
+                continue
+            accumulated = max(0.0, float(row["accumulated_sec"] or 0.0))
+            allocations: List[float] = []
+            allocated = 0.0
+            for index, duration in enumerate(durations):
+                if index == len(durations) - 1:
+                    value = accumulated - allocated
+                else:
+                    value = accumulated * duration / total_wall
+                    allocated += value
+                allocations.append(max(0.0, value))
+
+            source = self._safe_json_dict(row["source_json"])
+            source["migration_approx"] = True
+            source_json = json.dumps(source, ensure_ascii=False)
+            blockers = self._safe_json_list(row["blockers_json"])
+            original_active = row["ended_at"] is None and row["outcome"] == "in_progress"
+
+            for index, (segment_start, segment_end, segment_sec) in enumerate(
+                zip(points, points[1:], allocations)
+            ):
+                is_final = index == len(allocations) - 1
+                ended_at = None if is_final and original_active else segment_end.isoformat()
+                outcome = (
+                    str(row["outcome"])
+                    if is_final
+                    else self._terminal_task_outcome(segment_sec, blockers)
+                )
+                local_date = task_local_date(segment_start)
+                params = (
+                    stable_session_uid(str(row["task_id"]), segment_start),
+                    row["task_id"],
+                    row["label"],
+                    row["project"],
+                    row["intent"],
+                    segment_start.isoformat(),
+                    ended_at,
+                    segment_sec,
+                    row["modes_json"],
+                    row["blockers_json"],
+                    outcome,
+                    row["confidence"],
+                    row["evidence_json"],
+                    source_json,
+                    local_date,
+                    segment_end.isoformat(),
+                    max(2, int(row["version"] or 1)),
+                )
+                if index == 0:
+                    self._conn.execute(
+                        "UPDATE task_sessions SET session_uid = ?, task_id = ?, "
+                        "label = ?, project = ?, intent = ?, started_at = ?, ended_at = ?, "
+                        "accumulated_sec = ?, modes_json = ?, blockers_json = ?, "
+                        "outcome = ?, confidence = ?, evidence_json = ?, source_json = ?, "
+                        "local_date = ?, last_observed_at = ?, version = ?, "
+                        "updated_at = datetime('now') WHERE id = ?",
+                        (*params, row["id"]),
+                    )
+                else:
+                    self._conn.execute(
+                        "INSERT INTO task_sessions "
+                        "(session_uid, task_id, label, project, intent, started_at, "
+                        "ended_at, accumulated_sec, modes_json, blockers_json, outcome, "
+                        "confidence, evidence_json, source_json, local_date, "
+                        "last_observed_at, version, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+                        "datetime('now'))",
+                        params,
+                    )
+
+    @staticmethod
+    def _local_midnight(day: date, *, aware: bool) -> datetime:
+        value = datetime.combine(day, time.min)
+        return value.astimezone() if aware else value
+
+    @classmethod
+    def _seconds_between(cls, start: datetime, end: datetime) -> float:
+        return (
+            datetime.fromisoformat(cls._canonical_datetime_key(end))
+            - datetime.fromisoformat(cls._canonical_datetime_key(start))
+        ).total_seconds()
+
+    @staticmethod
+    def _terminal_task_outcome(
+        accumulated_sec: float, blockers: List[Any]
+    ) -> str:
+        if blockers:
+            return "blocked"
+        return "progressed" if accumulated_sec >= 600 else "abandoned"
+
+    def _normalize_task_session_state(self) -> None:
+        rows = self._conn.execute("SELECT * FROM task_sessions ORDER BY id").fetchall()
+        active = []
+        for row in rows:
+            ended_at = row["ended_at"]
+            outcome = str(row["outcome"])
+            if ended_at and outcome == "in_progress":
+                blockers = self._safe_json_list(row["blockers_json"])
+                self._conn.execute(
+                    "UPDATE task_sessions SET outcome = ? WHERE id = ?",
+                    (
+                        self._terminal_task_outcome(
+                            float(row["accumulated_sec"] or 0.0), blockers
+                        ),
+                        row["id"],
+                    ),
+                )
+            elif not ended_at and outcome != "in_progress":
+                self._conn.execute(
+                    "UPDATE task_sessions SET ended_at = COALESCE(last_observed_at, "
+                    "started_at) WHERE id = ?",
+                    (row["id"],),
+                )
+            elif not ended_at and outcome == "in_progress":
+                active.append(row)
+
+        if len(active) > 1:
+            active.sort(
+                key=lambda row: self._canonical_datetime_key(
+                    datetime.fromisoformat(
+                        row["last_observed_at"] or row["started_at"]
+                    )
+                ),
+                reverse=True,
+            )
+            for row in active[1:]:
+                blockers = self._safe_json_list(row["blockers_json"])
+                self._conn.execute(
+                    "UPDATE task_sessions SET ended_at = COALESCE(last_observed_at, "
+                    "started_at), outcome = ? WHERE id = ?",
+                    (
+                        self._terminal_task_outcome(
+                            float(row["accumulated_sec"] or 0.0), blockers
+                        ),
+                        row["id"],
+                    ),
+                )
+
+    def _rebuild_all_task_summaries_no_commit(self) -> None:
+        days = [
+            row["local_date"]
+            for row in self._conn.execute(
+                "SELECT DISTINCT local_date FROM task_sessions "
+                "WHERE local_date != '' ORDER BY local_date"
+            ).fetchall()
+        ]
+        self._conn.execute("DELETE FROM task_daily_summary")
+        for day in days:
+            rows = self.get_task_session_summary(day)
+            self._conn.executemany(
+                "INSERT INTO task_daily_summary (date, task_id, label, total_sec) "
+                "VALUES (?, ?, ?, ?)",
+                [
+                    (day, row["task_id"], row["label"], row["total_sec"])
+                    for row in rows
+                ],
+            )
+
+    @staticmethod
+    def _correction_slice_key(timestamp: str, app: str, title: str) -> str:
+        raw = "\0".join((str(timestamp), str(app), str(title)))
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    def _cleanup_retention_no_commit(
+        self,
+        *,
+        pending_batch_days: int = 7,
+        state_snapshot_days: int = 30,
+        delivery_log_days: int = 90,
+    ) -> Dict[str, int]:
+        processed = 0
+        stale_pending = 0
+        if self._table_exists("batch_queue"):
+            processed = self._conn.execute(
+                "DELETE FROM batch_queue WHERE processed = 1"
+            ).rowcount
+            stale_pending = self._conn.execute(
+                "DELETE FROM batch_queue WHERE processed = 0 "
+                "AND datetime(created_at) < datetime('now', ?)",
+                (f"-{pending_batch_days} days",),
+            ).rowcount
+        stale_inbox = 0
+        if "status" in self._table_columns("inbox"):
+            self._expire_inbox_items_no_commit(datetime.now().astimezone())
+            stale_inbox = self._conn.execute(
+                "DELETE FROM inbox WHERE status != 'open' "
+                "AND datetime(COALESCE(resolved_at, timestamp)) "
+                "< datetime('now', '-90 days')"
+            ).rowcount
+        stale_snapshots = self._conn.execute(
+            "DELETE FROM state_snapshots "
+            "WHERE datetime(timestamp) < datetime('now', ?)",
+            (f"-{state_snapshot_days} days",),
+        ).rowcount
+        stale_delivery_logs = self._conn.execute(
+            "DELETE FROM delivery_log "
+            "WHERE datetime(timestamp) < datetime('now', ?)",
+            (f"-{delivery_log_days} days",),
+        ).rowcount
+        return {
+            "processed_batch_items": processed,
+            "stale_pending_batch_items": stale_pending,
+            "stale_state_snapshots": stale_snapshots,
+            "stale_delivery_logs": stale_delivery_logs,
+            "stale_inbox_items": stale_inbox,
+        }
+
+    def _run_startup_maintenance(self) -> None:
+        """Run retention at most once per local day across all processes."""
+        today = date.today().isoformat()
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT value FROM scheduler_state "
+                "WHERE key = 'storage_maintenance_date'"
+            ).fetchone()
+            if row is None or row["value"] != today:
+                self._cleanup_retention_no_commit()
+                self._scrub_persisted_ocr_no_commit()
+                self._conn.execute(
+                    "INSERT INTO scheduler_state (key, value, updated_at) "
+                    "VALUES ('storage_maintenance_date', ?, datetime('now')) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value, "
+                    "updated_at = excluded.updated_at",
+                    (today,),
+                )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+
+    def _scrub_persisted_ocr_no_commit(self) -> None:
+        rows = self._conn.execute(
+            "SELECT id, state_json FROM state_snapshots"
+        ).fetchall()
+        for row in rows:
+            redacted = self._redact_sensitive_state_json(row["state_json"])
+            if redacted != row["state_json"]:
+                self._conn.execute(
+                    "UPDATE state_snapshots SET state_json = ? WHERE id = ?",
+                    (redacted, row["id"]),
+                )
+
+        semantic_state = self._conn.execute(
+            "SELECT value FROM scheduler_state WHERE key = 'semantic_state'"
+        ).fetchone()
+        if semantic_state:
+            redacted = self._redact_sensitive_state_json(semantic_state["value"])
+            if redacted != semantic_state["value"]:
+                self._conn.execute(
+                    "UPDATE scheduler_state SET value = ? WHERE key = 'semantic_state'",
+                    (redacted,),
+                )
+
+        # Pre-release schema v11 stored raw OCR/vision payloads separately.
+        # Preserve its metadata for compatibility while removing captured text.
+        if self._table_exists("screenshot_events"):
+            columns = self._table_columns("screenshot_events")
+            assignments = []
+            if "ocr_text" in columns:
+                assignments.append("ocr_text = NULL")
+            if "vision_json" in columns:
+                assignments.append("vision_json = '{}'")
+            if assignments:
+                self._conn.execute(
+                    f"UPDATE screenshot_events SET {', '.join(assignments)}"
+                )
+
+    @staticmethod
+    def _redact_sensitive_state_json(raw: str) -> str:
+        try:
+            payload = json.loads(raw)
+        except (TypeError, json.JSONDecodeError):
+            return raw
+        if not isinstance(payload, dict):
+            return raw
+
+        changed = False
+        state = payload.get("state")
+        if isinstance(state, dict) and "screen_ocr_text" in state:
+            state.pop("screen_ocr_text", None)
+            changed = True
+        screenshot = payload.get("screenshot")
+        if isinstance(screenshot, dict) and "ocr_text" in screenshot:
+            screenshot.pop("ocr_text", None)
+            changed = True
+        if not changed:
+            return raw
+        return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
     # === Cost Log ===
 
     def record_cost(
@@ -276,7 +1109,7 @@ class Storage:
             "FROM cost_log WHERE datetime(timestamp) >= datetime(?)",
             (month_start.isoformat(),),
         ).fetchone()
-        return row["total"]
+        return float(row["total"])
 
     def get_cost_breakdown(self) -> Dict[str, float]:
         now = datetime.now()
@@ -288,41 +1121,22 @@ class Storage:
         ).fetchall()
         return {row["operation"]: row["total"] for row in rows}
 
-    # === Batch Queue ===
-
-    def enqueue_batch_item(
+    def cleanup_retention(
         self,
-        slice_start: str,
-        slice_end: str,
-        app: str,
-        title: str,
-        url: Optional[str],
-        rule_confidence: float,
-    ) -> int:
-        cursor = self._conn.execute(
-            "INSERT INTO batch_queue (slice_start, slice_end, app, title, url, rule_confidence) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (slice_start, slice_end, app, title, url, rule_confidence),
+        *,
+        pending_batch_days: int = 7,
+        state_snapshot_days: int = 30,
+        delivery_log_days: int = 90,
+    ) -> Dict[str, int]:
+        """Apply bounded local-data retention and return deletion counts."""
+        result = self._cleanup_retention_no_commit(
+            pending_batch_days=pending_batch_days,
+            state_snapshot_days=state_snapshot_days,
+            delivery_log_days=delivery_log_days,
         )
+        self._scrub_persisted_ocr_no_commit()
         self._conn.commit()
-        return cursor.lastrowid
-
-    def get_pending_batch(self, limit: int = 8) -> List[Dict]:
-        rows = self._conn.execute(
-            "SELECT id, slice_start, slice_end, app, title, url, rule_confidence "
-            "FROM batch_queue WHERE processed = 0 ORDER BY created_at LIMIT ?",
-            (limit,),
-        ).fetchall()
-        return [dict(row) for row in rows]
-
-    def mark_batch_processed(self, ids: List[int]) -> None:
-        if not ids:
-            return
-        placeholders = ",".join("?" * len(ids))
-        self._conn.execute(
-            f"UPDATE batch_queue SET processed = 1 WHERE id IN ({placeholders})", ids
-        )
-        self._conn.commit()
+        return result
 
     # === Corrections ===
 
@@ -333,16 +1147,24 @@ class Storage:
         title: str,
         original_type: str,
         corrected_type: str,
+        slice_key: Optional[str] = None,
     ) -> None:
+        key = slice_key or self._correction_slice_key(timestamp, app, title)
         self._conn.execute(
-            "INSERT INTO corrections (timestamp, app, title, original_type, corrected_type) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (timestamp, app, title, original_type, corrected_type),
+            "INSERT OR IGNORE INTO corrections "
+            "(timestamp, app, title, original_type, corrected_type, slice_key) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (timestamp, app, title, original_type, corrected_type, key),
+        )
+        self._conn.execute(
+            "UPDATE corrections SET timestamp = ?, app = ?, title = ?, "
+            "original_type = ?, corrected_type = ?, created_at = datetime('now') "
+            "WHERE slice_key = ?",
+            (timestamp, app, title, original_type, corrected_type, key),
         )
         self._conn.commit()
 
     def get_corrections_last_30_days(self) -> List[Dict]:
-        from datetime import timedelta
         cutoff = (datetime.now() - timedelta(days=30)).isoformat()
         rows = self._conn.execute(
             "SELECT * FROM corrections "
@@ -404,6 +1226,8 @@ class Storage:
         return row["value"] if row else default
 
     def set_scheduler_state(self, key: str, value: str) -> None:
+        if key == "semantic_state":
+            value = self._redact_sensitive_state_json(value)
         self._conn.execute(
             "INSERT INTO scheduler_state (key, value, updated_at) VALUES (?, ?, datetime('now')) "
             "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
@@ -419,36 +1243,131 @@ class Storage:
         severity: float,
         evidence: str = "",
         reason: str = "",
+        dedupe_key: Optional[str] = None,
     ) -> int:
+        timestamp = now_local_iso()
+        expires_at = (
+            parse_stored_timestamp(timestamp)
+            + timedelta(days=self._inbox_expiry_days(signal_type))
+        ).isoformat()
         cursor = self._conn.execute(
-            "INSERT INTO inbox (timestamp, signal_type, severity, evidence, reason) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (now_local_iso(), signal_type, severity, evidence, reason),
+            "INSERT OR IGNORE INTO inbox "
+            "(timestamp, signal_type, severity, evidence, reason, dedupe_key, "
+            "status, expires_at, dismissed) "
+            "VALUES (?, ?, ?, ?, ?, ?, 'open', ?, 0)",
+            (
+                timestamp,
+                signal_type,
+                severity,
+                evidence,
+                reason,
+                dedupe_key,
+                expires_at,
+            ),
         )
         self._conn.commit()
-        return cursor.lastrowid
+        if cursor.rowcount:
+            return int(cursor.lastrowid or 0)
+        row = self._conn.execute(
+            "SELECT id FROM inbox WHERE dedupe_key = ?", (dedupe_key,)
+        ).fetchone()
+        return int(row["id"]) if row else 0
 
-    def get_inbox_items(self, dismissed: bool = False, limit: int = 50) -> List[Dict]:
+    def _expire_inbox_items_no_commit(self, now: datetime) -> int:
+        cursor = self._conn.execute(
+            "UPDATE inbox SET status = 'expired', dismissed = 1, "
+            "resolved_at = COALESCE(resolved_at, expires_at) "
+            "WHERE status = 'open' AND expires_at IS NOT NULL "
+            "AND datetime(expires_at) <= datetime(?)",
+            (now.isoformat(),),
+        )
+        return cursor.rowcount
+
+    def expire_inbox_items(self, now: Optional[datetime] = None) -> int:
+        count = self._expire_inbox_items_no_commit(now or datetime.now().astimezone())
+        self._conn.commit()
+        return count
+
+    def get_inbox_items(
+        self,
+        dismissed: Optional[bool] = None,
+        limit: int = 50,
+        *,
+        statuses: Optional[List[str]] = None,
+    ) -> List[Dict]:
+        self.expire_inbox_items()
+        if statuses is None:
+            statuses = (
+                ["accepted", "dismissed", "expired"]
+                if dismissed is True
+                else ["open"]
+            )
+        invalid = set(statuses) - INBOX_STATUSES
+        if invalid:
+            raise ValueError(f"Invalid inbox status: {sorted(invalid)[0]}")
+        if not statuses:
+            return []
+        placeholders = ",".join("?" for _ in statuses)
         rows = self._conn.execute(
-            "SELECT id, timestamp, signal_type, severity, evidence, reason, dismissed "
-            "FROM inbox WHERE dismissed = ? ORDER BY id DESC LIMIT ?",
-            (1 if dismissed else 0, limit),
+            "SELECT id, timestamp, signal_type, severity, evidence, reason, dismissed, "
+            "dedupe_key, status, resolved_at, expires_at "
+            f"FROM inbox WHERE status IN ({placeholders}) ORDER BY id DESC LIMIT ?",
+            (*statuses, limit),
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def dismiss_inbox_item(self, item_id: int) -> None:
+    def resolve_inbox_item(self, item_id: int, status: str) -> str:
+        if status not in {"accepted", "dismissed"}:
+            raise ValueError("Inbox response must be accepted or dismissed")
+        self._expire_inbox_items_no_commit(datetime.now().astimezone())
+        row = self._conn.execute(
+            "SELECT status FROM inbox WHERE id = ?", (item_id,)
+        ).fetchone()
+        if row is None:
+            self._conn.commit()
+            return "not_found"
+        current = str(row["status"])
+        if current == status:
+            self._conn.commit()
+            return "unchanged"
+        if current != "open":
+            self._conn.commit()
+            return "conflict"
         self._conn.execute(
-            "UPDATE inbox SET dismissed = 1 WHERE id = ?", (item_id,)
+            "UPDATE inbox SET status = ?, dismissed = 1, resolved_at = ? WHERE id = ?",
+            (status, now_local_iso(), item_id),
         )
         self._conn.commit()
+        return "updated"
+
+    def dismiss_inbox_item(self, item_id: int) -> bool:
+        return self.resolve_inbox_item(item_id, "dismissed") in {
+            "updated",
+            "unchanged",
+        }
 
     def get_inbox_item(self, item_id: int) -> Optional[Dict]:
         row = self._conn.execute(
-            "SELECT id, timestamp, signal_type, severity, evidence, reason, dismissed "
+            "SELECT id, timestamp, signal_type, severity, evidence, reason, dismissed, "
+            "dedupe_key, status, resolved_at, expires_at "
             "FROM inbox WHERE id = ?",
             (item_id,),
         ).fetchone()
         return dict(row) if row else None
+
+    def get_inbox_health(self) -> Dict[str, Any]:
+        self.expire_inbox_items()
+        counts = {status: 0 for status in INBOX_STATUSES}
+        rows = self._conn.execute(
+            "SELECT status, COUNT(*) AS count FROM inbox GROUP BY status"
+        ).fetchall()
+        for row in rows:
+            counts[str(row["status"])] = int(row["count"])
+        oldest = self._conn.execute(
+            "SELECT timestamp FROM inbox WHERE status = 'open' "
+            "ORDER BY datetime(timestamp) LIMIT 1"
+        ).fetchone()
+        return {"counts": counts, "oldest_open": oldest["timestamp"] if oldest else None}
 
     # === Delivery Log ===
 
@@ -459,19 +1378,25 @@ class Storage:
         status: str,
         reason: str = "",
         title: str = "",
+        dedupe_key: Optional[str] = None,
     ) -> int:
         cursor = self._conn.execute(
-            "INSERT INTO delivery_log "
-            "(timestamp, kind, channel, status, reason, title) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (now_local_iso(), kind, channel, status, reason, title),
+            "INSERT OR IGNORE INTO delivery_log "
+            "(timestamp, kind, channel, status, reason, title, dedupe_key) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (now_local_iso(), kind, channel, status, reason, title, dedupe_key),
         )
         self._conn.commit()
-        return cursor.lastrowid
+        if cursor.rowcount:
+            return int(cursor.lastrowid or 0)
+        row = self._conn.execute(
+            "SELECT id FROM delivery_log WHERE dedupe_key = ?", (dedupe_key,)
+        ).fetchone()
+        return int(row["id"]) if row else 0
 
     def get_recent_delivery_logs(self, limit: int = 10) -> List[Dict]:
         rows = self._conn.execute(
-            "SELECT id, timestamp, kind, channel, status, reason, title "
+            "SELECT id, timestamp, kind, channel, status, reason, title, dedupe_key "
             "FROM delivery_log ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
@@ -479,11 +1404,97 @@ class Storage:
 
     def get_recent_delivery_issue(self) -> Optional[Dict]:
         row = self._conn.execute(
-            "SELECT id, timestamp, kind, channel, status, reason, title "
+            "SELECT id, timestamp, kind, channel, status, reason, title, dedupe_key "
             "FROM delivery_log WHERE status IN ('failed', 'suppressed') "
             "ORDER BY id DESC LIMIT 1"
         ).fetchone()
         return dict(row) if row else None
+
+    # === Screenshot events ===
+
+    def save_screenshot_event(
+        self,
+        timestamp: str,
+        app: Optional[str],
+        title: Optional[str],
+        activity_type: Optional[str],
+        confidence: Optional[float],
+        trigger_reason: Optional[str],
+        diff_ratio: Optional[float],
+        content_type: Optional[str],
+        brightness: Optional[float],
+        ocr_text: Optional[str],
+        state_snapshot_id: Optional[int],
+        vision_json: Optional[Dict[str, Any]] = None,
+        vision_status: str = "",
+    ) -> int:
+        cursor = self._conn.execute(
+            "INSERT INTO screenshot_events "
+            "(timestamp, app, title, activity_type, confidence, trigger_reason, "
+            "diff_ratio, content_type, brightness, ocr_text, state_snapshot_id, "
+            "vision_json, vision_status) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                timestamp,
+                app or "",
+                title or "",
+                activity_type,
+                confidence,
+                trigger_reason,
+                diff_ratio,
+                content_type,
+                brightness,
+                ocr_text,
+                state_snapshot_id,
+                json.dumps(vision_json or {}, ensure_ascii=False),
+                vision_status or "",
+            ),
+        )
+        self._conn.commit()
+        return int(cursor.lastrowid or 0)
+
+    def get_screenshot_events(self, day: str, limit: int = 100) -> List[Dict]:
+        limit = max(1, min(int(limit), 1000))
+        rows = self._conn.execute(
+            "SELECT id, timestamp, app, title, activity_type, confidence, "
+            "trigger_reason, diff_ratio, content_type, brightness, ocr_text, "
+            "state_snapshot_id, vision_json, vision_status, created_at "
+            "FROM screenshot_events WHERE substr(timestamp, 1, 10) = ? "
+            "ORDER BY timestamp ASC, id ASC LIMIT ?",
+            (day, limit),
+        ).fetchall()
+        result = []
+        for row in rows:
+            item = dict(row)
+            item["vision"] = self._safe_json_dict(item.get("vision_json"))
+            result.append(item)
+        return result
+
+    def update_screenshot_event_vision(
+        self,
+        event_id: int,
+        vision_json: Optional[Dict[str, Any]],
+        vision_status: str,
+    ) -> bool:
+        cursor = self._conn.execute(
+            "UPDATE screenshot_events SET vision_json = ?, vision_status = ? "
+            "WHERE id = ?",
+            (
+                json.dumps(vision_json or {}, ensure_ascii=False),
+                vision_status,
+                event_id,
+            ),
+        )
+        self._conn.commit()
+        return cursor.rowcount == 1
+
+    def count_screenshot_events_since(self, timestamp: str) -> int:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS count FROM screenshot_events "
+            "WHERE julianday(timestamp) >= julianday(?)",
+            (timestamp,),
+        ).fetchone()
+        return int(row["count"] if row else 0)
 
     # === Daily insights ===
 
@@ -603,6 +1614,12 @@ class Storage:
                 ensure_ascii=False,
             ),
             json.dumps(session.source, ensure_ascii=False),
+            session.local_date or task_local_date(session.started_at),
+            (
+                session.last_observed_at.isoformat()
+                if session.last_observed_at
+                else session.started_at.isoformat()
+            ),
             session.version,
         )
 
@@ -613,9 +1630,10 @@ class Storage:
         outcome: str,
     ) -> None:
         self._conn.execute(
-            "UPDATE task_sessions SET ended_at = ?, outcome = ?, updated_at = datetime('now') "
+            "UPDATE task_sessions SET ended_at = ?, last_observed_at = ?, "
+            "outcome = ?, updated_at = datetime('now') "
             "WHERE session_uid = ?",
-            (ended_at, outcome, session_uid),
+            (ended_at, ended_at, outcome, session_uid),
         )
         self._conn.commit()
 
@@ -646,45 +1664,47 @@ class Storage:
     def get_active_task_session(self) -> Optional[Dict]:
         row = self._conn.execute(
             "SELECT * FROM task_sessions "
-            "WHERE outcome = 'in_progress' OR ended_at IS NULL "
-            "ORDER BY datetime(started_at) DESC, id DESC LIMIT 1"
+            "WHERE outcome = 'in_progress' AND ended_at IS NULL "
+            "ORDER BY datetime(COALESCE(last_observed_at, started_at)) DESC, "
+            "id DESC LIMIT 1"
         ).fetchone()
         return self._task_row_to_dict(row) if row else None
 
     def get_task_timeline(self, day: str) -> List[Dict]:
         rows = self._conn.execute(
-            "SELECT * FROM task_sessions WHERE date(started_at) = ? ORDER BY started_at",
+            "SELECT * FROM task_sessions WHERE local_date = ? ORDER BY started_at",
             (day,),
         ).fetchall()
         return [self._task_row_to_dict(row) for row in rows]
 
     def get_task_session_summary(self, day: str) -> List[Dict]:
         rows = self._conn.execute(
-            "SELECT task_id, label, SUM(accumulated_sec) AS total_sec "
-            "FROM task_sessions WHERE date(started_at) = ? "
-            "GROUP BY task_id, label ORDER BY total_sec DESC",
-            (day,),
+            "SELECT sessions.task_id, "
+            "(SELECT latest.label FROM task_sessions AS latest "
+            " WHERE latest.local_date = ? AND latest.task_id = sessions.task_id "
+            " ORDER BY datetime(COALESCE(latest.last_observed_at, "
+            " latest.started_at)) DESC, latest.id DESC LIMIT 1) AS label, "
+            "SUM(sessions.accumulated_sec) AS total_sec "
+            "FROM task_sessions AS sessions WHERE sessions.local_date = ? "
+            "GROUP BY sessions.task_id ORDER BY total_sec DESC",
+            (day, day),
         ).fetchall()
         return [dict(row) for row in rows if row["total_sec"]]
 
     def rebuild_task_daily_summary(self, day: str) -> None:
-        rows = self.get_task_session_summary(day)
-        self._conn.execute("DELETE FROM task_daily_summary WHERE date = ?", (day,))
-        self._conn.executemany(
-            "INSERT INTO task_daily_summary (date, task_id, label, total_sec) "
-            "VALUES (?, ?, ?, ?)",
-            [
-                (day, row["task_id"], row["label"], row["total_sec"])
-                for row in rows
-            ],
-        )
-        self._conn.commit()
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._rebuild_task_daily_summary_no_commit(day)
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
 
     def replace_task_sessions_for_day(self, day: str, sessions: List[TaskSession]) -> None:
         try:
             self._conn.execute("BEGIN")
             self._conn.execute(
-                "DELETE FROM task_sessions WHERE date(started_at) = ?", (day,)
+                "DELETE FROM task_sessions WHERE local_date = ?", (day,)
             )
             for session in sessions:
                 self._upsert_task_session_no_commit(session)
@@ -699,8 +1719,10 @@ class Storage:
             "INSERT INTO task_sessions "
             "(session_uid, task_id, label, project, intent, started_at, ended_at, "
             "accumulated_sec, modes_json, blockers_json, outcome, confidence, "
-            "evidence_json, source_json, version, updated_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) "
+            "evidence_json, source_json, local_date, last_observed_at, version, "
+            "updated_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
+            "datetime('now')) "
             "ON CONFLICT(session_uid) DO UPDATE SET "
             "task_id=excluded.task_id, label=excluded.label, project=excluded.project, "
             "intent=excluded.intent, started_at=excluded.started_at, "
@@ -708,6 +1730,8 @@ class Storage:
             "modes_json=excluded.modes_json, blockers_json=excluded.blockers_json, "
             "outcome=excluded.outcome, confidence=excluded.confidence, "
             "evidence_json=excluded.evidence_json, source_json=excluded.source_json, "
+            "local_date=excluded.local_date, "
+            "last_observed_at=excluded.last_observed_at, "
             "version=excluded.version, updated_at=datetime('now')",
             self._task_session_params(session),
         )
@@ -754,6 +1778,7 @@ class Storage:
     # === State Snapshots (change-only) ===
 
     def save_state_snapshot(self, state_json: str, change_reason: str) -> None:
+        state_json = self._redact_sensitive_state_json(state_json)
         self._conn.execute(
             "INSERT INTO state_snapshots (timestamp, state_json, change_reason) VALUES (?, ?, ?)",
             (datetime.now().isoformat(timespec="seconds"), state_json, change_reason),
@@ -796,4 +1821,23 @@ class Storage:
         ]
 
     def close(self) -> None:
+        if self._closed:
+            return
         self._conn.close()
+        self._closed = True
+
+    def __enter__(self) -> "Storage":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        """Best-effort safety net for short-lived CLI/test callers."""
+        if getattr(self, "_closed", True):
+            return
+        try:
+            self._conn.close()
+        except Exception:
+            pass
+        self._closed = True

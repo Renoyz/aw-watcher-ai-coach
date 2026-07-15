@@ -5,7 +5,7 @@ description = "AI Coach for ActivityWatch - intelligent work pattern analysis"
 requires-python = ">=3.9"
 dependencies = [
     "aw-client>=0.5.0",
-    "click>=8.0",
+    "click>=8.0,<8.2",
     "pydantic>=2.0",
     "tomli>=2.0; python_version < '3.11'",
     "pyyaml>=6.0",
@@ -16,14 +16,16 @@ aw-coach = "aw_coach.cli:main"
 aw-coach-daemon = "aw_coach.daemon:main"
 
 [project.optional-dependencies]
-ai = ["openai>=1.0", "httpx>=0.25"]
+ai = ["openai>=1.0,<3", "httpx>=0.25", "anyio<4.12"]
 screenshot = ["mss>=9.0", "pillow>=10.0"]
 web = ["flask>=3.0", "jinja2>=3.1"]
 dev = [
-    "pytest>=7.0",
-    "pytest-cov>=4.0",
-    "ruff>=0.4",
-    "mypy>=1.5",
+    "build>=1.2,<2",
+    "pytest>=7.0,<9",
+    "pytest-cov>=4.0,<7",
+    "ruff>=0.4,<1",
+    "mypy>=1.5,<1.15",
+    "types-PyYAML>=6.0",
 ]
 
 [build-system]

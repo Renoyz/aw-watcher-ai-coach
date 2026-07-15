@@ -71,6 +71,14 @@ class TestStateTransitions:
         sm = CoachAgentStateMachine()
         assert sm.may_inbox("stuck") is True
 
+    def test_may_inbox_blocks_same_signal_during_cooldown(self):
+        sm = CoachAgentStateMachine()
+        now = datetime.now(timezone.utc).astimezone()
+        sm.transition_to(AgentState.COOLDOWN, signal_type="search_loop", now=now)
+
+        assert sm.may_inbox("search_loop", now=now + timedelta(minutes=1)) is False
+        assert sm.may_inbox("ai_loop", now=now + timedelta(minutes=1)) is True
+
     def test_daily_budget_reset(self):
         sm = CoachAgentStateMachine()
         sm.notifications_today = 3
@@ -103,6 +111,18 @@ class TestSerialization:
         restored = CoachAgentStateMachine.from_json(raw)
         assert restored.state is AgentState.COOLDOWN
         assert restored.last_signal_type == "ai_loop"
+
+    def test_naive_snapshot_can_advance_with_aware_now(self):
+        sm = CoachAgentStateMachine()
+        naive = datetime.now().replace(microsecond=0)
+        sm.transition_to(AgentState.COOLDOWN, signal_type="stuck", now=naive)
+
+        restored = CoachAgentStateMachine.from_json(sm.to_json())
+        restored.auto_advance(
+            naive.astimezone() + timedelta(seconds=sm.COOLDOWN_SEC + 1)
+        )
+
+        assert restored.state is AgentState.OBSERVING
 
     def test_snapshot_fields(self):
         sm = CoachAgentStateMachine()

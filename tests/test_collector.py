@@ -1,9 +1,44 @@
 """Tests for DataCollector - merge logic and slice generation."""
 
+import os
+import time
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock
 
-from aw_coach.collector import ActivitySlice, DataCollector, merge_events
+from aw_coach.collector import (
+    ActivitySlice,
+    DataCollector,
+    _local_to_utc,
+    merge_events,
+)
 from aw_coach.git_context import GitContext
+
+
+def test_collector_closes_owned_activitywatch_resources(monkeypatch):
+    lock_file = Mock()
+    request_queue = Mock()
+    request_queue.is_alive.return_value = True
+    client = Mock(
+        instance=SimpleNamespace(fp=lock_file),
+        request_queue=request_queue,
+    )
+    monkeypatch.setattr("aw_client.ActivityWatchClient", lambda _name: client)
+
+    with DataCollector() as collector:
+        assert collector.client is client
+
+    client.disconnect.assert_called_once_with()
+    lock_file.close.assert_called_once_with()
+
+
+def test_collector_does_not_close_injected_client():
+    client = Mock()
+
+    with DataCollector(client=client):
+        pass
+
+    client.disconnect.assert_not_called()
 
 
 def _make_window_event(ts: datetime, duration_sec: float, app: str, title: str):
@@ -117,6 +152,34 @@ class TestMergeEvents:
         assert slices[1].primary_app == "chrome"
         assert slices[1].duration == 300
 
+    def test_short_new_window_permanently_supersedes_old_heartbeat(self):
+        t0 = datetime(2026, 5, 30, 9, 0)
+        windows = [
+            _make_window_event(t0, 600, "vscode", "old.py"),
+            _make_window_event(t0 + timedelta(seconds=120), 60, "chrome", "new"),
+        ]
+        afk = [_make_afk_event(t0, 600, "not-afk")]
+
+        slices = merge_events(windows, afk)
+
+        assert [(item.primary_app, item.duration) for item in slices] == [
+            ("vscode", 120),
+            ("chrome", 60),
+        ]
+
+    def test_same_timestamp_later_window_event_wins(self):
+        t0 = datetime(2026, 5, 30, 9, 0)
+        windows = [
+            _make_window_event(t0, 300, "vscode", "old.py"),
+            _make_window_event(t0, 120, "chrome", "new"),
+        ]
+
+        slices = merge_events(windows, [])
+
+        assert len(slices) == 1
+        assert slices[0].primary_app == "chrome"
+        assert slices[0].duration == 120
+
     def test_web_url_in_slice(self):
         """Window event with url data is captured in slice."""
         t0 = datetime(2026, 5, 30, 9, 0)
@@ -165,12 +228,16 @@ class TestMergeEvents:
 
         slices = merge_events(windows, afk, context_events=context)
 
-        assert slices[0].process_name == "pytest"
-        assert slices[0].process_cwd == "/home/yz/code/aw-coach"
-        assert slices[0].git_repo == "aw-coach"
-        assert slices[0].git_branch == "feat/context"
-        assert slices[0].terminal_command == "pytest tests"
-        assert slices[0].terminal_action == "testing"
+        assert len(slices) == 3
+        assert slices[0].process_name is None
+        enriched = slices[1]
+        assert enriched.process_name == "pytest"
+        assert enriched.process_cwd == "/home/yz/code/aw-coach"
+        assert enriched.git_repo == "aw-coach"
+        assert enriched.git_branch == "feat/context"
+        assert enriched.terminal_command == "pytest tests"
+        assert enriched.terminal_action == "testing"
+        assert slices[2].process_name is None
 
     def test_context_git_snapshot_is_not_overwritten_by_current_cwd(self, monkeypatch):
         monkeypatch.setattr(
@@ -220,6 +287,60 @@ class TestMergeEvents:
         assert collector._fetch_context_events(t0, t0 + timedelta(minutes=1)) == []
         assert client.event_calls == 0
 
+    def test_web_bucket_fetch_ignores_other_host(self):
+        class Event:
+            def __init__(self, timestamp, url):
+                self.timestamp = timestamp
+                self.duration = timedelta(minutes=1)
+                self.data = {"url": url}
+
+        class FakeClient:
+            def __init__(self):
+                self.calls = []
+
+            def get_buckets(self):
+                return {
+                    "aw-watcher-window_local": {"hostname": "local"},
+                    "aw-watcher-window_remote": {"hostname": "remote"},
+                    "aw-watcher-web-chrome_local": {"hostname": "local"},
+                    "aw-watcher-web-firefox_remote": {"hostname": "remote"},
+                }
+
+            def get_events(self, bucket_id, **kwargs):
+                self.calls.append(bucket_id)
+                return [Event(t0, f"https://{bucket_id}.example")]
+
+        t0 = datetime(2026, 5, 30, 9, 0)
+        client = FakeClient()
+        collector = DataCollector(client=client)
+        collector._hostname = "local"
+
+        events = collector._fetch_web_events(t0, t0 + timedelta(minutes=1))
+
+        assert client.calls == ["aw-watcher-web-chrome_local"]
+        assert len(events) == 1
+        assert events[0]["data"]["browser_app"] == "chrome"
+
+
+def test_local_to_utc_uses_timezone_rules_for_target_date(monkeypatch):
+    if not hasattr(time, "tzset"):
+        return
+    old_tz = os.environ.get("TZ")
+    monkeypatch.setenv("TZ", "America/New_York")
+    time.tzset()
+    try:
+        winter = _local_to_utc(datetime(2026, 1, 15, 12, 0))
+        summer = _local_to_utc(datetime(2026, 7, 15, 12, 0))
+    finally:
+        if old_tz is None:
+            monkeypatch.delenv("TZ", raising=False)
+        else:
+            monkeypatch.setenv("TZ", old_tz)
+        time.tzset()
+
+    assert winter.isoformat() == "2026-01-15T17:00:00+00:00"
+    assert summer.isoformat() == "2026-07-15T16:00:00+00:00"
+
 
 class TestHeartbeatMerging:
     """Tests for merging adjacent same-app events (heartbeat consolidation)."""
@@ -253,6 +374,31 @@ class TestHeartbeatMerging:
         slices = merge_events(windows, afk)
 
         assert len(slices) == 2
+
+    def test_same_app_does_not_fill_a_positive_gap(self):
+        t0 = datetime(2026, 5, 30, 9, 0)
+        windows = [
+            _make_window_event(t0, 10, "vscode", "main.py"),
+            _make_window_event(t0 + timedelta(seconds=100), 10, "vscode", "main.py"),
+        ]
+        afk = [_make_afk_event(t0, 120, "not-afk")]
+
+        slices = merge_events(windows, afk)
+
+        assert len(slices) == 2
+        assert sum(item.duration for item in slices) == 20
+
+    def test_same_app_title_change_remains_a_boundary(self):
+        t0 = datetime(2026, 5, 30, 9, 0)
+        windows = [
+            _make_window_event(t0, 10, "chrome", "YouTube"),
+            _make_window_event(t0 + timedelta(seconds=10), 10, "chrome", "GitHub"),
+        ]
+        afk = [_make_afk_event(t0, 20, "not-afk")]
+
+        slices = merge_events(windows, afk)
+
+        assert [item.primary_title for item in slices] == ["YouTube", "GitHub"]
 
     def test_different_app_not_merged(self):
         """Adjacent events with different apps stay separate."""

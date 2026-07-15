@@ -1,6 +1,7 @@
 """Tests for configuration system."""
 
 import os
+import stat
 import tempfile
 from pathlib import Path
 
@@ -14,6 +15,7 @@ def test_default_config_no_file():
     config = load_config(config_path=Path("/nonexistent/path.toml"))
     assert isinstance(config, Config)
     assert config.ai.backend == "hybrid"
+    assert config.ai.max_remote_classifications_per_hour == 8
     assert config.cost.monthly_budget_usd == 2.86
     assert config.analysis.deep_work_threshold_minutes == 15
     assert config.report.daily_report_time == "21:00"
@@ -25,6 +27,13 @@ def test_default_config_no_file():
     assert config.report.hourly_backfill_hours == 168
     assert config.context_capture.enabled is True
     assert config.context_capture.command_args_mode == "summary"
+    assert config.screenshot.enabled is False
+    assert config.vision.enabled is False
+    assert config.vision.api_key == ""
+    assert config.vision.provider == "openai_compatible"
+    assert config.vision.interval_minutes == 10
+    assert config.vision.max_per_hour == 6
+    assert config.vision.max_per_day == 72
 
 
 def test_partial_config_merges_with_defaults():
@@ -90,6 +99,13 @@ enabled = true
 interval_seconds = 30
 command_args_mode = "off"
 capture_cwd = false
+
+[vision]
+enabled = true
+interval_minutes = 15
+max_per_hour = 4
+max_per_day = 32
+min_confidence = 0.65
 """
     with tempfile.NamedTemporaryFile(mode="w", suffix=".toml", delete=False) as f:
         f.write(toml_content)
@@ -112,6 +128,10 @@ capture_cwd = false
     assert config.context_capture.interval_seconds == 30
     assert config.context_capture.command_args_mode == "off"
     assert config.context_capture.capture_cwd is False
+    assert config.vision.interval_minutes == 15
+    assert config.vision.max_per_hour == 4
+    assert config.vision.max_per_day == 32
+    assert config.vision.min_confidence == 0.65
 
 
 def test_invalid_backend_raises():
@@ -180,3 +200,103 @@ def test_config_data_paths():
     assert config.data_dir.name == "aw-watcher-ai-coach"
     assert config.reports_dir.name == "reports"
     assert config.db_path.name == "aw-coach.db"
+
+
+@pytest.mark.parametrize(
+    ("table", "key", "value"),
+    [
+        ("analysis", "work_hours_start", '"9:00"'),
+        ("analysis", "deep_work_threshold_minutes", "0"),
+        ("report", "llm_timeout_seconds", "-1"),
+        ("report", "instant_summary_interval_hours", "0"),
+        ("context_capture", "interval_seconds", "0"),
+        ("cost", "monthly_budget_usd", "-0.01"),
+    ],
+)
+def test_invalid_times_and_numeric_ranges_raise(tmp_path, table, key, value):
+    from aw_coach.config import load_config
+
+    path = tmp_path / "config.toml"
+    path.write_text(f"[{table}]\n{key} = {value}\n", encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        load_config(path)
+
+
+def test_missing_env_disables_hybrid_remote_key(monkeypatch, tmp_path):
+    from aw_coach.config import load_config
+
+    monkeypatch.delenv("MISSING_AW_COACH_KEY", raising=False)
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[ai]\nbackend = "hybrid"\n[ai.openai]\n'
+        'api_key = "${MISSING_AW_COACH_KEY}"\n',
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+
+    assert config.ai.openai.api_key == ""
+    assert config.missing_env_vars == ["MISSING_AW_COACH_KEY"]
+
+
+def test_missing_env_is_error_for_explicit_openai(monkeypatch, tmp_path):
+    from aw_coach.config import load_config
+
+    monkeypatch.delenv("MISSING_AW_COACH_KEY", raising=False)
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[ai]\nbackend = "openai"\n[ai.openai]\n'
+        'api_key = "${MISSING_AW_COACH_KEY}"\n',
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ValueError, match="MISSING_AW_COACH_KEY"):
+        load_config(path)
+
+
+def test_expired_daily_task_override_is_ignored(tmp_path):
+    from aw_coach.config import load_config
+
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[tasks]\nuser_task_id = "user:old"\nuser_task_label = "Old goal"\n'
+        'user_task_date = "2020-01-01"\n',
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+
+    assert config.tasks.user_task_id == ""
+    assert config.tasks.user_task_label == ""
+
+
+def test_existing_config_permissions_are_restricted(tmp_path):
+    from aw_coach.config import load_config
+
+    path = tmp_path / "config.toml"
+    path.write_text('[ai]\nbackend = "hybrid"\n', encoding="utf-8")
+    path.chmod(0o644)
+
+    load_config(path)
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+def test_config_load_continues_when_chmod_is_unsupported(
+    tmp_path, monkeypatch, caplog
+):
+    from aw_coach.config import load_config
+
+    path = tmp_path / "config.toml"
+    path.write_text('[ai]\nbackend = "hybrid"\n', encoding="utf-8")
+
+    def fail_chmod(self, mode):
+        raise OSError("chmod unsupported")
+
+    monkeypatch.setattr(Path, "chmod", fail_chmod)
+
+    config = load_config(path)
+
+    assert config.ai.backend == "hybrid"
+    assert "Could not set config permissions" in caplog.text

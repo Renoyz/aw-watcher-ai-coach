@@ -1,6 +1,7 @@
 """Tests for CLI entry point."""
 
 import sqlite3
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -12,7 +13,16 @@ from click.testing import CliRunner
 from aw_coach.analyzer import AnalysisResult
 from aw_coach.cli import _dedupe_hourly_analysis_events, main
 from aw_coach.collector import ActivitySlice, DataCollector
-from aw_coach.config import Config, CostConfig, ReportConfig, TasksConfig, load_config
+from aw_coach.config import (
+    AIConfig,
+    Config,
+    CostConfig,
+    OpenAIConfig,
+    ReportConfig,
+    TasksConfig,
+    load_config,
+)
+from aw_coach.daily_insights import SOURCE_VERSION
 from aw_coach.storage import Storage
 from aw_coach.task_models import TaskSession
 
@@ -111,22 +121,40 @@ def test_rule_test_with_url():
     assert "entertainment" in result.output
 
 
-def test_cost_command_rule_only():
+def test_cost_command_rule_only(tmp_path):
     runner = CliRunner()
-    result = runner.invoke(main, ["cost"])
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        cost=CostConfig(),
+        ai=SimpleNamespace(backend="rule_only"),
+    )
+    with patch("aw_coach.cli.load_config", return_value=cfg):
+        result = runner.invoke(main, ["cost"])
     assert result.exit_code == 0
     assert "$0.00" in result.output or "rule_only" in result.output
 
 
-def test_verbose_flag():
+def test_verbose_flag(tmp_path):
     runner = CliRunner()
-    result = runner.invoke(main, ["-v", "cost"])
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        cost=CostConfig(),
+        ai=SimpleNamespace(backend="rule_only"),
+    )
+    with patch("aw_coach.cli.load_config", return_value=cfg):
+        result = runner.invoke(main, ["-v", "cost"])
     assert result.exit_code == 0
 
 
-def test_quiet_flag():
+def test_quiet_flag(tmp_path):
     runner = CliRunner()
-    result = runner.invoke(main, ["-q", "cost"])
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        cost=CostConfig(),
+        ai=SimpleNamespace(backend="rule_only"),
+    )
+    with patch("aw_coach.cli.load_config", return_value=cfg):
+        result = runner.invoke(main, ["-q", "cost"])
     assert result.exit_code == 0
 
 
@@ -136,8 +164,8 @@ def test_report_prefers_live_task_breakdown_over_stale_storage(tmp_path):
         reports_dir=tmp_path / "reports",
         ai=SimpleNamespace(backend="rule_only"),
     )
-    storage = Storage(cfg.db_path)
-    storage.upsert_task_daily_summary("2026-06-23", "old", "stale-task", 7200)
+    with Storage(cfg.db_path) as storage:
+        storage.upsert_task_daily_summary("2026-06-23", "old", "stale-task", 7200)
     analysis = AnalysisResult(
         total_hours=1.0,
         effective_hours=1.0,
@@ -159,25 +187,107 @@ def test_report_prefers_live_task_breakdown_over_stale_storage(tmp_path):
     assert "stale-task" not in result.output
 
 
+def test_report_atomically_overwrites_existing_daily_file(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        ai=SimpleNamespace(backend="rule_only"),
+    )
+    report_path = cfg.reports_dir / "daily" / "2026-06-23.md"
+    report_path.parent.mkdir(parents=True)
+    report_path.write_text("stale report", encoding="utf-8")
+    analysis = AnalysisResult(
+        total_hours=1.0,
+        effective_hours=1.0,
+        deep_work_hours=0.0,
+        focus_score=50,
+        switch_count=1,
+        activity_breakdown={"programming": 1.0},
+        hourly_scores=[],
+        task_breakdown={"fresh-task": 1.0},
+    )
+
+    with patch("aw_coach.cli.load_config", return_value=cfg), \
+         patch("aw_coach.cli._get_analysis", return_value=analysis):
+        result = CliRunner().invoke(main, ["report", "2026-06-23"])
+
+    assert result.exit_code == 0
+    assert "stale report" not in report_path.read_text(encoding="utf-8")
+    assert "fresh-task" in report_path.read_text(encoding="utf-8")
+
+
+def test_report_writes_persisted_visual_events_to_markdown(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        ai=SimpleNamespace(backend="rule_only"),
+        screenshot=SimpleNamespace(enabled=True),
+        vision=SimpleNamespace(enabled=True, min_confidence=0.55),
+    )
+    with Storage(cfg.db_path) as storage:
+        storage.save_screenshot_event(
+            timestamp="2026-06-23T10:15:00",
+            app="Code",
+            title="report.py",
+            activity_type="programming",
+            confidence=0.9,
+            trigger_reason="periodic_10min",
+            diff_ratio=0.2,
+            content_type="scrolling",
+            brightness=0.5,
+            ocr_text="must not reach markdown",
+            state_snapshot_id=None,
+            vision_json={
+                "category": "开发",
+                "activity": "编写日报",
+                "task_label": "文件日报接入",
+                "project_hint": "aw-coach",
+                "summary": "将视觉事件写入 Markdown 日报",
+                "confidence": 0.92,
+            },
+            vision_status="ok",
+        )
+    analysis = AnalysisResult(
+        total_hours=1.0,
+        effective_hours=1.0,
+        deep_work_hours=0.0,
+        focus_score=50,
+        switch_count=1,
+        activity_breakdown={"programming": 1.0},
+        hourly_scores=[],
+    )
+
+    with patch("aw_coach.cli.load_config", return_value=cfg), \
+         patch("aw_coach.cli._get_analysis", return_value=analysis):
+        result = CliRunner().invoke(main, ["report", "2026-06-23"])
+
+    report_path = cfg.reports_dir / "daily" / "2026-06-23.md"
+    report_text = report_path.read_text(encoding="utf-8")
+    assert result.exit_code == 0
+    assert "## 视觉活动明细" in report_text
+    assert "将视觉事件写入 Markdown 日报" in report_text
+    assert "must not reach markdown" not in report_text
+
+
 def test_report_prefers_task_session_ledger(tmp_path):
     cfg = SimpleNamespace(
         db_path=tmp_path / "coach.db",
         reports_dir=tmp_path / "reports",
         ai=SimpleNamespace(backend="rule_only"),
     )
-    storage = Storage(cfg.db_path)
-    storage.upsert_task_session(
-        TaskSession(
-            task_id="ledger:task",
-            label="ledger-task",
-            project=None,
-            intent="implement",
-            started_at=datetime(2026, 6, 23, 9, 0),
-            ended_at=datetime(2026, 6, 23, 10, 0),
-            accumulated_sec=3600,
-            outcome="progressed",
+    with Storage(cfg.db_path) as storage:
+        storage.upsert_task_session(
+            TaskSession(
+                task_id="ledger:task",
+                label="ledger-task",
+                project=None,
+                intent="implement",
+                started_at=datetime(2026, 6, 23, 9, 0),
+                ended_at=datetime(2026, 6, 23, 10, 0),
+                accumulated_sec=3600,
+                outcome="progressed",
+            )
         )
-    )
     analysis = AnalysisResult(
         total_hours=1.0,
         effective_hours=1.0,
@@ -201,21 +311,21 @@ def test_report_prefers_task_session_ledger(tmp_path):
 
 def test_task_timeline_and_explain_commands(tmp_path):
     cfg = SimpleNamespace(db_path=tmp_path / "coach.db")
-    storage = Storage(cfg.db_path)
-    storage.upsert_task_session(
-        TaskSession(
-            task_id="aw-coach:main",
-            label="main.py",
-            project="aw-coach",
-            intent="implement",
-            started_at=datetime(2026, 6, 23, 9, 0),
-            ended_at=datetime(2026, 6, 23, 9, 30),
-            accumulated_sec=1800,
-            outcome="progressed",
-            confidence=0.8,
-            source={"app": "Code"},
+    with Storage(cfg.db_path) as storage:
+        storage.upsert_task_session(
+            TaskSession(
+                task_id="aw-coach:main",
+                label="main.py",
+                project="aw-coach",
+                intent="implement",
+                started_at=datetime(2026, 6, 23, 9, 0),
+                ended_at=datetime(2026, 6, 23, 9, 30),
+                accumulated_sec=1800,
+                outcome="progressed",
+                confidence=0.8,
+                source={"app": "Code"},
+            )
         )
-    )
 
     with patch("aw_coach.cli.load_config", return_value=cfg):
         runner = CliRunner()
@@ -236,21 +346,21 @@ def test_insights_command_outputs_daily_observations(tmp_path):
         reports_dir=tmp_path / "reports",
         ai=SimpleNamespace(backend="rule_only"),
     )
-    storage = Storage(cfg.db_path)
     start = datetime(2026, 6, 23, 9, 0)
-    for idx in range(4):
-        storage.upsert_task_session(
-            TaskSession(
-                task_id="aw-coach:main",
-                label="main.py",
-                project="aw-coach",
-                intent="implement",
-                started_at=start + timedelta(minutes=idx * 20),
-                ended_at=start + timedelta(minutes=idx * 20 + 15),
-                accumulated_sec=900,
-                outcome="progressed",
+    with Storage(cfg.db_path) as storage:
+        for idx in range(4):
+            storage.upsert_task_session(
+                TaskSession(
+                    task_id="aw-coach:main",
+                    label="main.py",
+                    project="aw-coach",
+                    intent="implement",
+                    started_at=start + timedelta(minutes=idx * 20),
+                    ended_at=start + timedelta(minutes=idx * 20 + 15),
+                    accumulated_sec=900,
+                    outcome="progressed",
+                )
             )
-        )
     analysis = AnalysisResult(
         total_hours=1.0,
         effective_hours=1.0,
@@ -267,8 +377,8 @@ def test_insights_command_outputs_daily_observations(tmp_path):
         result = runner.invoke(main, ["insights", "2026-06-23"])
 
     assert result.exit_code == 0
-    assert "## 额外观察" in result.output
-    assert "主任务被切成多段" in result.output
+    assert "## 今日盲区与下一步" in result.output
+    assert "主线明确但恢复成本偏高" in result.output
 
 
 def test_insights_command_json_output(tmp_path):
@@ -277,20 +387,20 @@ def test_insights_command_json_output(tmp_path):
         reports_dir=tmp_path / "reports",
         ai=SimpleNamespace(backend="rule_only"),
     )
-    storage = Storage(cfg.db_path)
-    storage.save_daily_insights(
-        "2026-06-23",
-        [{
-            "kind": "productive_closure",
-            "title": "形成闭环",
-            "body": "body",
-            "evidence": [],
-            "suggestion": "",
-            "severity": 0.5,
-            "confidence": 0.7,
-            "source_version": 1,
-        }],
-    )
+    with Storage(cfg.db_path) as storage:
+        storage.save_daily_insights(
+            "2026-06-23",
+            [{
+                "kind": "productive_closure",
+                "title": "形成闭环",
+                "body": "body",
+                "evidence": [],
+                "suggestion": "",
+                "severity": 0.5,
+                "confidence": 0.7,
+                "source_version": SOURCE_VERSION,
+            }],
+        )
 
     with patch("aw_coach.cli.load_config", return_value=cfg), \
          patch("aw_coach.cli._get_analysis", return_value=None):
@@ -329,7 +439,8 @@ def test_task_rebuild_dry_run_does_not_write(tmp_path):
 
     assert result.exit_code == 0
     assert "Dry-run only" in result.output
-    assert Storage(cfg.db_path).get_task_timeline("2026-06-23") == []
+    with Storage(cfg.db_path) as storage:
+        assert storage.get_task_timeline("2026-06-23") == []
 
 
 def test_task_rebuild_apply_writes_sessions(tmp_path):
@@ -359,9 +470,60 @@ def test_task_rebuild_apply_writes_sessions(tmp_path):
         result = runner.invoke(main, ["task", "rebuild", "--apply", "2026-06-23"])
 
     assert result.exit_code == 0
-    rows = Storage(cfg.db_path).get_task_timeline("2026-06-23")
+    with Storage(cfg.db_path) as storage:
+        rows = storage.get_task_timeline("2026-06-23")
     assert len(rows) == 1
     assert rows[0]["label"].startswith("main.py")
+
+
+def test_task_confirm_persists_active_session_confirmation(tmp_path):
+    cfg = SimpleNamespace(db_path=tmp_path / "coach.db")
+    session = TaskSession(
+        task_id="repo:issue-12",
+        label="inferred task",
+        project="repo",
+        intent="implement",
+        started_at=datetime.now() - timedelta(minutes=20),
+        confidence=0.45,
+    )
+    with Storage(cfg.db_path) as storage:
+        storage.upsert_task_session(session)
+        storage.set_scheduler_state(
+            "semantic_state",
+            '{"state":{"task_id":"repo:issue-12","task_label":"inferred task"}}',
+        )
+
+    with patch("aw_coach.cli.load_config", return_value=cfg):
+        result = CliRunner().invoke(main, ["task", "confirm", "--label", "Issue 12"])
+
+    assert result.exit_code == 0
+    with Storage(cfg.db_path) as storage:
+        row = storage.get_active_task_session()
+    assert row["label"] == "Issue 12"
+    assert row["confidence"] == 1.0
+    assert row["source"]["user_confirmed"] is True
+    assert row["evidence"][-1]["source"] == "user_confirmation"
+
+
+def test_task_set_and_clear_persist_daily_override(monkeypatch, tmp_path):
+    config_path = tmp_path / "coach.toml"
+    monkeypatch.setattr("aw_coach.cli.DEFAULT_CONFIG_PATH", config_path)
+    runner = CliRunner()
+
+    result = runner.invoke(main, ["task", "set", "Ship the migration"])
+
+    assert result.exit_code == 0
+    config = load_config(config_path)
+    assert config.tasks.user_task_label == "Ship the migration"
+    assert config.tasks.user_task_id.startswith("user:")
+    assert config.tasks.user_task_date == datetime.now().date().isoformat()
+
+    result = runner.invoke(main, ["task", "clear"])
+    assert result.exit_code == 0
+    config = load_config(config_path)
+    assert config.tasks.user_task_label == ""
+    assert config.tasks.user_task_id == ""
+    assert config.tasks.user_task_date == ""
 
 
 def test_debug_day_outputs_replay_stages(tmp_path):
@@ -401,10 +563,10 @@ def test_health_command_reads_local_state(tmp_path):
         report=ReportConfig(),
         cost=CostConfig(monthly_budget_usd=5.0),
     )
-    storage = Storage(cfg.db_path)
-    storage.set_scheduler_state("last_hourly", "2026-06-17T09:00:00")
-    storage.set_scheduler_state("last_summary", "2026-06-17T09:30:00")
-    storage.record_delivery("summary", "notify", "sent", "ok", "AI Coach 摘要")
+    with Storage(cfg.db_path) as storage:
+        storage.set_scheduler_state("last_hourly", "2026-06-17T09:00:00")
+        storage.set_scheduler_state("last_summary", "2026-06-17T09:30:00")
+        storage.record_delivery("summary", "notify", "sent", "ok", "AI Coach 摘要")
 
     with patch("aw_coach.cli.load_config", return_value=cfg), \
          patch("aw_coach.cli.shutil.which", return_value=None):
@@ -416,6 +578,26 @@ def test_health_command_reads_local_state(tmp_path):
     assert "last_summary:" in result.output
     assert "last_delivery:" in result.output
     assert "summary=notify" in result.output
+    assert "inbox:" in result.output
+    assert "scheduler_error: none" in result.output
+
+
+def test_inbox_accept_records_distinct_terminal_state(tmp_path):
+    cfg = SimpleNamespace(db_path=tmp_path / "coach.db")
+    with Storage(cfg.db_path) as storage:
+        item_id = storage.add_inbox_item("task_confirm", 0.5, evidence="confirm me")
+
+    with patch("aw_coach.cli.load_config", return_value=cfg):
+        runner = CliRunner()
+        accepted = runner.invoke(main, ["inbox", "accept", str(item_id)])
+        repeated = runner.invoke(main, ["inbox", "accept", str(item_id)])
+        conflict = runner.invoke(main, ["inbox", "dismiss", str(item_id)])
+
+    assert accepted.exit_code == 0
+    assert repeated.exit_code == 0
+    assert conflict.exit_code != 0
+    with Storage(cfg.db_path) as storage:
+        assert storage.get_inbox_item(item_id)["status"] == "accepted"
 
 
 def test_config_path_command(monkeypatch, tmp_path):
@@ -431,11 +613,16 @@ def test_config_path_command(monkeypatch, tmp_path):
 
 def test_config_show_command():
     runner = CliRunner()
-    with patch("aw_coach.cli.load_config", return_value=Config()):
+    config = Config(
+        ai=AIConfig(openai=OpenAIConfig(api_key="sk-super-secret-value"))
+    )
+    with patch("aw_coach.cli.load_config", return_value=config):
         result = runner.invoke(main, ["config", "show"])
 
     assert result.exit_code == 0
     assert '"backend": "hybrid"' in result.output
+    assert "sk-super-secret-value" not in result.output
+    assert "***REDACTED***" in result.output
 
 
 def test_config_set_writes_values(monkeypatch, tmp_path):
@@ -452,6 +639,32 @@ def test_config_set_writes_values(monkeypatch, tmp_path):
     config = load_config(config_path=Path(config_path))
     assert config.ai.backend == "hybrid"
     assert config.cost.monthly_budget_usd == 12.5
+    assert config_path.stat().st_mode & 0o777 == 0o600
+
+
+def test_config_set_redacts_secret_and_preserves_cron_tables(monkeypatch, tmp_path):
+    config_path = tmp_path / "coach.toml"
+    config_path.write_text(
+        '[[cron_jobs]]\nschedule = "every 4h"\ntemplate = "work_progress"\n'
+        'delivery = "inbox"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setattr("aw_coach.cli.DEFAULT_CONFIG_PATH", config_path)
+
+    runner = CliRunner()
+    result = runner.invoke(
+        main, ["config", "set", "ai.openai.api_key", "sk-do-not-print"]
+    )
+
+    assert result.exit_code == 0
+    assert "sk-do-not-print" not in result.output
+    assert "***REDACTED***" in result.output
+    raw = config_path.read_text(encoding="utf-8")
+    assert "[[cron_jobs]]" in raw
+    config = load_config(config_path)
+    assert len(config.cron_jobs) == 1
+    assert config.cron_jobs[0].template == "work_progress"
+    assert config.ai.openai.api_key == "sk-do-not-print"
 
 
 def test_purge_deletes_generated_data(tmp_path):
@@ -537,20 +750,26 @@ def test_correct_review_records_low_confidence_correction(tmp_path):
     assert result.exit_code == 0
     assert "low-confidence" in result.output
 
-    conn = sqlite3.connect(cfg.db_path)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT * FROM corrections").fetchall()
-    assert len(rows) == 1
-    assert rows[0]["app"] == "chrome"
-    assert rows[0]["original_type"] == "research"
-    assert rows[0]["corrected_type"] == "programming"
+    with closing(sqlite3.connect(cfg.db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT * FROM corrections").fetchall()
+        assert len(rows) == 1
+        assert rows[0]["app"] == "chrome"
+        assert rows[0]["original_type"] == "research"
+        assert rows[0]["corrected_type"] == "programming"
 
 
 def test_rule_suggest_accept_writes_rule_with_source_stats(tmp_path):
     cfg = SimpleNamespace(db_path=tmp_path / "coach.db", data_dir=tmp_path)
-    storage = Storage(cfg.db_path)
-    for _ in range(3):
-        storage.add_correction("2026-05-30T09:00", "myapp", "Main", "unknown", "programming")
+    with Storage(cfg.db_path) as storage:
+        for minute in range(3):
+            storage.add_correction(
+                f"2026-05-30T09:0{minute}",
+                "myapp",
+                "Main",
+                "unknown",
+                "programming",
+            )
 
     with patch("aw_coach.cli.load_config", return_value=cfg):
         runner = CliRunner()
@@ -570,9 +789,11 @@ def test_rule_suggest_accept_writes_rule_with_source_stats(tmp_path):
 
 def test_rule_suggest_edit_writes_edited_rule(tmp_path):
     cfg = SimpleNamespace(db_path=tmp_path / "coach.db", data_dir=tmp_path)
-    storage = Storage(cfg.db_path)
-    for _ in range(3):
-        storage.add_correction("2026-05-30T09:00", "rawapp", "Main", "unknown", "admin")
+    with Storage(cfg.db_path) as storage:
+        for minute in range(3):
+            storage.add_correction(
+                f"2026-05-30T09:0{minute}", "rawapp", "Main", "unknown", "admin"
+            )
 
     with patch("aw_coach.cli.load_config", return_value=cfg):
         runner = CliRunner()
@@ -593,9 +814,15 @@ def test_rule_suggest_edit_writes_edited_rule(tmp_path):
 
 def test_rule_suggest_reject_hides_pending_suggestion(tmp_path):
     cfg = SimpleNamespace(db_path=tmp_path / "coach.db", data_dir=tmp_path)
-    storage = Storage(cfg.db_path)
-    for _ in range(3):
-        storage.add_correction("2026-05-30T09:00", "rejectapp", "Main", "unknown", "admin")
+    with Storage(cfg.db_path) as storage:
+        for minute in range(3):
+            storage.add_correction(
+                f"2026-05-30T09:0{minute}",
+                "rejectapp",
+                "Main",
+                "unknown",
+                "admin",
+            )
 
     with patch("aw_coach.cli.load_config", return_value=cfg):
         runner = CliRunner()
@@ -631,13 +858,13 @@ def test_correct_last_records_real_activity(tmp_path):
     assert result.exit_code == 0
     assert "Code" in result.output
 
-    conn = sqlite3.connect(cfg.db_path)
-    conn.row_factory = sqlite3.Row
-    row = conn.execute("SELECT * FROM corrections").fetchone()
-    assert row["app"] == "Code"
-    assert row["title"] == "main.py"
-    assert row["original_type"] == "programming"
-    assert row["corrected_type"] == "admin"
+    with closing(sqlite3.connect(cfg.db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM corrections").fetchone()
+        assert row["app"] == "Code"
+        assert row["title"] == "main.py"
+        assert row["original_type"] == "programming"
+        assert row["corrected_type"] == "admin"
 
 
 def test_correct_time_records_real_activity_range(tmp_path):
@@ -671,10 +898,10 @@ def test_correct_time_records_real_activity_range(tmp_path):
     assert result.exit_code == 0
     assert "1 correction" in result.output
 
-    conn = sqlite3.connect(cfg.db_path)
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute("SELECT * FROM corrections").fetchall()
-    assert len(rows) == 1
-    assert rows[0]["app"] == "Code"
-    assert rows[0]["original_type"] == "programming"
-    assert rows[0]["corrected_type"] == "admin"
+    with closing(sqlite3.connect(cfg.db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = conn.execute("SELECT * FROM corrections").fetchall()
+        assert len(rows) == 1
+        assert rows[0]["app"] == "Code"
+        assert rows[0]["original_type"] == "programming"
+        assert rows[0]["corrected_type"] == "admin"

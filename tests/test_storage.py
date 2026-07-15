@@ -1,19 +1,35 @@
 """Tests for SQLite storage layer."""
 
+import json
 import sqlite3
-from datetime import datetime, timedelta
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
 from aw_coach.daily_insights import DailyInsight
 from aw_coach.storage import Storage
-from aw_coach.task_models import TaskEvidence, TaskSession
+from aw_coach.task_models import TaskEvidence, TaskSession, stable_session_uid
+from aw_coach.time_utils import parse_stored_timestamp
+
+
+def test_session_uid_is_canonical_across_offsets():
+    utc_start = datetime(2026, 6, 23, 1, 0, tzinfo=timezone.utc)
+    shanghai_start = datetime.fromisoformat("2026-06-23T09:00:00+08:00")
+
+    assert stable_session_uid("task:1", utc_start) == stable_session_uid(
+        "task:1", shanghai_start
+    )
 
 
 @pytest.fixture
 def storage(tmp_path):
     db_path = tmp_path / "test.db"
-    return Storage(db_path)
+    value = Storage(db_path)
+    try:
+        yield value
+    finally:
+        value.close()
 
 
 class TestCostLog:
@@ -44,29 +60,6 @@ class TestCostLog:
         assert breakdown["generate_report"] == pytest.approx(0.02)
 
 
-class TestBatchQueue:
-    def test_enqueue_and_get_pending(self, storage):
-        storage.enqueue_batch_item("09:00", "09:15", "chrome", "HN", None, 0.50)
-        storage.enqueue_batch_item("09:15", "09:30", "unknown", "Win", None, 0.0)
-        pending = storage.get_pending_batch(limit=10)
-        assert len(pending) == 2
-        assert pending[0]["app"] == "chrome"
-
-    def test_get_pending_respects_limit(self, storage):
-        for i in range(20):
-            storage.enqueue_batch_item(f"{i}", f"{i+1}", "app", "t", None, 0.3)
-        pending = storage.get_pending_batch(limit=8)
-        assert len(pending) == 8
-
-    def test_mark_processed(self, storage):
-        storage.enqueue_batch_item("09:00", "09:15", "chrome", "HN", None, 0.50)
-        pending = storage.get_pending_batch(limit=10)
-        assert len(pending) == 1
-        storage.mark_batch_processed([pending[0]["id"]])
-        pending2 = storage.get_pending_batch(limit=10)
-        assert len(pending2) == 0
-
-
 class TestCorrections:
     def test_add_and_get_corrections(self, storage):
         storage.add_correction(
@@ -80,17 +73,43 @@ class TestCorrections:
         assert len(corrections) == 1
         assert corrections[0]["corrected_type"] == "entertainment"
 
+    def test_same_slice_correction_is_updated_not_duplicated(self, storage):
+        storage.add_correction("2026-05-30T09:00", "Code", "main.py", "unknown", "admin")
+        storage.add_correction(
+            "2026-05-30T09:00", "Code", "main.py", "unknown", "programming"
+        )
+
+        rows = storage._conn.execute(
+            "SELECT corrected_type, slice_key FROM corrections"
+        ).fetchall()
+
+        assert len(rows) == 1
+        assert rows[0]["corrected_type"] == "programming"
+        assert rows[0]["slice_key"]
+
     def test_correction_count_by_app(self, storage):
-        for _ in range(4):
-            storage.add_correction("2026-05-30T09:00", "myapp", "t", "unknown", "programming")
+        for minute in range(4):
+            storage.add_correction(
+                f"2026-05-30T09:0{minute}",
+                "myapp",
+                "t",
+                "unknown",
+                "programming",
+            )
         storage.add_correction("2026-05-30T10:00", "other", "t", "unknown", "writing")
         counts = storage.get_correction_counts()
         assert counts[("myapp", "programming")] == 4
         assert counts[("other", "writing")] == 1
 
     def test_rule_suggestion_stats_include_source_metadata(self, storage):
-        for _ in range(3):
-            storage.add_correction("2026-05-30T09:00", "myapp", "t", "unknown", "programming")
+        for minute in range(3):
+            storage.add_correction(
+                f"2026-05-30T09:0{minute}",
+                "myapp",
+                "t",
+                "unknown",
+                "programming",
+            )
 
         stats = storage.get_rule_suggestion_stats()
 
@@ -115,8 +134,8 @@ class TestStorageInit:
         storage = Storage(db_path)
         # Should not raise
         storage.record_cost("m", 0, 0, 0, "op")
-        storage.enqueue_batch_item("a", "b", "c", "d", None, 0.5)
         storage.add_correction("ts", "app", "t", "old", "new")
+        assert not storage._table_exists("batch_queue")
 
     def test_idempotent_migrate(self, tmp_path):
         db_path = tmp_path / "idem.db"
@@ -124,6 +143,263 @@ class TestStorageInit:
         s1.record_cost("m", 100, 50, 0.01, "op")
         s2 = Storage(db_path)  # Re-open, re-migrate
         assert s2.get_monthly_cost() == pytest.approx(0.01)
+
+    def test_v11_is_backed_up_migrated_and_privacy_cleaned(self, tmp_path):
+        db_path = tmp_path / "legacy-v11.db"
+        storage = Storage(db_path)
+        now = datetime.now().isoformat(timespec="seconds")
+        old = (datetime.now() - timedelta(days=60)).isoformat(timespec="seconds")
+        state_payload = json.dumps(
+            {
+                "state": {"screen_ocr_text": "secret", "likely_mode": "debugging"},
+                "screenshot": {"ocr_text": "secret screen", "diff_ratio": 0.5},
+            }
+        )
+        storage._conn.executescript("""
+            DROP TABLE screenshot_events;
+            CREATE TABLE screenshot_events (
+                id INTEGER PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                ocr_text TEXT,
+                vision_json TEXT NOT NULL DEFAULT '{}'
+            );
+            CREATE TABLE batch_queue (
+                id INTEGER PRIMARY KEY,
+                slice_start TEXT NOT NULL,
+                slice_end TEXT NOT NULL,
+                app TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT,
+                rule_confidence REAL NOT NULL,
+                processed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            DROP INDEX idx_corrections_slice_key;
+        """)
+        storage._conn.executemany(
+            "INSERT INTO corrections "
+            "(timestamp, app, title, original_type, corrected_type, slice_key) "
+            "VALUES (?, ?, ?, ?, ?, NULL)",
+            [
+                ("2026-06-01T09:00", "Code", "main.py", "unknown", "admin"),
+                (
+                    "2026-06-01T09:00",
+                    "Code",
+                    "main.py",
+                    "unknown",
+                    "programming",
+                ),
+            ],
+        )
+        storage._conn.executemany(
+            "INSERT INTO batch_queue "
+            "(slice_start, slice_end, app, title, rule_confidence, processed, created_at) "
+            "VALUES ('a', 'b', 'Code', 'main.py', 0.1, ?, ?)",
+            [(1, now), (0, old), (0, now)],
+        )
+        storage._conn.executemany(
+            "INSERT INTO state_snapshots (timestamp, state_json) VALUES (?, ?)",
+            [(old, state_payload), (now, state_payload)],
+        )
+        storage._conn.execute(
+            "INSERT INTO scheduler_state (key, value) VALUES ('semantic_state', ?)",
+            (state_payload,),
+        )
+        storage._conn.execute(
+            "INSERT INTO screenshot_events "
+            "(timestamp, ocr_text, vision_json) VALUES (?, 'secret', '{\"text\":\"secret\"}')",
+            (now,),
+        )
+        storage._conn.execute("PRAGMA user_version = 11")
+        storage._conn.commit()
+        storage.close()
+
+        migrated = Storage(db_path)
+
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 13
+        backups = list(tmp_path.glob("legacy-v11.db.bak-v11-*"))
+        assert len(backups) == 1
+        assert backups[0].stat().st_mode & 0o777 == 0o600
+        with closing(sqlite3.connect(backups[0])) as backup:
+            assert backup.execute("PRAGMA user_version").fetchone()[0] == 11
+            assert backup.execute("SELECT COUNT(*) FROM batch_queue").fetchone()[0] == 3
+
+        corrections = migrated._conn.execute(
+            "SELECT corrected_type, slice_key FROM corrections"
+        ).fetchall()
+        assert len(corrections) == 1
+        assert corrections[0]["corrected_type"] == "programming"
+        assert corrections[0]["slice_key"]
+        assert not migrated._table_exists("batch_queue")
+        snapshots = migrated.get_state_snapshots()
+        assert len(snapshots) == 1
+        assert "secret" not in snapshots[0]["state_json"]
+        assert "screen_ocr_text" not in snapshots[0]["state_json"]
+        semantic_state = migrated.get_scheduler_state("semantic_state")
+        assert semantic_state is not None and "secret" not in semantic_state
+        screenshot = migrated._conn.execute(
+            "SELECT ocr_text, vision_json FROM screenshot_events"
+        ).fetchone()
+        assert screenshot["ocr_text"] is None
+        assert screenshot["vision_json"] == "{}"
+        assert db_path.stat().st_mode & 0o777 == 0o600
+
+    def test_rejects_unknown_newer_schema_without_backup(self, tmp_path):
+        db_path = tmp_path / "future.db"
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("PRAGMA user_version = 14")
+
+        with pytest.raises(RuntimeError, match="newer than supported"):
+            Storage(db_path)
+
+        assert list(tmp_path.glob("future.db.bak-*")) == []
+
+    def test_existing_version_zero_database_is_backed_up(self, tmp_path):
+        db_path = tmp_path / "version-zero.db"
+        with closing(sqlite3.connect(db_path)) as conn:
+            conn.execute("CREATE TABLE user_marker (value TEXT)")
+            conn.execute("INSERT INTO user_marker VALUES ('keep-me')")
+            conn.commit()
+
+        storage = Storage(db_path)
+
+        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 13
+        backups = list(tmp_path.glob("version-zero.db.bak-v0-*"))
+        assert len(backups) == 1
+        with closing(sqlite3.connect(backups[0])) as backup:
+            assert backup.execute("SELECT value FROM user_marker").fetchone()[0] == "keep-me"
+
+    def test_v12_migration_rolls_back_as_one_transaction(self, tmp_path):
+        db_path = tmp_path / "atomic.db"
+        storage = Storage(db_path)
+        storage._conn.execute("PRAGMA user_version = 11")
+        storage._conn.commit()
+        storage.close()
+
+        class FailingStorage(Storage):
+            def _migrate_privacy_and_identity(self):
+                self._conn.execute(
+                    "ALTER TABLE task_sessions ADD COLUMN must_rollback TEXT"
+                )
+                raise RuntimeError("injected migration failure")
+
+        with pytest.raises(RuntimeError, match="injected migration failure"):
+            FailingStorage(db_path)
+
+        with closing(sqlite3.connect(db_path)) as conn:
+            assert conn.execute("PRAGMA user_version").fetchone()[0] == 11
+            columns = [row[1] for row in conn.execute("PRAGMA table_info(task_sessions)")]
+            assert "must_rollback" not in columns
+
+    def test_startup_maintenance_reapplies_retention_daily(self, tmp_path):
+        db_path = tmp_path / "maintenance.db"
+        storage = Storage(db_path)
+        old = (datetime.now() - timedelta(days=120)).isoformat(timespec="seconds")
+        storage._conn.execute(
+            "INSERT INTO delivery_log (timestamp, kind, channel, status) "
+            "VALUES (?, 'summary', 'notify', 'sent')",
+            (old,),
+        )
+        storage._conn.execute(
+            "INSERT INTO state_snapshots (timestamp, state_json) VALUES (?, '{}')",
+            (old,),
+        )
+        storage.set_scheduler_state("storage_maintenance_date", "2000-01-01")
+        storage.close()
+
+        maintained = Storage(db_path)
+
+        assert maintained.get_recent_delivery_logs() == []
+        assert maintained.get_state_snapshots() == []
+
+    def test_v13_repairs_tasks_expires_inbox_and_drops_batch_queue(self, tmp_path):
+        db_path = tmp_path / "legacy-v12.db"
+        storage = Storage(db_path)
+        session = TaskSession(
+            task_id="task:legacy",
+            label="Legacy task",
+            project=None,
+            intent="unknown",
+            started_at=datetime.now() - timedelta(hours=1),
+            ended_at=datetime.now(),
+            accumulated_sec=1200,
+            blockers=["fragmented", "distracted"],
+            outcome="blocked",
+        )
+        storage.upsert_task_session(session)
+        inbox_id = storage.add_inbox_item("task_confirm", 0.5)
+        old = (datetime.now() - timedelta(days=10)).astimezone().isoformat()
+        storage._conn.execute(
+            "UPDATE inbox SET timestamp = ?, expires_at = NULL WHERE id = ?",
+            (old, inbox_id),
+        )
+        storage._conn.executescript("""
+            CREATE TABLE batch_queue (
+                id INTEGER PRIMARY KEY,
+                slice_start TEXT NOT NULL,
+                slice_end TEXT NOT NULL,
+                app TEXT NOT NULL,
+                title TEXT NOT NULL,
+                url TEXT,
+                rule_confidence REAL NOT NULL,
+                processed INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            INSERT INTO batch_queue
+                (slice_start, slice_end, app, title, rule_confidence)
+                VALUES ('a', 'b', 'Code', 'main.py', 0.1);
+            PRAGMA user_version = 12;
+        """)
+        storage._conn.commit()
+        storage.close()
+
+        migrated = Storage(db_path)
+
+        row = migrated._conn.execute(
+            "SELECT blockers_json, outcome FROM task_sessions "
+            "WHERE task_id = 'task:legacy'"
+        ).fetchone()
+        assert json.loads(row["blockers_json"]) == []
+        assert row["outcome"] == "progressed"
+        assert migrated.get_inbox_item(inbox_id)["status"] == "expired"
+        assert not migrated._table_exists("batch_queue")
+        assert len(list(tmp_path.glob("legacy-v12.db.bak-v12-*"))) == 1
+
+
+class TestInboxLifecycle:
+    def test_accept_is_idempotent_and_conflicting_response_is_rejected(self, storage):
+        item_id = storage.add_inbox_item("task_confirm", 0.5)
+
+        assert storage.resolve_inbox_item(item_id, "accepted") == "updated"
+        assert storage.resolve_inbox_item(item_id, "accepted") == "unchanged"
+        assert storage.resolve_inbox_item(item_id, "dismissed") == "conflict"
+        assert storage.get_inbox_item(item_id)["status"] == "accepted"
+
+    def test_expiry_depends_on_signal_type(self, storage):
+        task_id = storage.add_inbox_item("task_confirm", 0.5)
+        summary_id = storage.add_inbox_item("summary", 0.5)
+        task = storage.get_inbox_item(task_id)
+        summary = storage.get_inbox_item(summary_id)
+
+        task_days = (
+            parse_stored_timestamp(task["expires_at"])
+            - parse_stored_timestamp(task["timestamp"])
+        ).days
+        summary_days = (
+            parse_stored_timestamp(summary["expires_at"])
+            - parse_stored_timestamp(summary["timestamp"])
+        ).days
+
+        assert task_days == 7
+        assert summary_days == 30
+
+    def test_expired_items_are_hidden_from_default_query(self, storage):
+        item_id = storage.add_inbox_item("stuck", 0.8)
+        future = datetime.now().astimezone() + timedelta(days=15)
+
+        assert storage.expire_inbox_items(future) == 1
+        assert storage.get_inbox_items() == []
+        assert storage.get_inbox_item(item_id)["status"] == "expired"
 
 
 class TestDeliveryLog:
@@ -154,6 +430,99 @@ class TestDeliveryLog:
         assert issue is not None
         assert issue["kind"] == "daily_report"
         assert issue["status"] == "suppressed"
+
+    def test_delivery_dedupe_key_returns_existing_row(self, storage):
+        first = storage.record_delivery(
+            "summary", "notify", "sent", dedupe_key="event:1:notify"
+        )
+        second = storage.record_delivery(
+            "summary", "notify", "sent", dedupe_key="event:1:notify"
+        )
+
+        assert second == first
+        assert len(storage.get_recent_delivery_logs()) == 1
+
+
+class TestScreenshotEventsStorage:
+    def test_save_and_read_screenshot_events_for_day(self, storage):
+        storage.save_screenshot_event(
+            timestamp="2026-07-05T09:58:00+08:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.82,
+            trigger_reason="unknown_15min",
+            diff_ratio=0.42,
+            content_type="scrolling",
+            brightness=0.55,
+            ocr_text="Traceback failed assertion",
+            vision_json={
+                "activity": "editing tests",
+                "category": "开发",
+                "summary": "用户正在编辑测试文件",
+                "confidence": 0.86,
+            },
+            vision_status="ok",
+            state_snapshot_id=None,
+        )
+        storage.save_screenshot_event(
+            timestamp="2026-07-06T09:58:00+08:00",
+            app="Chrome",
+            title="docs",
+            activity_type="research",
+            confidence=0.7,
+            trigger_reason="same_title_30min",
+            diff_ratio=0.01,
+            content_type="static",
+            brightness=0.8,
+            ocr_text=None,
+            vision_status="no_key",
+            state_snapshot_id=None,
+        )
+
+        rows = storage.get_screenshot_events("2026-07-05")
+
+        assert len(rows) == 1
+        assert rows[0]["app"] == "Code"
+        assert rows[0]["title"] == "main.py"
+        assert rows[0]["activity_type"] == "programming"
+        assert rows[0]["confidence"] == pytest.approx(0.82)
+        assert rows[0]["trigger_reason"] == "unknown_15min"
+        assert rows[0]["diff_ratio"] == pytest.approx(0.42)
+        assert rows[0]["content_type"] == "scrolling"
+        assert rows[0]["brightness"] == pytest.approx(0.55)
+        assert rows[0]["ocr_text"] == "Traceback failed assertion"
+        assert rows[0]["vision_status"] == "ok"
+        assert rows[0]["vision"]["summary"] == "用户正在编辑测试文件"
+        assert "raw_image_path" not in rows[0]
+
+    def test_update_vision_result_and_persisted_rate_count(self, storage):
+        event_id = storage.save_screenshot_event(
+            timestamp="2026-07-05T09:58:00+08:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.82,
+            trigger_reason="periodic_10min",
+            diff_ratio=0.2,
+            content_type="scrolling",
+            brightness=0.55,
+            ocr_text=None,
+            vision_status="pending",
+            state_snapshot_id=None,
+        )
+
+        assert storage.count_screenshot_events_since(
+            "2026-07-05T09:00:00+08:00"
+        ) == 1
+        assert storage.update_screenshot_event_vision(
+            event_id,
+            {"summary": "implemented", "confidence": 0.9},
+            "ok",
+        )
+        row = storage.get_screenshot_events("2026-07-05")[0]
+        assert row["vision_status"] == "ok"
+        assert row["vision"]["summary"] == "implemented"
 
 
 class TestTaskSessionLedger:
@@ -240,6 +609,206 @@ class TestTaskSessionLedger:
         assert row["session_uid"]
         assert row["evidence"] == []
         assert row["source"] == {}
+
+    def test_v11_duplicate_sessions_are_collapsed_without_double_counting(
+        self, tmp_path
+    ):
+        db_path = tmp_path / "duplicate-sessions.db"
+        storage = Storage(db_path)
+        storage._conn.execute("DROP INDEX idx_task_sessions_uid")
+        params = (
+            "task:1",
+            "Task",
+            "project",
+            "implement",
+            "2026-06-23T09:00:00+08:00",
+            "2026-06-23T09:10:00+08:00",
+            "progressed",
+        )
+        storage._conn.executemany(
+            "INSERT INTO task_sessions "
+            "(session_uid, task_id, label, project, intent, started_at, ended_at, "
+            "accumulated_sec, outcome, evidence_json, source_json, local_date, "
+            "last_observed_at, version) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 1)",
+            [
+                (
+                    "replay-a",
+                    *params[:6],
+                    300,
+                    params[6],
+                    '[{"source":"git","value":"a","confidence":0.5}]',
+                    '{"first":true}',
+                    params[5],
+                ),
+                (
+                    "replay-b",
+                    *params[:6],
+                    600,
+                    params[6],
+                    '[{"source":"git","value":"b","confidence":0.8}]',
+                    '{"second":true}',
+                    params[5],
+                ),
+            ],
+        )
+        storage._conn.execute("PRAGMA user_version = 11")
+        storage._conn.commit()
+        storage.close()
+
+        migrated = Storage(db_path)
+        rows = migrated.get_task_timeline("2026-06-23")
+
+        assert len(rows) == 1
+        assert rows[0]["accumulated_sec"] == 600
+        assert {item["value"] for item in rows[0]["evidence"]} == {"a", "b"}
+        assert rows[0]["source"]["migration_deduplicated"] is True
+
+    def test_v11_cross_midnight_session_is_split_with_seconds_preserved(
+        self, tmp_path
+    ):
+        db_path = tmp_path / "midnight.db"
+        storage = Storage(db_path)
+        storage._conn.execute(
+            "INSERT INTO task_sessions "
+            "(session_uid, task_id, label, project, intent, started_at, ended_at, "
+            "accumulated_sec, outcome, local_date, last_observed_at, version) "
+            "VALUES ('legacy-midnight', 'task:1', 'Task', 'project', 'implement', "
+            "'2026-06-23T23:50:00', '2026-06-24T00:10:00', 1200, "
+            "'progressed', '', '2026-06-24T00:10:00', 1)"
+        )
+        storage._conn.execute("PRAGMA user_version = 11")
+        storage._conn.commit()
+        storage.close()
+
+        migrated = Storage(db_path)
+        first = migrated.get_task_timeline("2026-06-23")
+        second = migrated.get_task_timeline("2026-06-24")
+
+        assert len(first) == len(second) == 1
+        assert first[0]["ended_at"] == "2026-06-24T00:00:00"
+        assert second[0]["started_at"] == "2026-06-24T00:00:00"
+        assert first[0]["accumulated_sec"] + second[0]["accumulated_sec"] == 1200
+        assert first[0]["source"]["migration_approx"] is True
+        assert migrated.get_task_daily_summary("2026-06-23")[0]["total_sec"] == 600
+        assert migrated.get_task_daily_summary("2026-06-24")[0]["total_sec"] == 600
+
+    def test_v11_preserves_existing_local_date_and_external_slice_keys(self, tmp_path):
+        db_path = tmp_path / "preserve-identities.db"
+        storage = Storage(db_path)
+        storage._conn.execute("DROP INDEX idx_corrections_slice_key")
+        storage._conn.execute(
+            "INSERT INTO task_sessions "
+            "(session_uid, task_id, label, intent, started_at, accumulated_sec, "
+            "outcome, local_date, last_observed_at, version) "
+            "VALUES ('external-session', 'task:1', 'Task', 'implement', "
+            "'2026-06-23T09:00:00', 300, 'progressed', '2026-06-22', "
+            "'2026-06-23T09:05:00', 2)"
+        )
+        storage._conn.executemany(
+            "INSERT INTO corrections "
+            "(timestamp, app, title, original_type, corrected_type, slice_key) "
+            "VALUES ('2026-06-23T09:00:00', 'Code', 'main.py', 'unknown', "
+            "'programming', ?)",
+            [("external-a",), ("external-b",)],
+        )
+        storage._conn.execute("PRAGMA user_version = 11")
+        storage._conn.commit()
+        storage.close()
+
+        migrated = Storage(db_path)
+
+        assert len(migrated.get_task_timeline("2026-06-22")) == 1
+        keys = {
+            row["slice_key"]
+            for row in migrated._conn.execute("SELECT slice_key FROM corrections")
+        }
+        assert keys == {"external-a", "external-b"}
+
+    def test_summary_groups_task_id_and_uses_latest_label(self, storage):
+        first = TaskSession(
+            task_id="task:1",
+            label="Old label",
+            project=None,
+            intent="implement",
+            started_at=datetime(2026, 6, 23, 9, 0),
+            ended_at=datetime(2026, 6, 23, 9, 5),
+            accumulated_sec=300,
+            outcome="progressed",
+        )
+        second = TaskSession(
+            task_id="task:1",
+            label="Confirmed label",
+            project=None,
+            intent="implement",
+            started_at=datetime(2026, 6, 23, 10, 0),
+            ended_at=datetime(2026, 6, 23, 10, 10),
+            accumulated_sec=600,
+            outcome="progressed",
+        )
+        storage.upsert_task_session(first)
+        storage.upsert_task_session(second)
+
+        storage.rebuild_task_daily_summary("2026-06-23")
+
+        assert storage.get_task_daily_summary("2026-06-23") == [
+            {"task_id": "task:1", "label": "Confirmed label", "total_sec": 900.0}
+        ]
+
+    def test_summary_rebuild_rolls_back_on_insert_failure(self, storage):
+        storage.upsert_task_session(
+            TaskSession(
+                task_id="task:1",
+                label="Task",
+                project=None,
+                intent="implement",
+                started_at=datetime(2026, 6, 23, 9, 0),
+                accumulated_sec=300,
+            )
+        )
+        storage.upsert_task_daily_summary("2026-06-23", "old", "Old", 10)
+        storage._conn.execute(
+            "CREATE TRIGGER fail_summary BEFORE INSERT ON task_daily_summary "
+            "BEGIN SELECT RAISE(ABORT, 'injected'); END"
+        )
+
+        with pytest.raises(sqlite3.IntegrityError, match="injected"):
+            storage.rebuild_task_daily_summary("2026-06-23")
+
+        assert storage._conn.in_transaction is False
+        assert storage.get_task_daily_summary("2026-06-23") == [
+            {"task_id": "old", "label": "Old", "total_sec": 10.0}
+        ]
+
+    def test_contradictory_terminal_rows_are_not_active(self, storage):
+        storage.save_task_session(
+            "task:done",
+            "Done",
+            None,
+            "implement",
+            "2026-06-23T09:00:00",
+            None,
+            300,
+            [],
+            [],
+            "progressed",
+            0.8,
+        )
+        storage.save_task_session(
+            "task:ended",
+            "Ended",
+            None,
+            "implement",
+            "2026-06-23T10:00:00",
+            "2026-06-23T10:05:00",
+            300,
+            [],
+            [],
+            "in_progress",
+            0.8,
+        )
+
+        assert storage.get_active_task_session() is None
 
 
 class TestDailyInsightsStorage:

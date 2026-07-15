@@ -11,7 +11,7 @@ from aw_coach.collector import ActivitySlice
 from aw_coach.config import AnalysisConfig
 from aw_coach.rules.engine import RuleResult
 
-ANALYSIS_SCHEMA_VERSION = 4
+ANALYSIS_SCHEMA_VERSION = 5
 DEEP_WORK_TYPES = {"programming", "writing", "design", "research", "terminal"}
 CORE_DEEP_WORK_TYPES = {"programming", "writing", "design", "terminal"}
 SUPPORT_DEEP_WORK_TYPES = {"ai_assisted"}
@@ -45,6 +45,13 @@ class AnalysisResult:
     task_switch_count: int = 0
     task_breakdown: Dict[str, float] = field(default_factory=dict)
     task_deep_work_breakdown: Dict[str, float] = field(default_factory=dict)
+    continuous_focus_hours: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        if self.continuous_focus_hours is None:
+            self.continuous_focus_hours = self.deep_work_hours
+        else:
+            self.deep_work_hours = self.continuous_focus_hours
 
 
 class PatternAnalyzer:
@@ -59,6 +66,10 @@ class PatternAnalyzer:
         self.restrict_to_work_schedule = config.restrict_to_work_schedule
 
     def analyze(self, slices: List[ActivitySlice], rules: List[RuleResult]) -> AnalysisResult:
+        if len(slices) != len(rules):
+            raise ValueError(
+                f"slices/rules length mismatch: {len(slices)} != {len(rules)}"
+            )
         if not slices:
             return AnalysisResult(
                 total_hours=0.0,
@@ -96,6 +107,7 @@ class PatternAnalyzer:
             task_switch_count=task_switches,
             task_breakdown=task_breakdown,
             task_deep_work_breakdown=task_deep,
+            continuous_focus_hours=deep_work,
         )
 
     @staticmethod
@@ -226,6 +238,7 @@ class PatternAnalyzer:
         current_task_key: Optional[str] = None
         current_task_label: Optional[str] = None
         penetration_sec = 0.0  # Time in tolerated non-deep-work gaps
+        afk_gap_sec = 0.0
         low_conf_research_sec = 0.0
         task_deep_seconds: Dict[str, float] = defaultdict(float)
 
@@ -247,20 +260,28 @@ class PatternAnalyzer:
         def align_task(segment: ActivitySlice) -> None:
             nonlocal current_task_key, current_task_label
             key = self._task_key(segment)
-            if key and current_task_key and key != current_task_key:
+            if current_streak_sec > 0 and key != current_task_key:
                 flush_streak()
-            if key and current_task_key is None:
+            if current_streak_sec == 0:
                 current_task_key = key
-                current_task_label = self._task_label(segment)
+                current_task_label = self._task_label(segment) if key else None
 
-        for s, r in zip(slices, rules):
-            if getattr(r, "skip_analysis", False):
+        previous_end: Optional[datetime] = None
+        ordered = sorted(zip(slices, rules), key=lambda item: item[0].start)
+        for s, r in ordered:
+            if previous_end is not None and s.start > previous_end:
+                flush_streak()
+            previous_end = max(previous_end, s.end) if previous_end is not None else s.end
+
+            if s.is_afk:
+                afk_gap_sec += max(0.0, s.duration)
+                if afk_gap_sec <= AFK_GAP_TOLERANCE:
+                    continue  # Short break, streak continues
                 flush_streak()
                 continue
 
-            if s.is_afk:
-                if s.duration <= AFK_GAP_TOLERANCE:
-                    continue  # Short break, streak continues
+            afk_gap_sec = 0.0
+            if getattr(r, "skip_analysis", False):
                 flush_streak()
                 continue
 
@@ -276,7 +297,6 @@ class PatternAnalyzer:
                     align_task(segment)
                     current_streak_sec += segment.duration
                     current_core_sec += segment.duration
-                    penetration_sec = 0.0
                     low_conf_research_sec = 0.0
                     continue
 
@@ -289,13 +309,17 @@ class PatternAnalyzer:
                 ):
                     align_task(segment)
                     current_streak_sec += segment.duration
-                    penetration_sec = 0.0
                     if activity_type == "research" and not self._is_deep_research(segment, r):
                         low_conf_research_sec += segment.duration
                     continue
 
                 # Tolerate brief unknown gaps without breaking a real work chain.
-                if activity_type == "unknown" and penetration_sec < PENETRATION_TOLERANCE:
+                remaining_penetration = PENETRATION_TOLERANCE - penetration_sec
+                if (
+                    activity_type == "unknown"
+                    and remaining_penetration > 0
+                    and segment.duration <= remaining_penetration
+                ):
                     penetration_sec += segment.duration
                     continue
 
@@ -370,7 +394,8 @@ class PatternAnalyzer:
 
     @classmethod
     def _has_task_data(cls, slices: List[ActivitySlice]) -> bool:
-        return any(cls._task_key(s) for s in slices)
+        active = [s for s in slices if not s.is_afk and s.duration > 0]
+        return bool(active) and all(cls._task_key(s) for s in active)
 
     @staticmethod
     def _activity_cluster(activity_type: str) -> str:
@@ -385,30 +410,52 @@ class PatternAnalyzer:
 
         # Build sustained segments: merge consecutive same-type entries
         DEBOUNCE_THRESHOLD = 30  # seconds - segments shorter than this are noise
-        segments: List[Tuple[str, float]] = []  # (activity_type, total_duration)
+        segments: List[Tuple[int, str, float]] = []
+        chain = -1
+        previous_end: Optional[datetime] = None
 
-        for s, r in zip(slices, rules):
+        for s, r in sorted(zip(slices, rules), key=lambda item: item[0].start):
             activity_type = self._activity_type(s, r)
-            for segment in self._analysis_segments(s, r):
-                if segments and segments[-1][0] == activity_type:
+            analysis_segments = self._analysis_segments(s, r)
+            if not analysis_segments:
+                previous_end = None
+                continue
+            for segment in analysis_segments:
+                if previous_end is None or segment.start > previous_end:
+                    chain += 1
+                if (
+                    segments
+                    and segments[-1][0] == chain
+                    and segments[-1][1] == activity_type
+                ):
                     segments[-1] = (
+                        chain,
                         activity_type,
-                        segments[-1][1] + segment.duration,
+                        segments[-1][2] + segment.duration,
                     )
                 else:
-                    segments.append((activity_type, segment.duration))
+                    segments.append((chain, activity_type, segment.duration))
+                previous_end = (
+                    max(previous_end, segment.end)
+                    if previous_end is not None
+                    else segment.end
+                )
 
         # Filter noise, map to work clusters, count cluster transitions only
-        filtered: List[str] = []
-        for activity_type, duration in segments:
+        filtered: List[Tuple[int, str]] = []
+        for chain_id, activity_type, duration in segments:
             if duration < DEBOUNCE_THRESHOLD:
                 continue
             cluster = self._activity_cluster(activity_type)
-            if filtered and filtered[-1] == cluster:
+            if filtered and filtered[-1] == (chain_id, cluster):
                 continue
-            filtered.append(cluster)
+            filtered.append((chain_id, cluster))
 
-        return max(0, len(filtered) - 1)
+        return sum(
+            1
+            for previous, current in zip(filtered, filtered[1:])
+            if previous[0] == current[0] and previous[1] != current[1]
+        )
 
     def _count_task_switches(
         self, slices: List[ActivitySlice], rules: List[RuleResult]
@@ -417,25 +464,44 @@ class PatternAnalyzer:
             return 0
 
         DEBOUNCE_THRESHOLD = 30
-        segments: List[Tuple[str, float]] = []
-        for s, r in zip(slices, rules):
+        segments: List[Tuple[int, str, float]] = []
+        chain = -1
+        previous_end: Optional[datetime] = None
+        for s, r in sorted(zip(slices, rules), key=lambda item: item[0].start):
             key = self._task_key(s)
-            if not key:
+            analysis_segments = self._analysis_segments(s, r)
+            if not key or not analysis_segments:
+                previous_end = None
                 continue
-            for segment in self._analysis_segments(s, r):
-                if segments and segments[-1][0] == key:
-                    segments[-1] = (key, segments[-1][1] + segment.duration)
+            for segment in analysis_segments:
+                if previous_end is None or segment.start > previous_end:
+                    chain += 1
+                if (
+                    segments
+                    and segments[-1][0] == chain
+                    and segments[-1][1] == key
+                ):
+                    segments[-1] = (chain, key, segments[-1][2] + segment.duration)
                 else:
-                    segments.append((key, segment.duration))
+                    segments.append((chain, key, segment.duration))
+                previous_end = (
+                    max(previous_end, segment.end)
+                    if previous_end is not None
+                    else segment.end
+                )
 
-        filtered: List[str] = []
-        for key, duration in segments:
+        filtered: List[Tuple[int, str]] = []
+        for chain_id, key, duration in segments:
             if duration < DEBOUNCE_THRESHOLD:
                 continue
-            if filtered and filtered[-1] == key:
+            if filtered and filtered[-1] == (chain_id, key):
                 continue
-            filtered.append(key)
-        return max(0, len(filtered) - 1)
+            filtered.append((chain_id, key))
+        return sum(
+            1
+            for previous, current in zip(filtered, filtered[1:])
+            if previous[0] == current[0] and previous[1] != current[1]
+        )
 
     def _activity_breakdown(
         self, slices: List[ActivitySlice], rules: List[RuleResult]
@@ -579,49 +645,72 @@ class PatternAnalyzer:
         if len(slices) < 6:
             return []
 
-        if rules is None:
-            apps = [
-                segment.primary_app
-                for s in slices
-                if not s.is_afk
-                for segment in self._clip_to_work_schedule(s)
-            ]
-        else:
-            apps = [
-                s.primary_app
-                for s, r in zip(slices, rules)
-                if self._include_in_analysis(s, r)
-            ]
-        if len(apps) < 6:
-            return []
-
         loops = []
-        i = 0
-        while i < len(apps) - 5:
-            a, b = apps[i], apps[i + 1]
-            if a == b:
-                i += 1
+        chains: List[List[str]] = []
+        current: List[str] = []
+        previous_end: Optional[datetime] = None
+        pairs: List[Tuple[ActivitySlice, Optional[RuleResult]]] = (
+            sorted(zip(slices, rules), key=lambda item: item[0].start)
+            if rules is not None
+            else [(s, None) for s in sorted(slices, key=lambda item: item.start)]
+        )
+        for s, r in pairs:
+            segments = (
+                self._analysis_segments(s, r)
+                if r is not None
+                else ([] if s.is_afk else self._clip_to_work_schedule(s))
+            )
+            if not segments:
+                if current:
+                    chains.append(current)
+                    current = []
+                previous_end = None
                 continue
+            for segment in segments:
+                if previous_end is None or segment.start > previous_end:
+                    if current:
+                        chains.append(current)
+                    current = []
+                current.append(segment.primary_app)
+                previous_end = (
+                    max(previous_end, segment.end)
+                    if previous_end is not None
+                    else segment.end
+                )
+        if current:
+            chains.append(current)
 
-            alternations = 0
-            j = i
-            while j < len(apps):
-                expected_a = a if (j - i) % 2 == 0 else b
-                if apps[j] == expected_a:
-                    if (j - i) % 2 == 1:
-                        alternations += 1
-                    j += 1
+        offset = 0
+        for apps in chains:
+            i = 0
+            while i < len(apps) - 5:
+                a, b = apps[i], apps[i + 1]
+                if a == b:
+                    i += 1
+                    continue
+
+                alternations = 0
+                j = i
+                while j < len(apps):
+                    expected_a = a if (j - i) % 2 == 0 else b
+                    if apps[j] == expected_a:
+                        if (j - i) % 2 == 1:
+                            alternations += 1
+                        j += 1
+                    else:
+                        break
+
+                if alternations >= 3:
+                    loops.append(
+                        {
+                            "apps": [a, b],
+                            "alternations": alternations,
+                            "start_index": offset + i,
+                        }
+                    )
+                    i = j
                 else:
-                    break
-
-            if alternations >= 3:
-                loops.append({
-                    "apps": [a, b],
-                    "alternations": alternations,
-                    "start_index": i,
-                })
-                i = j
-            else:
-                i += 1
+                    i += 1
+            offset += len(apps)
 
         return loops

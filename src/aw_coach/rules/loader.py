@@ -28,6 +28,7 @@ class AppRule:
     skip_screenshot: bool = False
     skip_analysis: bool = False
     weight: Optional[float] = None
+    priority: int = 0
 
 
 def _parse_sub_rules(raw_subs: list) -> List[SubRule]:
@@ -43,7 +44,7 @@ def _parse_sub_rules(raw_subs: list) -> List[SubRule]:
     return result
 
 
-def load_rules_from_file(path: Path) -> List[AppRule]:
+def load_rules_from_file(path: Path, default_priority: int = 0) -> List[AppRule]:
     with open(path, "r", encoding="utf-8") as f:
         data = yaml.safe_load(f)
 
@@ -61,6 +62,7 @@ def load_rules_from_file(path: Path) -> List[AppRule]:
             skip_screenshot=raw.get("skip_screenshot", False),
             skip_analysis=raw.get("skip_analysis", False),
             weight=raw.get("weight"),
+            priority=int(raw.get("priority", default_priority)),
         )
         rules.append(rule)
 
@@ -69,12 +71,16 @@ def load_rules_from_file(path: Path) -> List[AppRule]:
 
 def load_rules_from_dirs(directories: List[Path]) -> List[AppRule]:
     all_rules: List[AppRule] = []
-    for directory in directories:
+    for directory_index, directory in enumerate(directories):
         if directory.exists():
             for path in sorted(directory.glob("*.yml")):
-                all_rules.extend(load_rules_from_file(path))
+                all_rules.extend(
+                    load_rules_from_file(path, default_priority=directory_index * 100)
+                )
             for path in sorted(directory.glob("*.yaml")):
-                all_rules.extend(load_rules_from_file(path))
+                all_rules.extend(
+                    load_rules_from_file(path, default_priority=directory_index * 100)
+                )
     return _merge_rules(all_rules)
 
 
@@ -92,24 +98,52 @@ def load_rules_from_dir(directory: Path) -> List[AppRule]:
 
 
 def _merge_rules(rules: List[AppRule]) -> List[AppRule]:
-    """Merge rules that share the same match_apps entries (combine sub_rules)."""
-    seen: dict = {}  # app_name_lower -> AppRule index in result
+    """Merge overlapping aliases while preserving explicit user precedence."""
     result: List[AppRule] = []
 
     for rule in rules:
-        merged = False
-        for app_name in rule.match_apps:
-            key = app_name.lower()
-            if key in seen:
-                existing = result[seen[key]]
-                existing.sub_rules.extend(rule.sub_rules)
-                merged = True
-                break
-
-        if not merged:
-            idx = len(result)
+        aliases = {name.lower() for name in rule.match_apps}
+        matching_indices = [
+            index
+            for index, existing in enumerate(result)
+            if aliases.intersection(name.lower() for name in existing.match_apps)
+        ]
+        if not matching_indices:
             result.append(rule)
-            for app_name in rule.match_apps:
-                seen[app_name.lower()] = idx
+            continue
+
+        candidates = [result[index] for index in matching_indices] + [rule]
+        winner = max(candidates, key=lambda item: item.priority)
+        match_apps: List[str] = []
+        seen_apps: set[str] = set()
+        for candidate in candidates:
+            for app_name in candidate.match_apps:
+                if app_name.lower() not in seen_apps:
+                    match_apps.append(app_name)
+                    seen_apps.add(app_name.lower())
+        ordered_candidates = sorted(
+            enumerate(candidates),
+            key=lambda item: (-item[1].priority, item[0]),
+        )
+        sub_rules = [
+            sub_rule
+            for _, candidate in ordered_candidates
+            for sub_rule in candidate.sub_rules
+        ]
+        merged = AppRule(
+            name=winner.name,
+            match_apps=match_apps,
+            default_type=winner.default_type,
+            confidence=winner.confidence,
+            sub_rules=sub_rules,
+            skip_screenshot=winner.skip_screenshot,
+            skip_analysis=winner.skip_analysis,
+            weight=winner.weight,
+            priority=winner.priority,
+        )
+        first = matching_indices[0]
+        result[first] = merged
+        for index in reversed(matching_indices[1:]):
+            result.pop(index)
 
     return result

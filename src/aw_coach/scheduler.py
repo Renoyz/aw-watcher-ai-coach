@@ -2,33 +2,81 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import signal
 import time
-from collections import Counter
-from concurrent.futures import ThreadPoolExecutor, TimeoutError
-from datetime import date, datetime, timedelta
-from typing import TYPE_CHECKING, Dict, List, Optional
+from collections import Counter, OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
+from copy import deepcopy
+from datetime import date, datetime, timedelta, timezone
+from functools import partial
+from threading import Event, Lock
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Callable,
+    Dict,
+    List,
+    Optional,
+    Protocol,
+    TypedDict,
+    cast,
+)
 
 from aw_coach.analyzer import ANALYSIS_SCHEMA_VERSION, PatternAnalyzer
-from aw_coach.background_summary import generate_background_summary
+from aw_coach.background_summary import build_period_diagnostic, generate_background_summary
 from aw_coach.classifier import create_classifier
 from aw_coach.collector import DataCollector, _local_to_utc
-from aw_coach.config import Config, load_config
+from aw_coach.config import DEFAULT_CONFIG_PATH, Config, load_config
 from aw_coach.notification_gate import NotificationGate
 from aw_coach.notify import send_notification
 from aw_coach.policy import ActionDecision, PolicyEngine
 from aw_coach.report import ReportGenerator, generate_html_dashboard
-from aw_coach.state import CoachAgentStateMachine
+from aw_coach.state import AgentState, CoachAgentStateMachine
 
 logger = logging.getLogger(__name__)
 TASK_TRACKER_STATE_KEY = "task_tracker"
+NOTIFICATION_GATE_STATE_KEY = "notification_gate"
 
 if TYPE_CHECKING:
+    from PIL import Image
+
+    from aw_coach.chain_analyzer import ChainAnalyzer
     from aw_coach.context_stack import ContextStack
+    from aw_coach.enriched_state import EnrichedStateAssembler
     from aw_coach.screenshot import ScreenshotTrigger
     from aw_coach.storage import Storage
+    from aw_coach.task_fusion import TaskFusionEngine
+    from aw_coach.task_signals import TaskSignalExtractor
+    from aw_coach.task_tracker import TaskSessionTracker
+
+
+class _PendingSummaryDelivery(TypedDict):
+    kind: str
+    title: str
+    fallback_body: str
+    now: datetime
+    detail_url: Optional[str]
+    silent: bool
+    prefer_notify: Optional[bool]
+    submitted_at: datetime
+    timeout_seconds: int
+    on_success: Optional[Callable[[], None]]
+    on_result: Optional[Callable[[str, bool], None]]
+
+
+class _PendingHourlyAnalysis(TypedDict):
+    future: Future[List[Any]]
+    slices: List[Any]
+    hour_start: datetime
+    hour_end: datetime
+    submitted_at: datetime
+
+
+class _HasTotalSeconds(Protocol):
+    def total_seconds(self) -> float: ...
 
 
 class CoachScheduler:
@@ -45,12 +93,13 @@ class CoachScheduler:
         self.reporter = ReportGenerator(config)
         self._collector: Optional[DataCollector] = None
         self._running = False
+        self._stop_event = Event()
         self._bucket_created = False
         self._storage: Optional["Storage"] = None
 
         # Phase 1: semantic enrichment (lazy init)
-        self._enricher = None
-        self._chain_analyzer = None
+        self._enricher: Optional["EnrichedStateAssembler"] = None
+        self._chain_analyzer: Optional["ChainAnalyzer"] = None
         self._semantic_state_json: Optional[str] = None
 
         # Context Stack (Phase 1+): track primary context across interrupts
@@ -58,14 +107,30 @@ class CoachScheduler:
 
         # Screenshot analysis (lightweight visual signal)
         self._screenshot_trigger: Optional["ScreenshotTrigger"] = None
-        self._last_screenshot_image = None
+        self._last_screenshot_image: Optional["Image.Image"] = None
+        self._vision_client: Optional[Any] = None
+        self._screenshot_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="aw-coach-vision"
+        )
+        self._screenshot_future: Optional[Future[Any]] = None
 
         # Change-only snapshot tracking
         self._last_snapshot_payload: Optional[Dict] = None
+        self._snapshot_candidate: Optional[tuple] = None
+        self._snapshot_candidate_count = 0
+
+        # Classification results contain window titles and URLs, so the cache is
+        # deliberately bounded and process-local instead of persisted.
+        self._classification_cache: OrderedDict[tuple, Any] = OrderedDict()
+        self._classification_cache_lock = Lock()
+        self._classification_cache_max = 4096
+        self._last_classification_diagnostics: Dict[str, Any] = {}
+        self._component_error_state: Dict[str, Dict[str, Any]] = {}
 
         # Phase 2: policy engine for event-driven actions
         self._policy_engine: Optional["PolicyEngine"] = None
         self._notification_gate = NotificationGate.from_config(config)
+        self._notification_gate_restored = False
 
         # Phase 3: agent state machine
         self._state_machine: Optional["CoachAgentStateMachine"] = None
@@ -74,12 +139,14 @@ class CoachScheduler:
         self._rule_engine = None
 
         # Task perception
-        self._task_signal_extractor = None
-        self._task_fusion = None
-        self._task_tracker = None
+        self._task_signal_extractor: Optional["TaskSignalExtractor"] = None
+        self._task_fusion: Optional["TaskFusionEngine"] = None
+        self._task_tracker: Optional["TaskSessionTracker"] = None
         self._task_confirm_candidates: Dict[str, datetime] = {}
         self._task_confirm_count_date: Optional[date] = None
         self._task_confirm_count = 0
+        self._tasks_config_mtime = self._config_file_mtime()
+        self._skip_task_tracker_restore_once = False
         self._context_bucket_created = False
         self._last_context_capture: Optional[datetime] = None
 
@@ -87,30 +154,206 @@ class CoachScheduler:
         self._summary_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="aw-coach-summary"
         )
-        self._summary_future = None
+        self._summary_future: Optional[Future[Optional[str]]] = None
+        self._pending_summary_delivery: Optional[_PendingSummaryDelivery] = None
+        self._hourly_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="aw-coach-classify"
+        )
+        self._pending_hourly_analysis: Optional[_PendingHourlyAnalysis] = None
         self._last_morning_brief_date: Optional[date] = None
         self._semantic_payload: Optional[Dict] = None
         from aw_coach.cron_runner import CronRunner
 
         self._cron_runner = CronRunner.from_config(config.cron_jobs)
+        self._cron_state_restored = False
 
     @property
-    def storage(self):
+    def storage(self) -> "Storage":
         if self._storage is None:
             from aw_coach.storage import Storage
 
             self._storage = Storage(self.config.db_path)
         return self._storage
 
-    def _classify_slices(self, slices, *, allow_llm: bool = True):
-        """Classify slices using either RuleEngine or HybridBackend."""
-        if not allow_llm:
-            engine = self._get_rule_engine()
-            return [
-                engine.classify(s.primary_app, s.primary_title, s.web_url)
-                for s in slices
-            ]
-        return self.classifier.batch_classify(slices)
+    @staticmethod
+    def _classification_key(slice_) -> tuple:
+        return (
+            str(slice_.primary_app).strip().casefold(),
+            str(slice_.primary_title).strip(),
+            str(slice_.web_url or "").strip(),
+            bool(getattr(slice_, "is_afk", False)),
+        )
+
+    @staticmethod
+    def _cacheable_classification(result: Any, slice_) -> bool:
+        method = str(getattr(result, "method", ""))
+        confidence = float(getattr(result, "confidence", 0.0) or 0.0)
+        return (
+            not method.startswith("rule")
+            or confidence >= 0.85
+            or bool(getattr(result, "skip_analysis", False))
+            or bool(getattr(result, "skip_screenshot", False))
+            or getattr(result, "activity_type", None) == "sensitive"
+            or bool(getattr(slice_, "is_afk", False))
+        )
+
+    def _cache_get(self, key: tuple) -> Optional[Any]:
+        if not hasattr(self, "_classification_cache_lock"):
+            self._classification_cache_lock = Lock()
+            self._classification_cache = OrderedDict()
+            self._classification_cache_max = 4096
+            self._last_classification_diagnostics = {}
+        with self._classification_cache_lock:
+            result = self._classification_cache.get(key)
+            if result is None:
+                return None
+            self._classification_cache.move_to_end(key)
+            return deepcopy(result)
+
+    def _cache_put(self, key: tuple, result: Any) -> None:
+        if not hasattr(self, "_classification_cache_lock"):
+            self._classification_cache_lock = Lock()
+            self._classification_cache = OrderedDict()
+            self._classification_cache_max = 4096
+            self._last_classification_diagnostics = {}
+        with self._classification_cache_lock:
+            self._classification_cache[key] = deepcopy(result)
+            self._classification_cache.move_to_end(key)
+            while len(self._classification_cache) > self._classification_cache_max:
+                self._classification_cache.popitem(last=False)
+
+    def _classify_slices(
+        self,
+        slices,
+        *,
+        allow_llm: bool = True,
+        remote_limit: Optional[int] = None,
+    ):
+        """Classify unique fingerprints, reusing a process-local bounded cache."""
+        started = time.monotonic()
+        if not slices:
+            return []
+
+        engine = self._get_rule_engine()
+        results: List[Optional[Any]] = [None] * len(slices)
+        groups: OrderedDict[tuple, List[int]] = OrderedDict()
+        cache_hits = 0
+        for index, slice_ in enumerate(slices):
+            key = self._classification_key(slice_)
+            cached = self._cache_get(key)
+            if cached is not None:
+                results[index] = cached
+                cache_hits += 1
+            else:
+                groups.setdefault(key, []).append(index)
+
+        candidates = []
+        for key, indices in groups.items():
+            representative = slices[indices[0]]
+            local = engine.classify(
+                representative.primary_app,
+                representative.primary_title,
+                representative.web_url,
+            )
+            for index in indices:
+                results[index] = deepcopy(local)
+            if self._cacheable_classification(local, representative):
+                self._cache_put(key, local)
+            if (
+                allow_llm
+                and local.confidence < 0.85
+                and not getattr(representative, "is_afk", False)
+                and not local.skip_analysis
+                and not local.skip_screenshot
+                and local.activity_type != "sensitive"
+            ):
+                duration = sum(
+                    float(getattr(slices[index], "duration", 0.0)) for index in indices
+                )
+                candidates.append((duration, key, indices, representative))
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        if remote_limit is not None:
+            candidates = candidates[:remote_limit]
+        if candidates:
+            remote_slices = [item[3] for item in candidates]
+            try:
+                remote_results = self.classifier.batch_classify(remote_slices)
+            except Exception:
+                logger.warning("Remote classification failed; keeping local rules", exc_info=True)
+                remote_results = []
+            if len(remote_results) == len(candidates):
+                for remote, (_, key, indices, representative) in zip(
+                    remote_results, candidates
+                ):
+                    for index in indices:
+                        results[index] = deepcopy(remote)
+                    if self._cacheable_classification(remote, representative):
+                        self._cache_put(key, remote)
+            elif remote_results:
+                logger.warning(
+                    "Classifier returned %s results for %s fingerprints; keeping local rules",
+                    len(remote_results),
+                    len(candidates),
+                )
+
+        diagnostics = {
+            "timestamp": datetime.now().astimezone().isoformat(),
+            "duration_ms": round((time.monotonic() - started) * 1000),
+            "slice_count": len(slices),
+            "cache_hits": cache_hits,
+            "cache_misses": len(groups),
+            "remote_classifications": len(candidates),
+        }
+        with self._classification_cache_lock:
+            self._last_classification_diagnostics = diagnostics
+        return [cast(Any, result) for result in results]
+
+    def _record_scheduler_diagnostic(
+        self, component: str, payload: Dict[str, Any]
+    ) -> None:
+        try:
+            safe = {
+                "component": component,
+                "timestamp": datetime.now().astimezone().isoformat(),
+                **payload,
+            }
+            self.storage.set_scheduler_state(
+                f"diagnostic:{component}", json.dumps(safe, ensure_ascii=False)
+            )
+        except Exception:
+            logger.debug("Failed to persist %s diagnostics", component, exc_info=True)
+
+    def _record_component_error(self, component: str, error: Exception) -> None:
+        now = datetime.now().astimezone()
+        state = self._component_error_state.setdefault(
+            component, {"count": 0, "last_warning": None}
+        )
+        state["count"] = int(state["count"]) + 1
+        last_warning = state.get("last_warning")
+        if not isinstance(last_warning, datetime) or (
+            now - last_warning
+        ).total_seconds() >= 600:
+            logger.warning("%s failed: %s", component, type(error).__name__)
+            state["last_warning"] = now
+        self._record_scheduler_diagnostic(
+            "last_error",
+            {
+                "failed_component": component,
+                "error_type": type(error).__name__,
+                "consecutive_failures": state["count"],
+            },
+        )
+
+    def _record_component_success(self, component: str) -> None:
+        state = self._component_error_state.get(component)
+        if state and int(state.get("count", 0)) > 0:
+            logger.info("%s recovered", component)
+            try:
+                self.storage.set_scheduler_state("diagnostic:last_error", "{}")
+            except Exception:
+                logger.debug("Failed to clear scheduler error diagnostics", exc_info=True)
+        self._component_error_state.pop(component, None)
 
     # ------------------------------------------------------------------
     # Phase 1: semantic enrichment (per-minute state update)
@@ -119,6 +362,7 @@ class CoachScheduler:
     def _update_semantic_state(self, now: datetime) -> None:
         """Fetch recent activity, enrich with semantics, persist to SQLite."""
         try:
+            self._refresh_task_overrides()
             from aw_coach.chain_analyzer import ChainAnalyzer
             from aw_coach.enriched_state import EnrichedStateAssembler
             if self._enricher is None:
@@ -202,34 +446,16 @@ class CoachScheduler:
                 terminal_command=live_terminal_cmd,
             )
 
-            # --- Screenshot analysis (optional lightweight visual signal) ---
-            screenshot_result = None
-            try:
-                from aw_coach.screenshot import (
-                    ScreenshotTrigger,
-                    capture_and_analyze,
-                )
-
-                if self.config.screenshot.enabled:
-                    if self._screenshot_trigger is None:
-                        self._screenshot_trigger = ScreenshotTrigger(
-                            enabled=self.config.screenshot.enabled,
-                            blocklist_apps=self.config.screenshot.blocklist_apps,
-                        )
-                    # Feed per-minute state history for same-title trigger
-                    self._screenshot_trigger.record_state(
-                        now, latest.primary_app, latest.primary_title
-                    )
-                    screenshot_result, captured_img = capture_and_analyze(
-                        prelim_state,
-                        self._screenshot_trigger,
-                        self._last_screenshot_image,
-                        rule_skip_screenshot=getattr(rule, "skip_screenshot", False),
-                    )
-                    if captured_img is not None:
-                        self._last_screenshot_image = captured_img
-            except Exception:
-                logger.debug("Screenshot analysis failed", exc_info=True)
+            # Screenshot capture/OCR/remote vision runs on its own bounded worker.
+            # A completed result may enrich this tick when it still matches the
+            # foreground window; all results are persisted independently.
+            screenshot_result = self._poll_screenshot_job()
+            if screenshot_result is not None and (
+                screenshot_result.app != latest.primary_app
+                or screenshot_result.title != latest.primary_title
+            ):
+                screenshot_result = None
+            self._maybe_schedule_screenshot(prelim_state, latest, rule, now)
             # ---------------------------------------------------------------
 
             # --- Build history for detectors (last 9 *prior* slices) ----
@@ -266,6 +492,12 @@ class CoachScheduler:
                 history=history_records,
             )
             self._apply_context_snapshot_to_state(state, context_snapshot)
+            state = self._apply_task_perception(
+                state,
+                rule,
+                now,
+                screenshot_result=screenshot_result,
+            )
 
             # --- Context Stack update -------------------------------------
             if self._context_stack is None:
@@ -275,7 +507,7 @@ class CoachScheduler:
             # Override active_block_minutes with context-stack accumulated time
             cs_minutes = self._context_stack.get_active_block_minutes()
             if cs_minutes > 0:
-                state = self._enricher.assemble(
+                refined_state = self._enricher.assemble(
                     app=latest.primary_app,
                     title=latest.primary_title,
                     url=getattr(latest, "web_url", None),
@@ -290,9 +522,9 @@ class CoachScheduler:
                     ),
                     history=history_records,
                 )
-                self._apply_context_snapshot_to_state(state, context_snapshot)
-                # Sync context stack with corrected block time
-                self._context_stack.update(state, now)
+                self._apply_context_snapshot_to_state(refined_state, context_snapshot)
+                self._copy_task_identity(state, refined_state)
+                state = refined_state
             # ---------------------------------------------------------------
 
             # --- Chain analysis (build from final state) ------------------
@@ -300,8 +532,6 @@ class CoachScheduler:
             # Append the final (refined) state so chain uses OCR-corrected mode
             chain_records.append(state)
             chain = self._chain_analyzer.analyze(chain_records)
-
-            state = self._apply_task_perception(state, rule, now)
 
             payload = {
                 "state": state.to_dict(),
@@ -320,6 +550,12 @@ class CoachScheduler:
                     "brightness": screenshot_result.brightness,
                     "ocr_text": screenshot_result.ocr_text,
                     "trigger_reason": screenshot_result.trigger_reason,
+                    "vision": (
+                        screenshot_result.vision.to_dict()
+                        if screenshot_result.vision is not None
+                        else {}
+                    ),
+                    "vision_status": screenshot_result.vision_status,
                 }
             self._semantic_state_json = json.dumps(payload, ensure_ascii=False)
             self._semantic_payload = payload
@@ -327,7 +563,7 @@ class CoachScheduler:
 
             # Change-only snapshot: persist only when state meaningfully changes
             change_reason = self._detect_change(self._last_snapshot_payload, payload)
-            if change_reason:
+            if change_reason and self._snapshot_change_ready(change_reason, payload):
                 try:
                     self.storage.save_state_snapshot(
                         self._semantic_state_json, change_reason
@@ -340,13 +576,16 @@ class CoachScheduler:
                     )
                 except Exception:
                     logger.debug("State snapshot save failed", exc_info=True)
+            elif not change_reason:
+                self._snapshot_candidate = None
+                self._snapshot_candidate_count = 0
 
             # Phase 2+3: state machine + policy-driven action from detected signals
+            self._restore_notification_gate()
             self._notification_gate.reset_daily_if_needed(now)
             sm = self._get_state_machine()
             sm.auto_advance(now)
             if state.agent_signal is not None:
-                sm.transition_to(sm.state, signal_type=state.agent_signal.signal_type)
                 policy = self._get_policy_engine()
                 gate_kwargs = self._notification_gate.blackboard_kwargs(now)
                 decision = policy.decide(
@@ -357,7 +596,12 @@ class CoachScheduler:
                     focus_block_minutes=cs_minutes,
                     **gate_kwargs,
                 )
-                self._apply_policy_decision(decision, state.agent_signal, now)
+                self._apply_policy_decision(
+                    decision,
+                    state.agent_signal,
+                    now,
+                    task_id=state.task_id,
+                )
             elif (
                 self.config.tasks.enabled
                 and state.task_confidence > 0
@@ -374,8 +618,184 @@ class CoachScheduler:
                 f"cs_minutes={cs_minutes}"
                 + (f", interrupt={interrupt}" if interrupt else "")
             )
-        except Exception:
+            self._record_component_success("semantic_state")
+        except Exception as error:
             logger.debug("Semantic state update failed", exc_info=True)
+            self._record_component_error("semantic_state", error)
+
+    def _maybe_schedule_screenshot(self, state, latest, rule, now: datetime) -> None:
+        if not self.config.screenshot.enabled or self._screenshot_future is not None:
+            return
+
+        from aw_coach.screenshot import ScreenshotTrigger
+
+        if self._screenshot_trigger is None:
+            self._screenshot_trigger = ScreenshotTrigger(
+                enabled=True,
+                blocklist_apps=self.config.screenshot.blocklist_apps,
+            )
+        self._screenshot_trigger.record_state(
+            now,
+            latest.primary_app,
+            latest.primary_title,
+        )
+
+        vision_config = self.config.vision
+        try:
+            hour_count = self.storage.count_screenshot_events_since(
+                (now - timedelta(hours=1)).isoformat()
+            )
+            day_count = self.storage.count_screenshot_events_since(
+                (now - timedelta(days=1)).isoformat()
+            )
+        except Exception:
+            logger.warning("Screenshot rate-limit lookup failed; skipping capture")
+            return
+        if (
+            hour_count >= vision_config.max_per_hour
+            or day_count >= vision_config.max_per_day
+        ):
+            logger.debug(
+                "Screenshot skipped by persisted rate limit: hour=%s day=%s",
+                hour_count,
+                day_count,
+            )
+            return
+
+        self._screenshot_future = self._screenshot_executor.submit(
+            self._run_screenshot_job,
+            state,
+            latest,
+            rule,
+            self._last_screenshot_image,
+        )
+
+    def _run_screenshot_job(self, state, latest, rule, previous_image):
+        from aw_coach.screenshot import capture_and_analyze
+        from aw_coach.storage import Storage
+
+        vision_config = self.config.vision
+        vision_client = self._get_vision_client()
+        worker_storage = Storage(self.config.db_path)
+        event_id: Optional[int] = None
+
+        def persist_local_result(local_result) -> None:
+            nonlocal event_id
+            local_result.vision_status = (
+                "pending" if vision_client is not None else "disabled"
+            )
+            event_id = self._save_screenshot_event(
+                worker_storage,
+                local_result.captured_at,
+                latest,
+                rule,
+                local_result,
+            )
+
+        try:
+            result, diff_reference = capture_and_analyze(
+                state,
+                self._screenshot_trigger,
+                previous_image,
+                scheduled=True,
+                interval_minutes=vision_config.interval_minutes,
+                max_per_hour=vision_config.max_per_hour,
+                max_per_day=vision_config.max_per_day,
+                vision_analyzer=vision_client,
+                on_local_result=persist_local_result,
+                rule_skip_screenshot=getattr(rule, "skip_screenshot", False),
+            )
+            if result is not None and event_id is not None:
+                worker_storage.update_screenshot_event_vision(
+                    event_id,
+                    result.vision.to_dict() if result.vision is not None else {},
+                    result.vision_status,
+                )
+            return result, diff_reference
+        finally:
+            worker_storage.close()
+
+    def _poll_screenshot_job(self):
+        future = self._screenshot_future
+        if future is None or not future.done():
+            return None
+        self._screenshot_future = None
+        try:
+            result, diff_reference = future.result()
+        except Exception as error:
+            logger.debug("Screenshot worker failed", exc_info=True)
+            self._record_component_error("screenshot", error)
+            return None
+        if diff_reference is not None:
+            self._last_screenshot_image = diff_reference
+        if result is None:
+            return None
+        self._record_component_success("screenshot")
+        return result
+
+    def _persist_screenshot_event(self, now, latest, rule, screenshot_result) -> None:
+        if screenshot_result is None:
+            return
+
+        try:
+            self._save_screenshot_event(
+                self.storage,
+                now,
+                latest,
+                rule,
+                screenshot_result,
+            )
+        except Exception:
+            logger.debug("Screenshot event persistence failed", exc_info=True)
+
+    @staticmethod
+    def _save_screenshot_event(storage, now, latest, rule, screenshot_result) -> int:
+        timestamp = getattr(screenshot_result, "captured_at", None)
+        app = getattr(screenshot_result, "app", None) or getattr(
+            latest, "primary_app", None
+        )
+        title = getattr(screenshot_result, "title", None) or getattr(
+            latest, "primary_title", None
+        )
+        event_id = storage.save_screenshot_event(
+            timestamp=(
+                timestamp.isoformat() if timestamp is not None else now.isoformat()
+            ),
+            app=app,
+            title=title,
+            activity_type=getattr(rule, "activity_type", None),
+            confidence=getattr(rule, "confidence", None),
+            trigger_reason=getattr(screenshot_result, "trigger_reason", None),
+            diff_ratio=getattr(screenshot_result, "diff_ratio", None),
+            content_type=getattr(screenshot_result, "content_type", None),
+            brightness=getattr(screenshot_result, "brightness", None),
+            ocr_text=getattr(screenshot_result, "ocr_text", None),
+            vision_json=(
+                screenshot_result.vision.to_dict()
+                if getattr(screenshot_result, "vision", None) is not None
+                else {}
+            ),
+            vision_status=getattr(screenshot_result, "vision_status", ""),
+            state_snapshot_id=None,
+        )
+        return int(event_id)
+
+    def _get_vision_client(self):
+        vision_config = getattr(self.config, "vision", None)
+        if vision_config is None or not getattr(vision_config, "enabled", False):
+            return None
+        if self._vision_client is None:
+            from aw_coach.vision import OpenAICompatibleVisionClient
+
+            self._vision_client = OpenAICompatibleVisionClient(
+                api_key=getattr(vision_config, "api_key", ""),
+                base_url=getattr(vision_config, "base_url", "https://api.moonshot.cn/v1"),
+                model=getattr(vision_config, "model", "kimi-k2.7-code"),
+                timeout_seconds=getattr(vision_config, "timeout_seconds", 30),
+                max_tokens=getattr(vision_config, "max_tokens", 1600),
+                temperature=getattr(vision_config, "temperature", 0.1),
+            )
+        return self._vision_client
 
     def _get_state_machine(self) -> CoachAgentStateMachine:
         if self._state_machine is None:
@@ -399,12 +819,75 @@ class CoachScheduler:
             except Exception:
                 logger.debug("State machine persist failed", exc_info=True)
 
+    def _restore_notification_gate(self) -> None:
+        if getattr(self, "_notification_gate_restored", False):
+            return
+        try:
+            raw = self.storage.get_scheduler_state(NOTIFICATION_GATE_STATE_KEY)
+            if raw:
+                self._notification_gate = NotificationGate.from_json(raw, self.config)
+        except Exception:
+            logger.debug("Notification gate restore failed", exc_info=True)
+        self._notification_gate_restored = True
+
+    def _persist_notification_gate(self) -> None:
+        try:
+            self.storage.set_scheduler_state(
+                NOTIFICATION_GATE_STATE_KEY,
+                self._notification_gate.to_json(),
+            )
+            self._notification_gate_restored = True
+        except Exception:
+            logger.debug("Notification gate persist failed", exc_info=True)
+
     def _get_rule_engine(self):
         if self._rule_engine is None:
             from aw_coach.rules.engine import RuleEngine
 
             self._rule_engine = RuleEngine.with_all_rules()
         return self._rule_engine
+
+    @staticmethod
+    def _config_file_mtime() -> Optional[int]:
+        try:
+            return DEFAULT_CONFIG_PATH.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _refresh_task_overrides(self) -> None:
+        """Hot-reload only task set/clear fields at a scheduler cycle boundary."""
+        current_mtime = self._config_file_mtime()
+        if current_mtime == getattr(self, "_tasks_config_mtime", None):
+            return
+        try:
+            fresh = load_config(DEFAULT_CONFIG_PATH)
+        except Exception:
+            logger.debug("Task override reload failed", exc_info=True)
+            return
+
+        current = self.config.tasks
+        incoming = fresh.tasks
+        old_values = (
+            current.user_task_id,
+            current.user_task_label,
+            getattr(current, "user_task_date", ""),
+        )
+        new_values = (
+            incoming.user_task_id,
+            incoming.user_task_label,
+            getattr(incoming, "user_task_date", ""),
+        )
+        self._tasks_config_mtime = current_mtime
+        if old_values == new_values:
+            return
+
+        current.user_task_id = new_values[0]
+        current.user_task_label = new_values[1]
+        current.user_task_date = new_values[2]
+        self._task_signal_extractor = None
+        self._task_fusion = None
+        self._skip_task_tracker_restore_once = True
+        logger.info("Task override hot-reloaded")
 
     def _get_policy_engine(self) -> PolicyEngine:
         if self._policy_engine is None:
@@ -439,7 +922,15 @@ class CoachScheduler:
         if getattr(snapshot, "terminal_action", None):
             state.semantic_action = snapshot.terminal_action
 
-    def _apply_task_perception(self, state, rule, now: datetime):
+    @staticmethod
+    def _copy_task_identity(source, target) -> None:
+        """Keep task fusion output when semantic state is reassembled."""
+        target.task_id = source.task_id
+        target.task_label = source.task_label
+        target.task_intent = source.task_intent
+        target.task_confidence = source.task_confidence
+
+    def _apply_task_perception(self, state, rule, now: datetime, screenshot_result=None):
         if not self.config.tasks.enabled:
             return state
         from aw_coach.git_context import GitContext, get_git_context_for_project
@@ -453,7 +944,18 @@ class CoachScheduler:
         if self._task_tracker is None:
             self._task_tracker = self._restore_task_tracker()
         current = self._task_tracker.current_session
-        if current is not None and self._task_fusion.state.confirmed_task_id is None:
+        skip_restore = getattr(self, "_skip_task_tracker_restore_once", False)
+        user_confirmed = (
+            False
+            if skip_restore
+            else self._merge_persisted_task_confirmation(current)
+        )
+        if (
+            current is not None
+            and not user_confirmed
+            and self._task_fusion.state.confirmed_task_id is None
+            and not skip_restore
+        ):
             self._task_fusion.restore_confirmed(
                 task_id=current.task_id,
                 label=current.label,
@@ -485,7 +987,17 @@ class CoachScheduler:
             project=state.semantic_project,
         )
         task = self._task_fusion.resolve(candidate)
-        evidence = self._task_session_evidence(candidate, task, rule)
+        evidence = self._task_session_evidence(
+            candidate,
+            task,
+            rule,
+            screenshot_result,
+            min_vision_confidence=getattr(
+                getattr(self.config, "vision", None),
+                "min_confidence",
+                0.55,
+            ),
+        )
         source = self._task_session_source(state, rule)
         self._task_tracker.update(
             task,
@@ -494,8 +1006,13 @@ class CoachScheduler:
             evidence=evidence,
             source=source,
         )
+        # A task switch finalizes the previous session.  Persist that terminal
+        # state before the new active row, otherwise a crash leaves multiple
+        # rows looking active and restart recovery selects a false session.
+        self._persist_completed_sessions()
         self._persist_current_task_session()
         self._persist_task_tracker()
+        self._skip_task_tracker_restore_once = False
 
         state.task_id = task.task_id
         state.task_label = task.label
@@ -503,7 +1020,73 @@ class CoachScheduler:
         state.task_confidence = task.confidence
         return state
 
-    def _restore_task_tracker(self):
+    def _merge_persisted_task_confirmation(self, session) -> bool:
+        """Merge CLI confirmation before the daemon can overwrite its active row."""
+        if session is None:
+            return False
+        confirmation = None
+        try:
+            raw = self.storage.get_scheduler_state(
+                f"task_confirmed:{session.task_id}"
+            )
+            if raw:
+                data = json.loads(raw)
+                if (
+                    isinstance(data, dict)
+                    and data.get("task_id") == session.task_id
+                    and data.get("label")
+                ):
+                    confirmation = data
+        except (TypeError, ValueError, json.JSONDecodeError):
+            logger.debug("Invalid task confirmation marker for %s", session.task_id)
+        except Exception:
+            logger.debug("Task confirmation marker read failed", exc_info=True)
+
+        try:
+            active = self.storage.get_active_task_session()
+            if active:
+                persisted = self.storage.task_session_from_row(active)
+                if (
+                    persisted.session_uid == session.session_uid
+                    and persisted.source.get("user_confirmed")
+                ):
+                    confirmation = {
+                        "task_id": persisted.task_id,
+                        "label": persisted.label,
+                        "confidence": persisted.confidence,
+                    }
+        except Exception:
+            logger.debug("Active task confirmation merge failed", exc_info=True)
+
+        if not confirmation:
+            return False
+
+        from aw_coach.task_models import TaskEvidence
+
+        session.label = str(confirmation["label"])
+        session.confidence = max(
+            session.confidence,
+            float(confirmation.get("confidence") or 1.0),
+        )
+        session.source["user_confirmed"] = True
+        session.evidence = [
+            item for item in session.evidence if item.source != "user_confirmation"
+        ]
+        session.evidence.append(
+            TaskEvidence("user_confirmation", session.label, 1.0)
+        )
+        fusion = getattr(self, "_task_fusion", None)
+        if fusion is not None:
+            fusion.restore_confirmed(
+                task_id=session.task_id,
+                label=session.label,
+                project=session.project,
+                intent=session.intent,
+                confidence=session.confidence,
+            )
+        return True
+
+    def _restore_task_tracker(self) -> "TaskSessionTracker":
         from aw_coach.task_tracker import TaskSessionTracker
 
         try:
@@ -512,8 +1095,9 @@ class CoachScheduler:
                 session = self.storage.task_session_from_row(active)
                 return TaskSessionTracker.from_active_session(
                     session,
-                    last_update=self._parse_stored_datetime(
-                        active.get("updated_at")
+                    last_update=(
+                        session.last_observed_at
+                        or self._parse_stored_datetime(active.get("updated_at"))
                     ),
                 )
         except Exception:
@@ -529,15 +1113,26 @@ class CoachScheduler:
 
     @staticmethod
     def _parse_stored_datetime(value):
+        """Parse SQLite's UTC-naive updated_at as an actual UTC instant."""
         if not value:
             return None
         try:
-            return datetime.fromisoformat(str(value))
+            parsed = datetime.fromisoformat(str(value))
         except ValueError:
             return None
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
 
     @staticmethod
-    def _task_session_evidence(candidate, task, rule):
+    def _task_session_evidence(
+        candidate,
+        task,
+        rule,
+        screenshot_result=None,
+        *,
+        min_vision_confidence: float = 0.55,
+    ):
         from aw_coach.task_models import TaskEvidence
 
         evidence = []
@@ -552,6 +1147,15 @@ class CoachScheduler:
                 )
             )
         evidence.append(TaskEvidence("rule", rule.activity_type, rule.confidence))
+        vision = getattr(screenshot_result, "vision", None)
+        if (
+            vision is not None
+            and getattr(screenshot_result, "vision_status", "") == "ok"
+            and getattr(vision, "confidence", 0.0) >= min_vision_confidence
+        ):
+            summary = getattr(vision, "summary", "") or getattr(vision, "activity", "")
+            if summary:
+                evidence.append(TaskEvidence("vision", summary, vision.confidence))
         return evidence
 
     @staticmethod
@@ -592,8 +1196,11 @@ class CoachScheduler:
         if current is None:
             return
         try:
+            self._merge_persisted_task_confirmation(current)
             self.storage.upsert_task_session(current)
-            self.storage.rebuild_task_daily_summary(current.started_at.date().isoformat())
+            self.storage.rebuild_task_daily_summary(
+                current.local_date or current.started_at.date().isoformat()
+            )
         except Exception:
             logger.debug("Current task session persist failed", exc_info=True)
 
@@ -614,7 +1221,14 @@ class CoachScheduler:
         key = f"task_confirm:{state.task_id}"
         if self._task_confirm_count_date != now.date():
             self._task_confirm_count_date = now.date()
-            self._task_confirm_count = 0
+            try:
+                raw_count = self.storage.get_scheduler_state(
+                    f"task_confirm_count:{now.date().isoformat()}",
+                    "0",
+                )
+                self._task_confirm_count = max(0, int(raw_count or 0))
+            except (TypeError, ValueError):
+                self._task_confirm_count = 0
 
         if (
             self._task_confirm_count
@@ -632,7 +1246,7 @@ class CoachScheduler:
         if elapsed is not None and elapsed < 3600:
             return
 
-        self._deliver_message(
+        result = self._deliver_message(
             kind="task_confirm",
             title="AI Coach · task_confirm",
             body=f"无法确认当前任务：{state.task_label or state.task_id}",
@@ -641,29 +1255,66 @@ class CoachScheduler:
             now=now,
             delivery=self.config.report.delivery.task_confirm,
         )
+        if not (result.get("notified") or result.get("inbox")):
+            return
         self._notification_gate.record_event(sent_key, now)
+        self._persist_notification_gate()
         self._task_confirm_count += 1
+        try:
+            self.storage.set_scheduler_state(
+                f"task_confirm_count:{now.date().isoformat()}",
+                str(self._task_confirm_count),
+            )
+        except Exception:
+            logger.debug("Task confirm budget persist failed", exc_info=True)
 
-    def _apply_policy_decision(self, decision: ActionDecision, signal, now: datetime) -> None:
+    def _apply_policy_decision(
+        self,
+        decision: ActionDecision,
+        signal,
+        now: datetime,
+        *,
+        task_id: Optional[str] = None,
+    ) -> None:
         """Execute the action chosen by the policy engine, respecting the state machine."""
         sm = self._get_state_machine()
+        signal_type = signal.signal_type
 
         if decision.action == "log_only":
-            logger.debug(f"Policy: log_only | {decision.reason} | {signal.signal_type}")
-            sm.transition_to(sm.state, signal_type=signal.signal_type, action="log_only")
+            logger.debug(f"Policy: log_only | {decision.reason} | {signal_type}")
+            if (
+                sm.state in (AgentState.AWAITING_FEEDBACK, AgentState.COOLDOWN)
+                and sm.last_signal_type == signal_type
+            ):
+                self._persist_state_machine()
+                return
+            sm.transition_to(AgentState.DETECTED, signal_type=signal_type, now=now)
+            sm.transition_to(AgentState.DECIDING, now=now)
+            sm.transition_to(
+                AgentState.OBSERVING,
+                signal_type=signal_type,
+                action="log_only",
+                now=now,
+            )
             self._persist_state_machine()
             return
 
         if decision.action == "inbox":
-            if not sm.may_inbox(signal.signal_type):
+            if self._agent_delivery_recent(signal_type, task_id, now):
+                logger.debug("Duplicate inbox suppressed for %s", signal_type)
+                return
+            if not sm.may_inbox(signal_type, now=now):
                 logger.debug(
-                    f"State machine blocked inbox for {signal.signal_type} "
+                    f"State machine blocked inbox for {signal_type} "
                     f"(state={sm.state.name})"
                 )
                 return
-            logger.info(f"Policy: inbox | {decision.reason} | {signal.signal_type}")
-            self._deliver_message(
-                kind=signal.signal_type,
+            logger.info(f"Policy: inbox | {decision.reason} | {signal_type}")
+            sm.transition_to(AgentState.DETECTED, signal_type=signal_type, now=now)
+            sm.transition_to(AgentState.DECIDING, now=now)
+            sm.transition_to(AgentState.ACTING, action="inbox", now=now)
+            result = self._deliver_message(
+                kind=signal_type,
                 title=f"AI Coach · {signal.signal_type}",
                 body=decision.evidence or signal.evidence,
                 severity=signal.severity,
@@ -671,22 +1322,36 @@ class CoachScheduler:
                 now=now,
                 delivery=self.config.report.delivery.medium_signal,
             )
-            sm.transition_to(sm.state, signal_type=signal.signal_type, action="inbox")
+            if result.get("notified") or result.get("inbox"):
+                self._mark_agent_delivery(signal_type, task_id, now)
+                next_state = (
+                    AgentState.AWAITING_FEEDBACK
+                    if result.get("notified")
+                    else AgentState.COOLDOWN
+                )
+                sm.transition_to(next_state, signal_type=signal_type, now=now)
+            else:
+                sm.transition_to(AgentState.OBSERVING, now=now)
             self._persist_state_machine()
             return
 
         if decision.action == "notify_now":
-            if not sm.may_notify(signal.signal_type):
+            if self._agent_delivery_recent(signal_type, task_id, now):
+                logger.debug("Duplicate notification suppressed for %s", signal_type)
+                return
+            if not sm.may_notify(signal_type, now=now):
                 logger.debug(
-                    f"State machine blocked notify for {signal.signal_type} "
+                    f"State machine blocked notify for {signal_type} "
                     f"(state={sm.state.name})"
                 )
                 return
-            logger.info(f"Policy: notify_now | {decision.reason} | {signal.signal_type}")
+            logger.info(f"Policy: notify_now | {decision.reason} | {signal_type}")
             try:
-                sm.transition_to(sm.state, signal_type=signal.signal_type, action="notify")
+                sm.transition_to(AgentState.DETECTED, signal_type=signal_type, now=now)
+                sm.transition_to(AgentState.DECIDING, now=now)
+                sm.transition_to(AgentState.ACTING, action="notify", now=now)
                 result = self._deliver_message(
-                    kind=signal.signal_type,
+                    kind=signal_type,
                     title=f"AI Coach · {signal.signal_type}",
                     body=decision.evidence or signal.evidence,
                     severity=signal.severity,
@@ -695,16 +1360,74 @@ class CoachScheduler:
                     delivery=self.config.report.delivery.high_severity_signal,
                 )
                 if result.get("notified"):
-                    sm.record_notification()
+                    sm.record_notification(now)
+                    self._mark_agent_delivery(signal_type, task_id, now)
                     sm.transition_to(
-                        sm.state,
-                        signal_type=signal.signal_type,
+                        AgentState.AWAITING_FEEDBACK,
+                        signal_type=signal_type,
                         action="await_feedback",
+                        now=now,
                     )
+                elif result.get("inbox"):
+                    self._mark_agent_delivery(signal_type, task_id, now)
+                    sm.transition_to(
+                        AgentState.COOLDOWN,
+                        signal_type=signal_type,
+                        action="inbox_fallback",
+                        now=now,
+                    )
+                else:
+                    sm.transition_to(AgentState.OBSERVING, now=now)
             except Exception:
                 logger.debug("Notify failed", exc_info=True)
+                sm.transition_to(AgentState.OBSERVING, now=now)
             self._persist_state_machine()
             return
+
+    @staticmethod
+    def _agent_delivery_state_key(signal_type: str, task_id: Optional[str]) -> str:
+        raw = f"{signal_type}|{task_id or '-'}"
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+        return f"agent_delivery:{digest}"
+
+    @staticmethod
+    def _to_local_naive(value: datetime) -> datetime:
+        if value.tzinfo is None:
+            return value
+        return value.astimezone().replace(tzinfo=None)
+
+    def _agent_delivery_recent(
+        self,
+        signal_type: str,
+        task_id: Optional[str],
+        now: datetime,
+    ) -> bool:
+        key = self._agent_delivery_state_key(signal_type, task_id)
+        try:
+            raw = self.storage.get_scheduler_state(key)
+            if not raw:
+                return False
+            sent_at = self._to_local_naive(datetime.fromisoformat(raw))
+            elapsed = (self._to_local_naive(now) - sent_at).total_seconds()
+            cooldown = max(
+                self.config.report.notification_cooldown_seconds,
+                CoachAgentStateMachine.COOLDOWN_SEC,
+            )
+            return 0 <= elapsed < cooldown
+        except (TypeError, ValueError):
+            return False
+
+    def _mark_agent_delivery(
+        self,
+        signal_type: str,
+        task_id: Optional[str],
+        now: datetime,
+    ) -> None:
+        key = self._agent_delivery_state_key(signal_type, task_id)
+        try:
+            self.storage.set_scheduler_state(key, now.isoformat())
+        except Exception:
+            logger.debug("Agent delivery marker persist failed", exc_info=True)
 
     def _record_delivery(
         self,
@@ -713,11 +1436,30 @@ class CoachScheduler:
         status: str,
         reason: str = "",
         title: str = "",
+        dedupe_key: Optional[str] = None,
     ) -> None:
         try:
-            self.storage.record_delivery(kind, channel, status, reason, title)
+            self.storage.record_delivery(
+                kind,
+                channel,
+                status,
+                reason,
+                title,
+                dedupe_key=dedupe_key,
+            )
         except Exception:
             logger.debug("Delivery log save failed", exc_info=True)
+
+    @staticmethod
+    def _message_event_key(
+        kind: str,
+        title: str,
+        reason: str,
+        now: datetime,
+    ) -> str:
+        minute = now.replace(second=0, microsecond=0).isoformat()
+        raw = f"{kind}|{minute}|{title}|{reason}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
     def _delivery_for_kind(self, kind: str) -> str:
         delivery = self.config.report.delivery
@@ -744,9 +1486,33 @@ class CoachScheduler:
         detail_url: Optional[str] = None,
     ) -> Dict[str, bool]:
         """Deliver one user-facing message and log all channel outcomes."""
+        self._restore_notification_gate()
         result = {"notified": False, "inbox": False}
+        event_key = self._message_event_key(kind, title, reason, now)
+        delivered_state_key = f"message_delivered:{event_key}"
+        try:
+            if self.storage.get_scheduler_state(delivered_state_key) == "1":
+                logger.debug("Duplicate message delivery suppressed: %s", kind)
+                return result
+        except Exception:
+            logger.debug("Message delivery marker lookup failed", exc_info=True)
+
+        def log_key(channel: str, status: str) -> str:
+            return f"{event_key}:{channel}:{status}"
+
         if delivery == "off":
-            self._record_delivery(kind, "none", "suppressed", "delivery_off", title)
+            self._record_delivery(
+                kind,
+                "none",
+                "suppressed",
+                "delivery_off",
+                title,
+                dedupe_key=log_key("none", "suppressed"),
+            )
+            try:
+                self.storage.set_scheduler_state(delivered_state_key, "1")
+            except Exception:
+                logger.debug("Message delivery marker persist failed", exc_info=True)
             return result
 
         wants_notify = delivery in {"notify", "both"}
@@ -757,7 +1523,14 @@ class CoachScheduler:
         if wants_notify:
             if not self._should_notify():
                 inbox_reason = "通知被抑制: cli_only"
-                self._record_delivery(kind, "notify", "suppressed", "cli_only", title)
+                self._record_delivery(
+                    kind,
+                    "notify",
+                    "suppressed",
+                    "cli_only",
+                    title,
+                    dedupe_key=log_key("notify", "suppressed"),
+                )
             else:
                 allowed, deny_reason = self._notification_gate.allow_notify(
                     kind,
@@ -765,7 +1538,11 @@ class CoachScheduler:
                     require_budget=require_budget,
                 )
                 if allowed:
-                    sent = send_notification(title, body, detail_url=detail_url)
+                    try:
+                        sent = send_notification(title, body, detail_url=detail_url)
+                    except Exception:
+                        logger.debug("Notification send failed", exc_info=True)
+                        sent = False
                     if sent:
                         self._notification_gate.record_notify(
                             kind,
@@ -773,13 +1550,34 @@ class CoachScheduler:
                             consume_budget=require_budget,
                         )
                         result["notified"] = True
-                        self._record_delivery(kind, "notify", "sent", reason, title)
+                        self._record_delivery(
+                            kind,
+                            "notify",
+                            "sent",
+                            reason,
+                            title,
+                            dedupe_key=log_key("notify", "sent"),
+                        )
                     else:
                         inbox_reason = "通知发送失败，已转入 inbox"
-                        self._record_delivery(kind, "notify", "failed", "send_failed", title)
+                        self._record_delivery(
+                            kind,
+                            "notify",
+                            "failed",
+                            "send_failed",
+                            title,
+                            dedupe_key=log_key("notify", "failed"),
+                        )
                 else:
                     inbox_reason = f"通知被抑制: {deny_reason}"
-                    self._record_delivery(kind, "notify", "suppressed", deny_reason, title)
+                    self._record_delivery(
+                        kind,
+                        "notify",
+                        "suppressed",
+                        deny_reason,
+                        title,
+                        dedupe_key=log_key("notify", "suppressed"),
+                    )
 
         if wants_inbox or (wants_notify and not result["notified"]):
             try:
@@ -788,12 +1586,35 @@ class CoachScheduler:
                     severity=severity,
                     evidence=body,
                     reason=inbox_reason,
+                    dedupe_key=f"{event_key}:inbox",
                 )
                 result["inbox"] = True
-                self._record_delivery(kind, "inbox", "sent", inbox_reason, title)
+                self._record_delivery(
+                    kind,
+                    "inbox",
+                    "sent",
+                    inbox_reason,
+                    title,
+                    dedupe_key=log_key("inbox", "sent"),
+                )
             except Exception:
-                self._record_delivery(kind, "inbox", "failed", "save_failed", title)
+                self._record_delivery(
+                    kind,
+                    "inbox",
+                    "failed",
+                    "save_failed",
+                    title,
+                    dedupe_key=log_key("inbox", "failed"),
+                )
                 logger.debug("Inbox save failed", exc_info=True)
+        if result["inbox"] and not result["notified"]:
+            self._notification_gate.record_event(kind, now)
+        if result["notified"] or result["inbox"]:
+            try:
+                self.storage.set_scheduler_state(delivered_state_key, "1")
+            except Exception:
+                logger.debug("Message delivery marker persist failed", exc_info=True)
+        self._persist_notification_gate()
         return result
 
     def _requires_notification_budget(self, kind: str, severity: float) -> bool:
@@ -812,14 +1633,14 @@ class CoachScheduler:
         detail_url: Optional[str] = None,
         prefer_notify: Optional[bool] = None,
         delivery: Optional[str] = None,
-    ) -> None:
+    ) -> bool:
         """Deliver summary via notify or inbox using NotificationGate."""
         self._save_summary_archive(kind, title, body, now)
 
         selected = delivery or self._delivery_for_kind(kind)
         if prefer_notify is not None:
             selected = "notify" if prefer_notify else "inbox"
-        self._deliver_message(
+        result = self._deliver_message(
             kind=kind,
             title=title,
             body=body,
@@ -829,6 +1650,7 @@ class CoachScheduler:
             detail_url=detail_url,
             delivery=selected,
         )
+        return selected == "off" or result["notified"] or result["inbox"]
 
     def _save_summary_archive(self, kind: str, title: str, body: str, now: datetime) -> None:
         try:
@@ -849,14 +1671,16 @@ class CoachScheduler:
             return "first_run"
         ps = prev.get("state", {})
         cs = curr.get("state", {})
+        if ps.get("detected_signal") != cs.get("detected_signal"):
+            return "signal_change"
+        if ps.get("risk_level") != cs.get("risk_level"):
+            return "risk_change"
         if ps.get("likely_mode") != cs.get("likely_mode"):
             return "mode_change"
         if ps.get("semantic_project") != cs.get("semantic_project"):
             return "project_change"
         if ps.get("task_id") != cs.get("task_id"):
             return "task_change"
-        if ps.get("risk_level") != cs.get("risk_level"):
-            return "risk_change"
         p_cs = prev.get("context_stack", {})
         c_cs = curr.get("context_stack", {})
         if p_cs.get("depth") != c_cs.get("depth"):
@@ -868,6 +1692,35 @@ class CoachScheduler:
         ):
             return "screenshot_trigger"
         return None
+
+    def _snapshot_change_ready(self, reason: str, payload: Dict) -> bool:
+        immediate = {"first_run", "risk_change", "signal_change", "screenshot_trigger"}
+        if reason in immediate:
+            self._snapshot_candidate = None
+            self._snapshot_candidate_count = 0
+            return True
+
+        state = payload.get("state", {})
+        stack = payload.get("context_stack", {})
+        candidate = (
+            reason,
+            state.get("likely_mode"),
+            state.get("semantic_project"),
+            state.get("task_id"),
+            stack.get("depth"),
+        )
+        if candidate == getattr(self, "_snapshot_candidate", None):
+            self._snapshot_candidate_count = getattr(
+                self, "_snapshot_candidate_count", 0
+            ) + 1
+        else:
+            self._snapshot_candidate = candidate
+            self._snapshot_candidate_count = 1
+        if self._snapshot_candidate_count < 2:
+            return False
+        self._snapshot_candidate = None
+        self._snapshot_candidate_count = 0
+        return True
 
     @property
     def collector(self) -> DataCollector:
@@ -987,7 +1840,7 @@ class CoachScheduler:
         raw = self.storage.get_scheduler_state("last_summary")
         if raw:
             try:
-                return datetime.fromisoformat(raw)
+                return self._to_local_naive(datetime.fromisoformat(raw))
             except ValueError:
                 pass
         return datetime.now()
@@ -1004,7 +1857,8 @@ class CoachScheduler:
         raw = self.storage.get_scheduler_state("last_hourly")
         if raw:
             try:
-                return self._prev_hour_boundary(datetime.fromisoformat(raw))
+                restored = self._to_local_naive(datetime.fromisoformat(raw))
+                return self._prev_hour_boundary(restored)
             except ValueError:
                 pass
         return self._prev_hour_boundary(now)
@@ -1017,6 +1871,7 @@ class CoachScheduler:
             logger.debug("Failed to persist last_hourly", exc_info=True)
 
     def run(self) -> None:
+        self._stop_event.clear()
         self._running = True
         signal.signal(signal.SIGINT, self._shutdown)
         signal.signal(signal.SIGTERM, self._shutdown)
@@ -1025,8 +1880,11 @@ class CoachScheduler:
         logger.info(f"  backend: {self.config.ai.backend}")
         logger.info(f"  report time: {self.config.report.daily_report_time}")
 
+        self._restore_notification_gate()
+        self._restore_cron_runs()
         last_hourly = self._restore_last_hourly(datetime.now())
         last_summary = self._restore_last_summary()
+        self._last_summary_completed_at = last_summary
         last_hourly = self._catch_up_hourly(last_hourly, datetime.now())
         self._reconcile_recent_hourly(datetime.now())
         self._save_last_hourly(last_hourly)
@@ -1035,6 +1893,9 @@ class CoachScheduler:
 
         while self._running:
             now = datetime.now()
+            completed_summary = getattr(self, "_last_summary_completed_at", None)
+            if isinstance(completed_summary, datetime) and completed_summary > last_summary:
+                last_summary = completed_summary
 
             # Phase 1: per-minute semantic state update
             try:
@@ -1043,10 +1904,15 @@ class CoachScheduler:
                 logger.debug("Semantic state update error in loop", exc_info=True)
 
             # Hourly analysis - aligned to clock hours
+            completed_hour = self._poll_hourly_analysis(now)
+            if completed_hour is not None and completed_hour > last_hourly:
+                last_hourly = completed_hour
+                self._save_last_hourly(last_hourly)
             next_hour = last_hourly + timedelta(hours=1)
-            if now >= next_hour:
-                if self._hourly_analyze(last_hourly, next_hour):
-                    last_hourly = next_hour
+            if now >= next_hour and self._pending_hourly_analysis is None:
+                immediate = self._start_hourly_analysis(last_hourly, next_hour)
+                if immediate is not None:
+                    last_hourly = immediate
                     self._save_last_hourly(last_hourly)
 
             # Instant summary
@@ -1056,8 +1922,6 @@ class CoachScheduler:
                     self._send_instant_summary(now)
                 except Exception:
                     logger.debug("Instant summary failed", exc_info=True)
-                last_summary = now
-                self._save_last_summary(last_summary)
 
             # Daily report - scheduler_state marker (CLI manual report must not block)
             report_time = self.config.report.daily_report_time
@@ -1076,20 +1940,19 @@ class CoachScheduler:
             if (
                 now.hour == bh
                 and now.minute >= bm
-                and self._last_morning_brief_date != now.date()
+                and not self._morning_brief_already_done(now.date())
             ):
                 try:
                     self._send_morning_brief(now)
                 except Exception:
                     logger.debug("Morning brief failed", exc_info=True)
-                self._last_morning_brief_date = now.date()
 
             try:
                 self._poll_summary_future()
             except Exception:
                 logger.debug("Summary poll failed", exc_info=True)
             self._run_due_cron_jobs(now)
-            time.sleep(60)
+            self._stop_event.wait(60)
 
     @staticmethod
     def _prev_hour_boundary(dt: datetime) -> datetime:
@@ -1097,10 +1960,11 @@ class CoachScheduler:
 
     def _shutdown(self, signum, frame) -> None:
         logger.info("Shutting down scheduler...")
+        stop_event = getattr(self, "_stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
         try:
             now = datetime.now()
-            # Persist last_summary so timer survives restarts
-            self._save_last_summary(now)
             last_boundary = self._prev_hour_boundary(now)
             if (now - last_boundary).total_seconds() > 60:
                 logger.info(
@@ -1113,13 +1977,31 @@ class CoachScheduler:
                     allow_llm=False,
                     event_type="partial_hour_analysis",
                 )
+            self._persist_task_sessions_for_day(now.date())
             self._persist_task_tracker()
+            self._persist_notification_gate()
         except Exception as e:
             logger.warning(f"Flush on shutdown failed (non-fatal): {e}")
         try:
             self._summary_executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
+        try:
+            self._hourly_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        try:
+            self._poll_screenshot_job()
+            self._screenshot_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        storage = getattr(self, "_storage", None)
+        if storage is not None:
+            try:
+                storage.close()
+            except Exception:
+                logger.debug("Scheduler storage close failed", exc_info=True)
+            self._storage = None
         self._running = False
 
     def _catch_up_hourly(self, last_hourly: datetime, now: datetime) -> datetime:
@@ -1164,6 +2046,79 @@ class CoachScheduler:
                     return
             current = next_hour
 
+    def _start_hourly_analysis(
+        self, hour_start: datetime, hour_end: datetime
+    ) -> Optional[datetime]:
+        """Start one bounded remote classification without blocking the main loop."""
+        if self._pending_hourly_analysis is not None:
+            return None
+        try:
+            slices = self.collector.fetch_range(hour_start, hour_end)
+        except Exception as error:
+            logger.warning("Failed to fetch hourly data: %s", error)
+            return None
+        if not slices:
+            return hour_end
+
+        future = self._hourly_executor.submit(
+            self._classify_slices,
+            slices,
+            allow_llm=True,
+            remote_limit=self.config.ai.max_remote_classifications_per_hour,
+        )
+        self._pending_hourly_analysis = {
+            "future": future,
+            "slices": slices,
+            "hour_start": hour_start,
+            "hour_end": hour_end,
+            "submitted_at": datetime.now(),
+        }
+        return None
+
+    def _poll_hourly_analysis(self, now: datetime) -> Optional[datetime]:
+        pending = self._pending_hourly_analysis
+        if pending is None:
+            return None
+
+        future = pending["future"]
+        timed_out = (now - pending["submitted_at"]).total_seconds() >= 60
+        if not future.done() and not timed_out:
+            return None
+
+        if timed_out and not future.done():
+            logger.warning("Hourly remote classification timed out; using local rules")
+            future.cancel()
+            self._hourly_executor.shutdown(wait=False, cancel_futures=True)
+            self._hourly_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="aw-coach-classify"
+            )
+            rules = self._classify_slices(pending["slices"], allow_llm=False)
+        else:
+            try:
+                rules = future.result()
+            except Exception:
+                logger.warning(
+                    "Hourly remote classification failed; using local rules",
+                    exc_info=True,
+                )
+                rules = self._classify_slices(pending["slices"], allow_llm=False)
+
+        self._pending_hourly_analysis = None
+        succeeded = self._finalize_hourly_analysis(
+            pending["slices"],
+            rules,
+            pending["hour_start"],
+            pending["hour_end"],
+            event_type="hourly_analysis",
+        )
+        with self._classification_cache_lock:
+            diagnostics = dict(self._last_classification_diagnostics)
+        diagnostics["status"] = "ok" if succeeded else "write_failed"
+        self._record_scheduler_diagnostic("hourly_classification", diagnostics)
+        if succeeded:
+            self._record_component_success("hourly_analysis")
+        return pending["hour_end"] if succeeded else None
+
     def _hourly_analyze(
         self,
         hour_start: datetime,
@@ -1181,7 +2136,28 @@ class CoachScheduler:
         if not slices:
             return True
 
-        rules = self._classify_slices(slices, allow_llm=allow_llm)
+        rules = self._classify_slices(
+            slices,
+            allow_llm=allow_llm,
+            remote_limit=(
+                self.config.ai.max_remote_classifications_per_hour
+                if allow_llm
+                else None
+            ),
+        )
+        return self._finalize_hourly_analysis(
+            slices, rules, hour_start, hour_end, event_type=event_type
+        )
+
+    def _finalize_hourly_analysis(
+        self,
+        slices,
+        rules,
+        hour_start: datetime,
+        hour_end: datetime,
+        *,
+        event_type: str,
+    ) -> bool:
         self._annotate_task_slices(slices, rules)
         analysis = self.analyzer.analyze(slices, rules)
 
@@ -1256,10 +2232,33 @@ class CoachScheduler:
     def _daily_report_state_key(self, report_date: date) -> str:
         return f"daily_report_done:{report_date.isoformat()}"
 
+    def _morning_brief_state_key(self, report_date: date) -> str:
+        return f"morning_brief_done:{report_date.isoformat()}"
+
+    def _morning_brief_already_done(self, report_date: date) -> bool:
+        return bool(
+            self.storage.get_scheduler_state(
+                self._morning_brief_state_key(report_date)
+            )
+            == "1"
+        )
+
+    def _mark_morning_brief_done(self, report_date: date) -> None:
+        try:
+            self.storage.set_scheduler_state(
+                self._morning_brief_state_key(report_date), "1"
+            )
+            self._last_morning_brief_date = report_date
+        except Exception:
+            logger.debug("Failed to mark morning brief done", exc_info=True)
+
     def _daily_report_already_done(self, report_date: date) -> bool:
-        return self.storage.get_scheduler_state(
-            self._daily_report_state_key(report_date)
-        ) == "1"
+        return bool(
+            self.storage.get_scheduler_state(
+                self._daily_report_state_key(report_date)
+            )
+            == "1"
+        )
 
     def _mark_daily_report_done(self, report_date: date) -> None:
         try:
@@ -1300,7 +2299,9 @@ class CoachScheduler:
             timestamp = getattr(event, "timestamp", None)
             duration = getattr(event, "duration", None)
             duration_seconds = (
-                int(duration.total_seconds()) if hasattr(duration, "total_seconds") else None
+                int(cast(_HasTotalSeconds, duration).total_seconds())
+                if hasattr(duration, "total_seconds")
+                else None
             )
             if timestamp == target_timestamp and duration_seconds == target_duration:
                 return True
@@ -1311,16 +2312,14 @@ class CoachScheduler:
         return self.config.report.notification_method != "cli_only"
 
     def _build_rule_summary_body(self, analysis, interval: float) -> str:
-        top_activity = ""
-        if analysis.activity_breakdown:
-            top_activity = max(analysis.activity_breakdown, key=analysis.activity_breakdown.get)
+        task_sessions = self._get_task_sessions_for_summary()
+        diagnostic = build_period_diagnostic(analysis, task_sessions)
         body_lines = [
+            diagnostic,
             f"有效工作: {analysis.effective_hours:.1f}h | 专注度: {analysis.focus_score}/100",
         ]
         if analysis.death_loops:
             body_lines.append(f"检测到 {len(analysis.death_loops)} 个切换循环")
-        if top_activity:
-            body_lines.append(f"主要活动: {top_activity}")
         suggestions = self.reporter._generate_suggestions(analysis, is_weekly=False)
         if suggestions:
             body_lines.append(suggestions[0])
@@ -1353,9 +2352,11 @@ class CoachScheduler:
         active_signals: Optional[List[str]] = None,
         silent_on_failure: bool = False,
         prefer_notify_fallback: Optional[bool] = None,
-    ) -> None:
+        on_success: Optional[Callable[[], None]] = None,
+        on_result: Optional[Callable[[str, bool], None]] = None,
+    ) -> bool:
         if not self.config.report.background_ai_summary:
-            self._deliver_summary(
+            delivered = self._deliver_summary(
                 kind,
                 title,
                 fallback_body,
@@ -1363,35 +2364,52 @@ class CoachScheduler:
                 detail_url=detail_url,
                 prefer_notify=prefer_notify_fallback,
             )
-            return
+            succeeded = delivered is not False
+            self._invoke_summary_result(on_result, fallback_body, False)
+            if succeeded:
+                self._invoke_summary_completion(on_success)
+            return succeeded
 
         semantic = self._semantic_payload
         corrections = self.storage.get_corrections_last_30_days()
         task_sessions = self._get_task_sessions_for_summary()
         config = self.config
 
-        def _work():
+        def _work() -> Optional[str]:
             from aw_coach.ai.cost import CostController
             from aw_coach.storage import Storage
 
             # The scheduler's Storage connection belongs to the daemon thread.
             # Background workers need their own SQLite connection.
-            cost = CostController(config.cost, Storage(config.db_path))
-            return generate_background_summary(
-                analysis,
-                config,
-                cost_controller=cost,
-                semantic_state=semantic,
-                corrections=corrections,
-                task_sessions=task_sessions,
-                active_signals=active_signals,
-            )
+            worker_storage = Storage(config.db_path)
+            try:
+                cost = CostController(config.cost, worker_storage)
+                return generate_background_summary(
+                    analysis,
+                    config,
+                    cost_controller=cost,
+                    semantic_state=semantic,
+                    corrections=corrections,
+                    task_sessions=task_sessions,
+                    active_signals=active_signals,
+                )
+            finally:
+                worker_storage.close()
 
+        if self._summary_future is not None and self._summary_future.done():
+            self._poll_summary_future()
         if self._summary_future is not None and not self._summary_future.done():
-            self._deliver_summary(
+            pending = getattr(self, "_pending_summary_delivery", None)
+            if pending and pending.get("kind") == kind:
+                return False
+            delivered = self._deliver_summary(
                 kind, title, fallback_body, now=now, detail_url=detail_url, prefer_notify=False
             )
-            return
+            succeeded = delivered is not False
+            self._invoke_summary_result(on_result, fallback_body, False)
+            if succeeded:
+                self._invoke_summary_completion(on_success)
+            return succeeded
 
         self._summary_future = self._summary_executor.submit(_work)
         self._pending_summary_delivery = {
@@ -1404,7 +2422,30 @@ class CoachScheduler:
             "prefer_notify": prefer_notify_fallback,
             "submitted_at": datetime.now(),
             "timeout_seconds": self.config.report.llm_timeout_seconds,
+            "on_success": on_success,
+            "on_result": on_result,
         }
+        return False
+
+    @staticmethod
+    def _invoke_summary_completion(callback: Optional[Callable[[], None]]) -> None:
+        if callback is None:
+            return
+        try:
+            callback()
+        except Exception:
+            logger.debug("Summary completion marker failed", exc_info=True)
+
+    @staticmethod
+    def _invoke_summary_result(
+        callback: Optional[Callable[[str, bool], None]], body: str, used_ai: bool
+    ) -> None:
+        if callback is None:
+            return
+        try:
+            callback(body, used_ai)
+        except Exception:
+            logger.debug("Summary result callback failed", exc_info=True)
 
     def _poll_summary_future(self) -> None:
         pending = getattr(self, "_pending_summary_delivery", None)
@@ -1425,9 +2466,17 @@ class CoachScheduler:
                     timeout_seconds,
                 )
                 self._summary_future.cancel()
+                old_executor = getattr(self, "_summary_executor", None)
+                if old_executor is not None:
+                    old_executor.shutdown(wait=False, cancel_futures=True)
+                    self._summary_executor = ThreadPoolExecutor(
+                        max_workers=1,
+                        thread_name_prefix="aw-coach-summary",
+                    )
                 self._summary_future = None
+                completed = bool(pending.get("silent"))
                 if not pending.get("silent"):
-                    self._deliver_summary(
+                    delivered = self._deliver_summary(
                         pending["kind"],
                         pending["title"],
                         pending["fallback_body"],
@@ -1435,6 +2484,12 @@ class CoachScheduler:
                         detail_url=pending.get("detail_url"),
                         prefer_notify=pending.get("prefer_notify", True),
                     )
+                    completed = delivered is not False
+                    self._invoke_summary_result(
+                        pending.get("on_result"), pending["fallback_body"], False
+                    )
+                if completed:
+                    self._invoke_summary_completion(pending.get("on_success"))
                 self._pending_summary_delivery = None
             return
 
@@ -1452,9 +2507,13 @@ class CoachScheduler:
             return
         body = ai_text or pending["fallback_body"]
         if ai_text is None and pending.get("silent"):
+            self._invoke_summary_result(
+                pending.get("on_result"), pending["fallback_body"], False
+            )
+            self._invoke_summary_completion(pending.get("on_success"))
             self._pending_summary_delivery = None
             return
-        self._deliver_summary(
+        delivered = self._deliver_summary(
             pending["kind"],
             pending["title"],
             body,
@@ -1462,6 +2521,9 @@ class CoachScheduler:
             detail_url=pending.get("detail_url"),
             prefer_notify=pending.get("prefer_notify", True),
         )
+        self._invoke_summary_result(pending.get("on_result"), body, ai_text is not None)
+        if delivered is not False:
+            self._invoke_summary_completion(pending.get("on_success"))
         self._pending_summary_delivery = None
 
     def _generate_ai_summary_with_timeout(
@@ -1476,20 +2538,24 @@ class CoachScheduler:
         corrections = self.storage.get_corrections_last_30_days()
         task_sessions = self._get_task_sessions_for_summary()
 
-        def _work():
+        def _work() -> Optional[str]:
             from aw_coach.ai.cost import CostController
             from aw_coach.storage import Storage
 
-            cost = CostController(config.cost, Storage(config.db_path))
-            return generate_background_summary(
-                analysis,
-                config,
-                cost_controller=cost,
-                semantic_state=semantic,
-                corrections=corrections,
-                task_sessions=task_sessions,
-                active_signals=active_signals,
-            )
+            worker_storage = Storage(config.db_path)
+            try:
+                cost = CostController(config.cost, worker_storage)
+                return generate_background_summary(
+                    analysis,
+                    config,
+                    cost_controller=cost,
+                    semantic_state=semantic,
+                    corrections=corrections,
+                    task_sessions=task_sessions,
+                    active_signals=active_signals,
+                )
+            finally:
+                worker_storage.close()
 
         executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="aw-coach-ai-once")
         future = executor.submit(_work)
@@ -1508,19 +2574,23 @@ class CoachScheduler:
         finally:
             executor.shutdown(wait=False, cancel_futures=True)
 
-    def _send_instant_summary(self, now: datetime) -> None:
+    def _send_instant_summary(self, now: datetime) -> bool:
+        prepare_started = time.monotonic()
+        pending = getattr(self, "_pending_summary_delivery", None)
+        if pending and pending.get("kind") == "summary":
+            return False
         interval = self.config.report.instant_summary_interval_hours
         start = now - timedelta(hours=interval)
         try:
             slices = self.collector.fetch_range(start, now)
         except Exception:
             logger.debug("Instant summary fetch failed", exc_info=True)
-            return
+            return False
 
         if not slices:
-            return
+            return False
 
-        rules = self._classify_slices(slices)
+        rules = self._classify_slices(slices, allow_llm=False)
         self._annotate_task_slices(slices, rules)
         analysis = self.analyzer.analyze(slices, rules)
 
@@ -1530,6 +2600,22 @@ class CoachScheduler:
             detail_url = self.dashboard_url
         except Exception:
             logger.debug("Dashboard generation failed", exc_info=True)
+
+        with self._classification_cache_lock:
+            classification = dict(self._last_classification_diagnostics)
+        self._record_scheduler_diagnostic(
+            "summary_prepare",
+            {
+                "duration_ms": round((time.monotonic() - prepare_started) * 1000),
+                "slice_count": len(slices),
+                "cache_hits": classification.get("cache_hits", 0),
+                "cache_misses": classification.get("cache_misses", 0),
+                "remote_classifications": classification.get(
+                    "remote_classifications", 0
+                ),
+                "status": "ok",
+            },
+        )
 
         from aw_coach.background_summary import should_silent_summary
 
@@ -1541,11 +2627,18 @@ class CoachScheduler:
 
         silent = should_silent_summary(analysis, self.config, active_signals)
         if silent and not self.config.report.background_ai_summary:
-            return
+            self._save_last_summary(now)
+            self._last_summary_completed_at = now
+            return True
 
         fallback = self._build_rule_summary_body(analysis, interval)
         title = f"AI Coach 摘要 (过去{interval}h)"
-        self._submit_background_summary(
+
+        def mark_complete() -> None:
+            self._save_last_summary(now)
+            self._last_summary_completed_at = now
+
+        return self._submit_background_summary(
             analysis,
             kind="summary",
             title=title,
@@ -1554,37 +2647,49 @@ class CoachScheduler:
             detail_url=detail_url,
             active_signals=active_signals,
             silent_on_failure=silent,
+            on_success=mark_complete,
         )
 
-    def _send_morning_brief(self, now: datetime) -> None:
+    def _send_morning_brief(self, now: datetime) -> bool:
+        def mark_complete() -> None:
+            self._mark_morning_brief_done(now.date())
+
         # Morning brief is part of the background-summary feature; opt-in only
         # so default upgrade does not introduce new notifications.
         if not self.config.report.background_ai_summary:
-            return
+            mark_complete()
+            return True
+        pending = getattr(self, "_pending_summary_delivery", None)
+        if pending and pending.get("kind") == "morning_brief":
+            return False
         yesterday = now.date() - timedelta(days=1)
         start = datetime.combine(yesterday, datetime.min.time())
         try:
             slices = self.collector.fetch_range(start, now)
         except Exception:
             logger.debug("Morning brief fetch failed", exc_info=True)
-            return
+            return False
         if not slices:
-            return
-        rules = self._classify_slices(slices)
+            return False
+        rules = self._classify_slices(slices, allow_llm=False)
         self._annotate_task_slices(slices, rules)
         analysis = self.analyzer.analyze(slices, rules)
         fallback = self._build_rule_summary_body(analysis, (now - start).total_seconds() / 3600)
-        self._submit_background_summary(
+        return self._submit_background_summary(
             analysis,
             kind="morning_brief",
             title=f"AI Coach 早报 - {now.date().isoformat()}",
             fallback_body=fallback,
             now=now,
             detail_url=self.dashboard_url,
+            on_success=mark_complete,
         )
 
     def _generate_daily_report(self, report_date: date) -> bool:
         """Generate the daily report; True on success (marks the day done)."""
+        pending = getattr(self, "_pending_summary_delivery", None)
+        if pending and pending.get("kind") == "daily_report":
+            return False
         start = datetime.combine(report_date, datetime.min.time())
         end = datetime.combine(report_date, datetime.max.time())
 
@@ -1597,7 +2702,7 @@ class CoachScheduler:
         if not slices:
             return False
 
-        rules = self._classify_slices(slices)
+        rules = self._classify_slices(slices, allow_llm=False)
         self._annotate_task_slices(slices, rules)
         analysis = self.analyzer.analyze(slices, rules)
 
@@ -1616,20 +2721,16 @@ class CoachScheduler:
             }
         inbox_items = self.storage.get_inbox_items(dismissed=False, limit=10)
         daily_insights = self._get_or_generate_daily_insights(report_date, analysis)
+        visual_events = self._load_visual_events_for_report(report_date)
         report_text = self.reporter.generate_daily(
             report_date,
             analysis,
-            use_ai=use_ai,
+            use_ai=False,
             project_breakdown=task_breakdown,
             inbox_items=inbox_items,
             daily_insights=daily_insights,
+            visual_events=visual_events,
         )
-
-        ai_summary = None
-        if use_ai:
-            ai_summary = self._generate_ai_summary_with_timeout(analysis)
-            if ai_summary:
-                report_text += f"\n\n## AI 总结\n\n{ai_summary}\n"
 
         # Save report to file
         reports_dir = self.config.reports_dir / "daily"
@@ -1669,46 +2770,121 @@ class CoachScheduler:
         except Exception:
             pass
 
-        notify_body = ai_summary or (
+        fallback_body = (
             f"有效工作 {analysis.effective_hours:.1f}h | "
             f"专注度 {analysis.focus_score}/100 | "
-            f"深度工作 {analysis.deep_work_hours:.1f}h"
+            f"任务切换 {analysis.task_switch_count or analysis.switch_count} 次"
         )
-        self._deliver_summary(
+        title = f"AI Coach 日报 - {report_date.isoformat()}"
+        if use_ai:
+            def update_report(body: str, used_ai: bool) -> None:
+                if used_ai:
+                    report_path.write_text(
+                        report_text + f"\n\n## AI 总结\n\n{body}\n", encoding="utf-8"
+                    )
+
+            return self._submit_background_summary(
+                analysis,
+                kind="daily_report",
+                title=title,
+                fallback_body=fallback_body,
+                now=datetime.now(),
+                detail_url=detail_url,
+                on_result=update_report,
+                on_success=partial(self._mark_daily_report_done, report_date),
+            )
+
+        return self._deliver_summary(
             "daily_report",
-            f"AI Coach 日报 - {report_date.isoformat()}",
-            notify_body,
+            title,
+            fallback_body,
             now=datetime.now(),
             detail_url=detail_url,
             delivery=self.config.report.delivery.daily_report,
         )
-        return True
+
+    def _load_visual_events_for_report(
+        self,
+        report_date: date,
+    ) -> Optional[List[Dict]]:
+        try:
+            events = self.storage.get_screenshot_events(
+                report_date.isoformat(),
+                limit=1000,
+            )
+        except Exception:
+            logger.debug("Daily report visual events failed", exc_info=True)
+            return None
+        enabled = bool(
+            getattr(getattr(self.config, "screenshot", None), "enabled", False)
+            or getattr(getattr(self.config, "vision", None), "enabled", False)
+        )
+        return events if events or enabled else None
 
     def _get_or_generate_daily_insights(self, report_date: date, analysis) -> List[Dict]:
         try:
-            from aw_coach.daily_insights import generate_daily_insights
+            from aw_coach.daily_insights import SOURCE_VERSION, generate_daily_insights
 
             day = report_date.isoformat()
-            rows = self.storage.get_daily_insights(day)
-            if rows:
+            rows: List[Dict] = self.storage.get_daily_insights(day)
+            if rows and all(
+                row.get("source_version") == SOURCE_VERSION for row in rows
+            ):
                 return rows
+            if rows:
+                self.storage.delete_daily_insights(day)
             insights = generate_daily_insights(report_date, self.storage, analysis)
             if insights:
-                self.storage.save_daily_insights(day, insights)
-            return self.storage.get_daily_insights(day)
+                self.storage.save_daily_insights(day, cast(List[object], insights))
+            saved_rows: List[Dict] = self.storage.get_daily_insights(day)
+            return saved_rows
         except Exception:
             logger.debug("Daily insight generation failed", exc_info=True)
             return []
 
+    @staticmethod
+    def _cron_state_key(job) -> str:
+        raw = f"{job.template}|{job.schedule}|{job.delivery}"
+        digest = hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+        return f"cron_last_run:{digest}"
+
+    def _restore_cron_runs(self) -> None:
+        if getattr(self, "_cron_state_restored", False):
+            return
+        for job in self._cron_runner.jobs:
+            try:
+                raw = self.storage.get_scheduler_state(self._cron_state_key(job))
+                if raw:
+                    job.last_run = self._to_local_naive(datetime.fromisoformat(raw))
+            except (TypeError, ValueError):
+                logger.debug("Invalid persisted cron timestamp for %s", job.template)
+            except Exception:
+                logger.debug("Cron state restore failed", exc_info=True)
+        self._cron_state_restored = True
+
+    def _mark_cron_run(self, job, now: datetime) -> None:
+        self._cron_runner.mark_run(job, now)
+        try:
+            self.storage.set_scheduler_state(
+                self._cron_state_key(job),
+                now.isoformat(),
+            )
+        except Exception:
+            logger.debug("Cron state persist failed", exc_info=True)
+
     def _run_due_cron_jobs(self, now: datetime) -> None:
+        self._restore_cron_runs()
         for job in self._cron_runner.due_jobs(now):
             try:
+                pending = getattr(self, "_pending_summary_delivery", None)
+                if pending and pending.get("kind") == f"cron:{job.template}":
+                    continue
                 start = now - timedelta(hours=4)
                 slices = self.collector.fetch_range(start, now)
                 if not slices:
-                    self._cron_runner.mark_run(job, now)
+                    self._mark_cron_run(job, now)
                     continue
-                rules = self._classify_slices(slices)
+                rules = self._classify_slices(slices, allow_llm=False)
                 self._annotate_task_slices(slices, rules)
                 analysis = self.analyzer.analyze(slices, rules)
                 fallback = self._build_rule_summary_body(analysis, 4)
@@ -1722,27 +2898,42 @@ class CoachScheduler:
                     now=now,
                     detail_url=self.dashboard_url,
                     prefer_notify_fallback=prefer,
+                    on_success=partial(self._mark_cron_run, job, now),
                 )
-                self._cron_runner.mark_run(job, now)
             except Exception:
                 logger.debug("Cron job failed: %s", job.template, exc_info=True)
 
     def _persist_completed_sessions(self) -> None:
-        """Persist drained completed sessions without flushing the active one."""
+        """Persist completed sessions without losing them on a partial failure."""
         if not self.config.tasks.enabled or self._task_tracker is None:
             return
+        completed = self._task_tracker.completed_sessions
+        if not completed:
+            return
         changed_days: set[str] = set()
-        for session in self._task_tracker.drain_completed():
+        persist_failed = False
+        for session in completed:
             try:
                 self.storage.upsert_task_session(session)
-                changed_days.add(session.started_at.date().isoformat())
+                changed_days.add(
+                    session.local_date or session.started_at.date().isoformat()
+                )
             except Exception:
+                persist_failed = True
                 logger.debug("Task session persist failed", exc_info=True)
+        if persist_failed:
+            self._persist_task_tracker()
+            return
         for day in changed_days:
             try:
                 self.storage.rebuild_task_daily_summary(day)
             except Exception:
+                persist_failed = True
                 logger.debug("Task daily summary persist failed", exc_info=True)
+        if persist_failed:
+            self._persist_task_tracker()
+            return
+        self._task_tracker.drain_completed()
         self._persist_task_tracker()
 
     def _persist_task_sessions_for_day(self, report_date: date) -> None:

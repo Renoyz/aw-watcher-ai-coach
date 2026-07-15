@@ -124,6 +124,28 @@ class TestDeathLoop:
         result = analyzer.analyze(slices, rules)
         assert result.death_loops == []
 
+    def test_loop_does_not_span_wall_clock_gap(self, analyzer):
+        slices = [
+            _slice(9, 0, 2, app="vscode"),
+            _slice(9, 2, 2, app="chrome"),
+            _slice(9, 4, 2, app="vscode"),
+            _slice(17, 0, 2, app="chrome"),
+            _slice(17, 2, 2, app="vscode"),
+            _slice(17, 4, 2, app="chrome"),
+        ]
+        rules = [
+            _rule("programming"),
+            _rule("research"),
+            _rule("programming"),
+            _rule("research"),
+            _rule("programming"),
+            _rule("research"),
+        ]
+
+        result = analyzer.analyze(slices, rules)
+
+        assert result.death_loops == []
+
 
 class TestAIAgentDetection:
     """Tests for AI coding agent detection."""

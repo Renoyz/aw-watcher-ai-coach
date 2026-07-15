@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 
+from aw_coach.ai.cost import CostController
 from aw_coach.analyzer import AnalysisResult
+from aw_coach.config import Config
 
 
 def generate_ai_summary(
     analysis: AnalysisResult,
-    config: object,
-    corrections: Optional[List[dict]] = None,
-    cost_controller=None,
+    config: Config,
+    corrections: Optional[List[Dict[str, Any]]] = None,
+    cost_controller: Optional[CostController] = None,
 ) -> str:
     """Generate one concise work summary through the configured LLM backend."""
     if config.ai.backend == "rule_only":
@@ -49,7 +51,7 @@ def generate_ai_summary(
 
 def _build_summary_prompt(
     analysis: AnalysisResult,
-    corrections: Optional[List[dict]] = None,
+    corrections: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     breakdown_text = ", ".join(
         f"{activity}={hours:.1f}h"
@@ -83,7 +85,6 @@ def _build_summary_prompt(
 今日数据：
 - 总工作时长: {analysis.total_hours:.1f}h
 - 有效工作时长: {analysis.effective_hours:.1f}h
-- 深度工作时长: {analysis.deep_work_hours:.1f}h
 - 专注得分: {analysis.focus_score}/100
 - 生产力得分: {analysis.productivity_score}/100
 - 任务切换次数: {analysis.switch_count}
@@ -100,7 +101,13 @@ def _build_summary_prompt(
 3. 控制在 120-180 字，不要输出 JSON，不要使用 Markdown 标题。"""
 
 
-def _track_summary_cost(cost_controller, model: str, response, prompt: str, raw: str) -> None:
+def _track_summary_cost(
+    cost_controller: Optional[CostController],
+    model: str,
+    response: Any,
+    prompt: str,
+    raw: str,
+) -> None:
     if cost_controller is None:
         return
 

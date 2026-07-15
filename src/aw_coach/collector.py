@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import socket
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -10,9 +11,8 @@ from urllib.parse import urlparse
 
 def _local_to_utc(dt: datetime) -> datetime:
     """Convert naive/local datetime to UTC for aw-server queries."""
-    if dt.tzinfo is None:
-        local_tz = datetime.now().astimezone().tzinfo
-        dt = dt.replace(tzinfo=local_tz)
+    # ``astimezone`` interprets a naive value using the timezone rules for the
+    # value's own date.  Reusing today's fixed offset would be wrong across DST.
     return dt.astimezone(timezone.utc)
 
 
@@ -52,7 +52,8 @@ class ActivitySlice:
 BROWSER_APPS = frozenset([
     "chrome", "google-chrome", "google-chrome-stable", "chromium",
     "firefox", "firefox_firefox", "safari", "edge",
-    "arc", "brave", "vivaldi", "opera", "librewolf", "firefox-esr",
+    "msedge", "microsoft-edge", "arc", "brave", "vivaldi", "opera",
+    "librewolf", "firefox-esr",
 ])
 
 
@@ -65,114 +66,207 @@ def merge_events(
     if not windows:
         return []
 
-    timeline: List[Dict[str, Any]] = []
+    window_intervals = _parse_intervals(windows, "window")
+    afk_intervals = _parse_intervals(afk, "afk")
+    web_intervals = _parse_intervals(web_events or [], "web")
+    context_intervals = _parse_intervals(context_events or [], "context")
+    all_intervals = window_intervals + afk_intervals + web_intervals + context_intervals
+    if not window_intervals:
+        return []
 
-    for event in windows:
-        ts = event["timestamp"]
-        dur = event["duration"]
-        dur_sec = dur.total_seconds() if hasattr(dur, "total_seconds") else float(dur)
-        end = ts + timedelta(seconds=dur_sec)
-        data = event["data"]
-        timeline.append({
-            "start": ts,
-            "end": end,
-            "app": data.get("app", "unknown"),
-            "title": data.get("title", ""),
-            "url": data.get("url"),
-        })
+    boundaries = sorted(
+        {point for interval in all_intervals for point in (interval["start"], interval["end"])}
+    )
+    starts: Dict[datetime, List[Dict[str, Any]]] = {}
+    ends: Dict[datetime, List[Dict[str, Any]]] = {}
+    for interval in all_intervals:
+        starts.setdefault(interval["start"], []).append(interval)
+        ends.setdefault(interval["end"], []).append(interval)
 
-    timeline.sort(key=lambda x: x["start"])
-
-    merged_windows: List[Dict[str, Any]] = []
-    for entry in timeline:
-        if merged_windows and entry["start"] < merged_windows[-1]["end"]:
-            merged_windows[-1]["end"] = entry["start"]
-            if merged_windows[-1]["end"] <= merged_windows[-1]["start"]:
-                merged_windows.pop()
-        merged_windows.append(entry)
-
-    # Heartbeat consolidation: merge adjacent same-app entries with gap < 2min
-    MERGE_GAP = 120  # seconds
-    consolidated: List[Dict[str, Any]] = []
-    for entry in merged_windows:
-        if (
-            consolidated
-            and entry["app"] == consolidated[-1]["app"]
-            and (entry["start"] - consolidated[-1]["end"]).total_seconds() < MERGE_GAP
-        ):
-            consolidated[-1]["end"] = entry["end"]
-            if entry.get("url"):
-                consolidated[-1]["url"] = entry["url"]
-        else:
-            consolidated.append(dict(entry))
-
-    merged_windows = consolidated
-
-    afk_intervals: List[Dict[str, Any]] = []
-    for event in afk:
-        ts = event["timestamp"]
-        dur = event["duration"]
-        dur_sec = dur.total_seconds() if hasattr(dur, "total_seconds") else float(dur)
-        end = ts + timedelta(seconds=dur_sec)
-        status = event["data"].get("status", "afk")
-        afk_intervals.append({"start": ts, "end": end, "is_afk": status == "afk"})
-
-    afk_intervals.sort(key=lambda x: x["start"])
-
-    def is_afk_at(t: datetime) -> bool:
-        if not afk_intervals:
-            return False
-        for interval in afk_intervals:
-            if interval["start"] <= t < interval["end"]:
-                return interval["is_afk"]
-        return False
-
+    active: Dict[str, Dict[int, Dict[str, Any]]] = {
+        "window": {},
+        "afk": {},
+        "web": {},
+        "context": {},
+    }
     slices: List[ActivitySlice] = []
+    for index, seg_start in enumerate(boundaries[:-1]):
+        for interval in ends.get(seg_start, []):
+            active[interval["kind"]].pop(interval["id"], None)
+        for interval in starts.get(seg_start, []):
+            active[interval["kind"]][interval["id"]] = interval
 
-    for win in merged_windows:
-        split_points = [win["start"]]
+        seg_end = boundaries[index + 1]
+        duration = (seg_end - seg_start).total_seconds()
+        win = _latest_active(active["window"])
+        if win is None or duration <= 0:
+            continue
 
-        for ai in afk_intervals:
-            if win["start"] < ai["start"] < win["end"]:
-                split_points.append(ai["start"])
-            if win["start"] < ai["end"] < win["end"]:
-                split_points.append(ai["end"])
+        afk_state = _latest_active(active["afk"])
+        web = _matching_web_event(active["web"], str(win["data"].get("app") or ""))
+        context = _latest_active(active["context"])
+        win_data = win["data"]
+        url = win_data.get("url")
+        if not url and web is not None:
+            url = web["data"].get("url")
 
-        split_points.append(win["end"])
-        split_points = sorted(set(split_points))
+        item = ActivitySlice(
+            start=seg_start,
+            end=seg_end,
+            duration=duration,
+            is_afk=bool(
+                afk_state is not None
+                and afk_state["data"].get("status", "afk") == "afk"
+            ),
+            primary_app=str(win_data.get("app") or "unknown"),
+            primary_title=str(win_data.get("title") or ""),
+            web_url=str(url) if url else None,
+        )
+        if context is not None:
+            _apply_context_data(item, context["data"])
+        _enrich_slice_from_url(item)
+        _enrich_slice_from_git(item)
 
-        for i in range(len(split_points) - 1):
-            seg_start = split_points[i]
-            seg_end = split_points[i + 1]
-            seg_dur = (seg_end - seg_start).total_seconds()
-            if seg_dur <= 0:
-                continue
-
-            slices.append(ActivitySlice(
-                start=seg_start,
-                end=seg_end,
-                duration=seg_dur,
-                is_afk=is_afk_at(seg_start),
-                primary_app=win["app"],
-                primary_title=win["title"],
-                web_url=win.get("url"),
-            ))
-
-    # Enrich browser slices with web bucket URLs
-    if web_events:
-        _enrich_with_web_urls(slices, web_events)
-    if context_events:
-        _enrich_with_context_events(slices, context_events)
+        if slices and _can_coalesce(slices[-1], item):
+            slices[-1].end = item.end
+            slices[-1].duration += item.duration
+        else:
+            slices.append(item)
 
     # Phase 3: enrich with domain, path, site_type
     # Note: process/git enrichment is NOT done here because it reads live
     # system state and would corrupt historical slices.  The scheduler
     # enriches only the latest slice on its tick.
-    for s in slices:
-        _enrich_slice_from_url(s)
-        _enrich_slice_from_git(s)
-
     return slices
+
+
+def _parse_intervals(events: List[Dict[str, Any]], kind: str) -> List[Dict[str, Any]]:
+    intervals: List[Dict[str, Any]] = []
+    for order, event in enumerate(events):
+        try:
+            start = event["timestamp"]
+            raw_duration = event["duration"]
+            duration = (
+                raw_duration.total_seconds()
+                if hasattr(raw_duration, "total_seconds")
+                else float(raw_duration)
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+        if duration <= 0:
+            continue
+        data = event.get("data", {}) or {}
+        if kind == "context" and data.get("type") != "context_snapshot":
+            continue
+        intervals.append(
+            {
+                "id": order,
+                "order": order,
+                "kind": kind,
+                "start": start,
+                "end": start + timedelta(seconds=duration),
+                "data": data,
+            }
+        )
+    return _truncate_superseded_intervals(intervals, kind)
+
+
+def _truncate_superseded_intervals(
+    intervals: List[Dict[str, Any]], kind: str
+) -> List[Dict[str, Any]]:
+    """Prevent an older heartbeat from resuming after a newer state ends."""
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for interval in intervals:
+        if kind == "web":
+            source = interval["data"].get("browser_app") or interval["data"].get(
+                "app"
+            )
+            group = _browser_family(str(source)) if source else "__legacy_web__"
+            group = group or str(source).lower()
+        else:
+            group = "__single_stream__"
+        grouped.setdefault(group, []).append(interval)
+
+    result: List[Dict[str, Any]] = []
+    for stream in grouped.values():
+        stream.sort(key=lambda item: (item["start"], item["order"]))
+        for current, following in zip(stream, stream[1:]):
+            if current["end"] > following["start"]:
+                current["end"] = following["start"]
+        result.extend(item for item in stream if item["end"] > item["start"])
+    return result
+
+
+def _latest_active(active: Dict[int, Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not active:
+        return None
+    return max(active.values(), key=lambda item: (item["start"], item["order"]))
+
+
+def _matching_web_event(
+    active: Dict[int, Dict[str, Any]], app: str
+) -> Optional[Dict[str, Any]]:
+    target_family = _browser_family(app)
+    if target_family is None or not active:
+        return None
+    matching = []
+    unscoped = []
+    for item in active.values():
+        source = item["data"].get("browser_app") or item["data"].get("app")
+        if not source:
+            unscoped.append(item)
+        elif _browser_family(str(source)) == target_family:
+            matching.append(item)
+    # Explicit events from another browser must never be used as a fallback.
+    pool = matching or unscoped
+    if not pool:
+        return None
+    return max(pool, key=lambda item: (item["start"], item["order"]))
+
+
+def _browser_family(app: str) -> Optional[str]:
+    normalized = app.strip().lower()
+    if normalized not in BROWSER_APPS:
+        return None
+    if normalized in {
+        "chrome",
+        "google-chrome",
+        "google-chrome-stable",
+        "chromium",
+    }:
+        return "chrome"
+    if normalized in {"firefox", "firefox_firefox", "firefox-esr", "librewolf"}:
+        return "firefox"
+    if normalized in {"edge", "msedge", "microsoft-edge"}:
+        return "edge"
+    return normalized
+
+
+def _apply_context_data(s: ActivitySlice, data: Dict[str, Any]) -> None:
+    s.process_name = data.get("process_name")
+    s.process_cwd = data.get("process_cwd")
+    s.git_repo = data.get("git_repo")
+    s.git_branch = data.get("git_branch")
+    s.terminal_command = data.get("terminal_command_summary") or data.get("terminal_command")
+    s.terminal_action = data.get("terminal_action")
+
+
+def _can_coalesce(previous: ActivitySlice, current: ActivitySlice) -> bool:
+    if previous.end != current.start:
+        return False
+    fields = (
+        "is_afk",
+        "primary_app",
+        "primary_title",
+        "web_url",
+        "process_name",
+        "process_cwd",
+        "git_repo",
+        "git_branch",
+        "terminal_command",
+        "terminal_action",
+    )
+    return all(getattr(previous, field) == getattr(current, field) for field in fields)
 
 
 def _enrich_with_web_urls(
@@ -307,11 +401,45 @@ def _enrich_slice_from_git(s: ActivitySlice) -> None:
 
 class DataCollector:
     def __init__(self, client=None, client_name: str = "aw-coach-cli"):
+        self._owns_client = client is None
+        self._closed = False
         if client is None:
             from aw_client import ActivityWatchClient
             client = ActivityWatchClient(client_name)
         self.client = client
         self._hostname: Optional[str] = None
+
+    def close(self) -> None:
+        if self._closed or not self._owns_client:
+            return
+        self._closed = True
+        client = getattr(self, "client", None)
+        if client is None:
+            return
+        try:
+            request_queue = getattr(client, "request_queue", None)
+            if request_queue is not None and request_queue.is_alive():
+                client.disconnect()
+        except Exception:
+            pass
+        lock_file = getattr(getattr(client, "instance", None), "fp", None)
+        if lock_file is not None:
+            try:
+                lock_file.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "DataCollector":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @property
     def hostname(self) -> str:
@@ -321,9 +449,23 @@ class DataCollector:
 
     def _detect_hostname(self) -> str:
         buckets = self.client.get_buckets()
-        for bid in buckets:
-            if bid.startswith("aw-watcher-window_"):
-                return bid.removeprefix("aw-watcher-window_")
+        local_hostname = socket.gethostname().lower()
+        candidates: List[str] = []
+        for bucket_id in buckets:
+            if isinstance(bucket_id, str) and bucket_id.startswith(
+                "aw-watcher-window_"
+            ):
+                candidates.append(bucket_id.removeprefix("aw-watcher-window_"))
+        for hostname in candidates:
+            if hostname.lower() == local_hostname:
+                return hostname
+        for hostname in candidates:
+            if local_hostname.startswith(hostname.lower()) or hostname.lower().startswith(
+                local_hostname
+            ):
+                return hostname
+        if candidates:
+            return candidates[0]
         raise RuntimeError(
             "No aw-watcher-window bucket found. Is ActivityWatch running?"
         )
@@ -360,14 +502,7 @@ class DataCollector:
             }
             for e in afk
         ]
-        web_dicts = [
-            {
-                "timestamp": e.timestamp,
-                "duration": e.duration,
-                "data": e.data,
-            }
-            for e in web_events_raw
-        ]
+        web_dicts = list(web_events_raw)
         context_dicts = [
             {
                 "timestamp": e.timestamp,
@@ -389,22 +524,60 @@ class DataCollector:
             s.end = _utc_to_local(s.end)
         return slices
 
-    def _fetch_web_events(self, start, end) -> list:
-        """Fetch web watcher events. Returns empty list if bucket doesn't exist."""
+    def _fetch_web_events(
+        self, start: datetime, end: datetime
+    ) -> List[Dict[str, Any]]:
+        """Fetch all web watcher buckets, preserving their browser source."""
         buckets = self.client.get_buckets()
-        web_bucket = None
-        for bid in buckets:
-            if bid.startswith("aw-watcher-web-"):
-                web_bucket = bid
-                break
-        if not web_bucket:
-            return []
-        try:
-            return self.client.get_events(web_bucket, start=start, end=end)
-        except Exception:
-            return []
+        result: List[Dict[str, Any]] = []
+        known_hostnames = {
+            bid.removeprefix("aw-watcher-window_")
+            for bid in buckets
+            if bid.startswith("aw-watcher-window_")
+        }
+        for bucket_id in sorted(bid for bid in buckets if bid.startswith("aw-watcher-web-")):
+            metadata = buckets.get(bucket_id) if isinstance(buckets, dict) else None
+            declared_hostname = (
+                str(metadata.get("hostname") or "")
+                if isinstance(metadata, dict)
+                else ""
+            )
+            if declared_hostname and declared_hostname != self.hostname:
+                continue
 
-    def _fetch_context_events(self, start, end) -> list:
+            suffix = bucket_id.removeprefix("aw-watcher-web-")
+            encoded_hostname = next(
+                (
+                    hostname
+                    for hostname in sorted(known_hostnames, key=len, reverse=True)
+                    if suffix.endswith(f"_{hostname}")
+                ),
+                None,
+            )
+            if encoded_hostname and encoded_hostname != self.hostname:
+                continue
+            browser_app = (
+                suffix[: -(len(encoded_hostname) + 1)]
+                if encoded_hostname
+                else suffix
+            )
+            try:
+                events = self.client.get_events(bucket_id, start=start, end=end)
+            except Exception:
+                continue
+            for event in events:
+                data = dict(event.data or {})
+                data["browser_app"] = browser_app
+                result.append(
+                    {
+                        "timestamp": event.timestamp,
+                        "duration": event.duration,
+                        "data": data,
+                    }
+                )
+        return result
+
+    def _fetch_context_events(self, start: datetime, end: datetime) -> List[Any]:
         """Fetch aw-coach context events. Returns empty list if bucket doesn't exist."""
         bucket = f"aw-coach-context_{self.hostname}"
         try:
@@ -414,7 +587,7 @@ class DataCollector:
         if bucket not in buckets:
             return []
         try:
-            return self.client.get_events(bucket, start=start, end=end)
+            return list(self.client.get_events(bucket, start=start, end=end))
         except Exception:
             return []
 

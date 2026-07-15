@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import logging
+import os
 import platform
 import subprocess
+import sys
 from typing import Optional
 
 logger = logging.getLogger(__name__)
@@ -13,14 +15,17 @@ logger = logging.getLogger(__name__)
 def _fallback_notify_send(title: str, body: str) -> bool:
     """Fallback using notify-send command."""
     try:
-        subprocess.run(
-            ["notify-send", title, body],
+        result = subprocess.run(
+            ["notify-send", "--", title, body],
             check=False,
             capture_output=True,
             timeout=5,
         )
+        if result.returncode != 0:
+            logger.warning("notify-send exited with status %s", result.returncode)
+            return False
         return True
-    except (FileNotFoundError, subprocess.TimeoutExpired) as e:
+    except (OSError, subprocess.TimeoutExpired) as e:
         logger.warning(f"notify-send failed: {e}")
         return False
 
@@ -69,21 +74,21 @@ def _listen_click(nid: int, url: str) -> None:
     A standalone subprocess gets its own connection + GLib main loop,
     which is the only reliable way to capture ActionInvoked on GNOME.
     """
-    # Escape the URL for safe insertion into the inline script.
-    safe_url = url.replace('"', '\\"')
-
-    script = f'''
+    script = '''
 import dbus
+import sys
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 import webbrowser
 
+notification_id = int(sys.argv[1])
+target_url = sys.argv[2]
 DBusGMainLoop(set_as_default=True)
 bus = dbus.SessionBus()
 
 def on_action(id, action):
-    if int(id) == {nid} and action in ("default", "open"):
-        webbrowser.open("{safe_url}")
+    if int(id) == notification_id and action in ("default", "open"):
+        webbrowser.open(target_url)
         loop.quit()
 
 bus.add_signal_receiver(
@@ -99,7 +104,7 @@ loop.run()
 '''
     try:
         subprocess.Popen(
-            ["python3", "-c", script],
+            [sys.executable, "-c", script, str(nid), url],
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
@@ -120,42 +125,66 @@ def send_notification(
     system = platform.system()
 
     if system == "Darwin":
+        script = """on run argv
+    display notification (item 2 of argv) with title (item 1 of argv)
+end run"""
         try:
-            script = f'display notification "{body}" with title "{title}"'
-            subprocess.run(
-                ["osascript", "-e", script],
+            result = subprocess.run(
+                ["osascript", "-e", script, "--", title, body],
                 check=False,
                 capture_output=True,
                 timeout=5,
             )
+            if result.returncode != 0:
+                logger.warning("osascript exited with status %s", result.returncode)
+                return False
             return True
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired) as e:
+            logger.warning("osascript notification failed: %s", e)
             return False
     elif system == "Windows":
         ps_script = (
             "[Windows.UI.Notifications.ToastNotificationManager, "
             "Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n"
+            "$titleText = [string]$env:AW_COACH_NOTIFICATION_TITLE\n"
+            "$bodyText = [string]$env:AW_COACH_NOTIFICATION_BODY\n"
             "$template = [Windows.UI.Notifications.ToastNotificationManager]"
             "::GetTemplateContent("
             "[Windows.UI.Notifications.ToastTemplateType]::ToastText02)\n"
             '$textNodes = $template.GetElementsByTagName("text")\n'
-            f'$textNodes.Item(0).AppendChild($template.CreateTextNode("{title}")) '
+            "$textNodes.Item(0).AppendChild($template.CreateTextNode($titleText)) "
             "| Out-Null\n"
-            f'$textNodes.Item(1).AppendChild($template.CreateTextNode("{body}")) '
+            "$textNodes.Item(1).AppendChild($template.CreateTextNode($bodyText)) "
             "| Out-Null\n"
             "$toast = [Windows.UI.Notifications.ToastNotification]::new($template)\n"
             "[Windows.UI.Notifications.ToastNotificationManager]"
             '::CreateToastNotifier("aw-coach").Show($toast)\n'
         )
         try:
-            subprocess.run(
-                ["powershell", "-Command", ps_script],
+            env = os.environ.copy()
+            env["AW_COACH_NOTIFICATION_TITLE"] = title
+            env["AW_COACH_NOTIFICATION_BODY"] = body
+            result = subprocess.run(
+                [
+                    "powershell",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    ps_script,
+                ],
                 check=False,
                 capture_output=True,
+                env=env,
                 timeout=10,
             )
+            if result.returncode != 0:
+                logger.warning(
+                    "PowerShell notification exited with status %s", result.returncode
+                )
+                return False
             return True
-        except Exception:
+        except (OSError, subprocess.TimeoutExpired) as e:
+            logger.warning("PowerShell notification failed: %s", e)
             return False
     elif system != "Linux":
         return False

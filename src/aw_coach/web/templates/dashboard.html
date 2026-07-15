@@ -1,28 +1,33 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="zh-CN">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AI Coach - {{ target_date }}</title>
-<script src="https://cdn.jsdelivr.net/npm/chart.js@4"></script>
 <style>
 :root {
-  --bg: #f7f8fb;
+  --bg: #f4f7fb;
   --panel: #ffffff;
-  --text: #172033;
-  --muted: #667085;
-  --border: #d9dee8;
+  --panel-soft: #f8fafc;
+  --text: #0f172a;
+  --muted: #5b6477;
+  --border: #d8deeb;
   --primary: #2563eb;
   --danger: #dc2626;
   --success: #059669;
+  --sidebar: #0f172a;
+  --sidebar-text: #e2e8f0;
 }
 @media (prefers-color-scheme: dark) {
   :root {
     --bg: #0f172a;
-    --panel: #182235;
-    --text: #eef2ff;
-    --muted: #a7b0c2;
+    --panel: #152138;
+    --panel-soft: #1b2947;
+    --text: #e5edff;
+    --muted: #a7b4ce;
     --border: #334155;
+    --sidebar: #0b1224;
+    --sidebar-text: #dbeafe;
   }
 }
 * { box-sizing: border-box; }
@@ -33,65 +38,131 @@ body {
   font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   line-height: 1.5;
 }
+.layout {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 250px minmax(0, 1fr);
+  gap: 16px;
+}
+@media (max-width: 980px) {
+  .layout { grid-template-columns: 1fr; }
+}
+.sidebar {
+  position: relative;
+  background: linear-gradient(180deg, #0f172a 0%, #0a1123 100%);
+  color: var(--sidebar-text);
+  padding: 20px;
+}
+.sidebar h2 {
+  margin: 0 0 4px;
+  font-size: 1rem;
+}
+.nav-title {
+  margin: 10px 0 14px;
+  color: #93c5fd;
+  font-size: 0.85rem;
+}
+.sidebar nav {
+  display: grid;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+.sidebar a {
+  color: #c7d2fe;
+  text-decoration: none;
+  padding: 8px 10px;
+  border: 1px solid #334155;
+  border-radius: 8px;
+}
+.sidebar .privacy-note {
+  font-size: 0.9rem;
+  color: #cbd5e1;
+}
+.privacy-note ul {
+  margin: 8px 0 0;
+  padding-left: 18px;
+}
+.privacy-note li {
+  margin-bottom: 6px;
+}
+
 main {
-  max-width: 1120px;
-  margin: 0 auto;
-  padding: 24px 16px 40px;
+  min-width: 0;
+  padding: 20px;
+  margin-right: 16px;
+}
+@media (max-width: 980px) {
+  main { margin-right: 0; }
 }
 header {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 16px;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
 }
-h1 {
-  margin: 0;
-  font-size: 1.5rem;
-  font-weight: 700;
+h1 { margin: 0; font-size: 1.55rem; }
+.date {
+  color: var(--muted);
+  margin-top: 6px;
 }
-.date { color: var(--muted); }
+.hero {
+  margin-bottom: 14px;
+}
+.hero-note {
+  margin: 6px 0 0;
+  color: var(--muted);
+}
+
+.overview-note {
+  margin-top: 10px;
+  color: var(--muted);
+}
+
 .cards {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
   gap: 10px;
-  margin-bottom: 18px;
+  margin-bottom: 14px;
 }
-.card, .chart-box, .section-body {
+.card, .chart-box, .section-body, .summary-panel {
   background: var(--panel);
   border: 1px solid var(--border);
   border-radius: 8px;
 }
 .card {
-  padding: 14px;
+  padding: 12px;
 }
 .value {
-  font-size: 1.55rem;
+  font-size: 1.45rem;
   font-weight: 700;
   color: var(--primary);
 }
 .label {
   margin-top: 3px;
   color: var(--muted);
-  font-size: 0.85rem;
+  font-size: 0.86rem;
 }
 .danger .value { color: var(--danger); }
-.charts {
+
+.section {
+  margin-top: 16px;
+}
+.section h2 {
+  margin: 0 0 8px;
+  font-size: 1.02rem;
+}
+.section-body {
+  padding: 12px;
+}
+.summary-grid {
   display: grid;
-  grid-template-columns: 1fr;
-  gap: 14px;
+  grid-template-columns: 1fr 1fr;
+  gap: 12px;
 }
-@media (min-width: 760px) {
-  .charts { grid-template-columns: 1fr 1fr; }
-}
-.chart-box {
-  min-height: 280px;
-  padding: 14px;
-}
+@media (max-width: 1000px) { .summary-grid { grid-template-columns: 1fr; } }
+
 .summary-panel {
+  min-height: 280px;
+  padding: 12px;
   display: flex;
   flex-direction: column;
-  min-height: 280px;
 }
 .summary-title {
   margin: 0;
@@ -99,9 +170,9 @@ h1 {
   font-weight: 700;
 }
 .summary-meta {
-  margin: 8px 0 14px;
+  margin: 6px 0 12px;
   color: var(--muted);
-  font-size: 0.88rem;
+  font-size: 0.86rem;
 }
 .summary-actions {
   display: flex;
@@ -135,19 +206,44 @@ h1 {
   border-radius: 8px;
   color: var(--text);
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 .summary-output ul {
   margin: 0;
   padding-left: 20px;
 }
-.section { margin-top: 22px; }
-.section h2 {
-  margin: 0 0 10px;
-  font-size: 1rem;
+.heatmap-legend { font-size: 0.82rem; color: var(--muted); }
+.heatmap-legend .key {
+  display: inline-block;
+  width: 12px;
+  height: 12px;
+  background: #22c55e;
+  margin-right: 4px;
+  vertical-align: -2px;
 }
-.section-body {
-  padding: 12px;
+.heatmap-grid {
+  display: grid;
+  grid-template-columns: repeat(12, 1fr);
+  gap: 6px;
+  width: min(920px, 100%);
 }
+.heatmap-cell {
+  aspect-ratio: 1.6;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: linear-gradient(
+    180deg,
+    rgba(34, 197, 94, var(--heat)),
+    rgba(16, 185, 129, 0.25)
+  );
+  color: #04311b;
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
 .timeline {
   display: flex;
   flex-direction: column;
@@ -161,12 +257,6 @@ h1 {
   border: 1px solid var(--border);
   border-left: 4px solid var(--primary);
   border-radius: 8px;
-}
-.timeline-clickable {
-  cursor: pointer;
-}
-.timeline-clickable:hover {
-  border-color: var(--primary);
 }
 .timeline-time {
   width: 96px;
@@ -187,91 +277,230 @@ h1 {
   font-size: 0.82rem;
   overflow-wrap: anywhere;
 }
-.suggestions ul {
+.empty, .note {
+  color: var(--muted);
   margin: 0;
-  padding-left: 20px;
 }
 .loop-item {
   color: var(--danger);
   padding: 4px 0;
 }
-.empty {
-  color: var(--muted);
+.suggestions ul {
   margin: 0;
+  padding-left: 20px;
 }
+.suggestions li { margin-bottom: 4px; }
 .correction-status {
   margin: 0 0 10px;
   color: var(--success);
   font-size: 0.9rem;
 }
 .correction-status.error { color: var(--danger); }
+.correction-control {
+  display: inline-block;
+  margin-top: 8px;
+}
+.correction-select {
+  min-height: 36px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: var(--panel);
+  color: var(--text);
+  padding: 5px 28px 5px 8px;
+}
+.correction-select:focus-visible, .summary-button:focus-visible {
+  outline: 3px solid color-mix(in srgb, var(--primary) 35%, transparent);
+  outline-offset: 2px;
+}
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+.breakdown-row { margin: 12px 0; }
+.breakdown-label {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  color: var(--muted);
+  font-size: 0.86rem;
+}
+.breakdown-track {
+  height: 12px;
+  margin-top: 5px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--border);
+}
+.breakdown-track span {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: inherit;
+}
+.evidence-list { margin: 6px 0 0; padding-left: 20px; }
+.evidence-list li { margin-bottom: 4px; }
+.visual-timeline-list {
+  display: flex;
+  flex-direction: column;
+}
+.visual-timeline-item {
+  display: grid;
+  grid-template-columns: 128px 1fr;
+  gap: 18px;
+  min-height: 112px;
+}
+.visual-timeline-marker {
+  position: relative;
+  color: var(--muted);
+  font-weight: 700;
+  font-size: 0.9rem;
+}
+.visual-timeline-marker::before {
+  content: "";
+  position: absolute;
+  top: 22px;
+  right: -10px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--primary);
+}
+.visual-timeline-marker::after {
+  content: "";
+  position: absolute;
+  top: 34px;
+  right: -6px;
+  bottom: 0;
+  width: 2px;
+  background: rgba(16, 185, 129, 0.25);
+}
+.visual-timeline-card {
+  padding: 16px 18px;
+  margin-bottom: 18px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel);
+}
+.visual-timeline-summary {
+  color: var(--text);
+  font-weight: 650;
+  line-height: 1.65;
+}
+.visual-timeline-meta {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
 </style>
 </head>
 <body>
-<main>
-  <header>
-    <h1>AI Coach Dashboard</h1>
-    <div class="date">{{ target_date }}</div>
-  </header>
-
-  <section class="cards">
-    <div class="card"><div class="value">{{ effective_hours }}h</div><div class="label">有效工作</div></div>
-    <div class="card"><div class="value">{{ deep_work_hours }}h</div><div class="label">深度工作</div></div>
-    <div class="card"><div class="value">{{ focus_score }}</div><div class="label">专注得分</div></div>
-    <div class="card"><div class="value">{{ productivity_score }}</div><div class="label">生产力得分</div></div>
-    <div class="card danger"><div class="value">{{ switch_count }}</div><div class="label">任务切换</div></div>
-    <div class="card danger"><div class="value">{{ death_loop_count }}</div><div class="label">切换循环</div></div>
-  </section>
-
-  <section class="charts">
-    <div class="chart-box"><canvas id="pieChart"></canvas></div>
-    <div class="chart-box summary-panel">
-      <div>
-        <p class="summary-title">AI 总结</p>
-        <p class="summary-meta">{{ ai_summary_hint }}</p>
-      </div>
-      <div class="summary-actions">
-        <button id="ai-summary-button" class="summary-button" type="button" {{ ai_summary_disabled }}>生成总结</button>
-        <span id="ai-summary-status" class="summary-status"></span>
-      </div>
-      <div id="ai-summary-output" class="summary-output">{{ ai_summary_placeholder }}</div>
+<div class="layout">
+  <aside id="workbench-sidebar" class="sidebar">
+    <h2>AI 工作台</h2>
+    <div class="nav-title">左侧功能导航</div>
+    <nav>
+      <a href="#overview">工作总览</a>
+      <a href="#timeline">时间线</a>
+      <a href="#visual-timeline">视觉时间线</a>
+      <a href="#heatmap">时间热力图</a>
+      <a href="#evidence-panel">截图证据</a>
+      <a href="#suggestions">建议</a>
+    </nav>
+    <div class="privacy-note">
+      <strong>隐私与安全</strong>
+      <ul>
+        <li>截图与视觉识别默认关闭</li>
+        <li>原始截图不在本地持久化</li>
+        <li>开启视觉后会发送到所配置的模型服务</li>
+      </ul>
     </div>
-  </section>
+  </aside>
 
-  <section class="section">
-    <h2>时间线</h2>
-    {{ correction_panel }}
-    <div class="timeline">{{ timeline_html }}</div>
-  </section>
+  <main>
+    <header class="hero" id="workbench-hero">
+      <h1>AI Coach Dashboard</h1>
+      <p class="hero-note">今日工作 / 汇报自动化 · 数据仅用于日报分析。</p>
+      <div class="date">{{ target_date }}</div>
+      <p class="overview-note">{{ workbench_summary }}</p>
+    </header>
 
-  <section class="section">
-    <h2>切换循环</h2>
-    <div class="section-body">{{ death_loops_html }}</div>
-  </section>
+    <section id="overview" class="section">
+      <div class="cards">
+        <div class="card"><div class="value">{{ effective_hours }}</div><div class="label">有效工作时长</div></div>
+        <div class="card" title="连续工作链，允许配置范围内的短暂 AFK 或未知活动空档"><div class="value">{{ continuous_focus_hours }}</div><div class="label">连续专注</div></div>
+        <div class="card"><div class="value">{{ focus_score }}</div><div class="label">专注分数（{{ focus_level }}）</div></div>
+        <div class="card"><div class="value">{{ productivity_score }}</div><div class="label">生产力分数</div></div>
+        <div class="card"><div class="value">{{ deep_work_ratio }}</div><div class="label">深度占比</div></div>
+        <div class="card danger"><div class="value">{{ switch_count }}</div><div class="label">活动切换</div></div>
+        <div class="card danger"><div class="value">{{ death_loop_count }}</div><div class="label">切换循环</div></div>
+        <div class="card"><div class="value">{{ top_activity }}</div><div class="label">主要活动</div></div>
+      </div>
+      <div class="summary-grid">
+        <div class="chart-box" aria-label="活动时间分布">
+          <p class="summary-title">时间分布</p>
+          {{ breakdown_html }}
+        </div>
+        <div class="summary-panel">
+          <div>
+            <p class="summary-title">AI 总结</p>
+            <p class="summary-meta">{{ ai_summary_hint }}</p>
+          </div>
+          <div class="summary-actions">
+            <button id="ai-summary-button" class="summary-button" type="button" {{ ai_summary_disabled }}>生成总结</button>
+            <span id="ai-summary-status" class="summary-status"></span>
+          </div>
+          <div id="ai-summary-output" class="summary-output">{{ ai_summary_placeholder }}</div>
+        </div>
+      </div>
+    </section>
 
-  <section class="section">
-    <h2>建议</h2>
-    <div class="section-body suggestions"><ul>{{ suggestions_html }}</ul></div>
-  </section>
-</main>
+    <section id="heatmap" class="section">
+      <h2>活动热力图（按小时）</h2>
+      <p class="heatmap-legend"><span class="key"></span>绿色强度表示该小时活动时长（单位：分钟）</p>
+      <div id="activity-heatmap" class="chart-box">{{ heatmap_html }}</div>
+    </section>
 
-<script>
-new Chart(document.getElementById("pieChart"), {
-  type: "doughnut",
-  data: {
-    labels: {{ labels_json }},
-    datasets: [{
-      data: {{ values_json }},
-      backgroundColor: ["#2563eb", "#d97706", "#059669", "#7c3aed", "#dc2626", "#64748b"],
-      borderWidth: 0
-    }]
-  },
-  options: {
-    responsive: true,
-    plugins: { title: { display: true, text: "时间分布" }, legend: { position: "bottom" } }
-  }
-});
-</script>
-<script>{{ interactive_script }}</script>
+    <section id="timeline" class="section">
+      <h2>时间线 / 片段</h2>
+      {{ correction_panel }}
+      <div class="section-body">
+        <div class="timeline">{{ timeline_html }}</div>
+      </div>
+    </section>
+
+    <section id="visual-timeline" class="section">
+      <h2>视觉活动时间线</h2>
+      <div class="section-body">
+        <div id="visual-timeline-list" class="visual-timeline-list">
+          {{ visual_timeline_html }}
+        </div>
+      </div>
+    </section>
+
+    <section id="evidence-panel" class="section">
+      <h2>截图证据 / 洞察</h2>
+      <div class="section-body evidence-section">{{ evidence_panel_html }}</div>
+    </section>
+
+    <section class="section">
+      <h2>切换环路</h2>
+      <div class="section-body">{{ death_loops_html }}</div>
+    </section>
+
+    <section id="suggestions" class="section">
+      <h2>建议</h2>
+      <div class="section-body suggestions"><ul>{{ suggestions_html }}</ul></div>
+    </section>
+  </main>
+</div>
+
+{{ interactive_script_tag }}
 </body>
 </html>

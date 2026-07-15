@@ -112,7 +112,7 @@ class ChainAnalyzer:
         for m in modes:
             mode_counts[m] = mode_counts.get(m, 0) + 1
         total = len(modes)
-        dominant = max(mode_counts, key=mode_counts.get)
+        dominant = max(mode_counts, key=lambda mode: mode_counts[mode])
         dominant_ratio = mode_counts[dominant] / total
 
         # Deep coding block: >70% coding, low fragmentation
@@ -224,7 +224,7 @@ class ChainAnalyzer:
             return 0.0
 
         # Mode switches per record, with exemptions for reasonable work-flow transitions
-        switches = 0
+        switches = 0.0
         for i in range(len(modes) - 1):
             a, b = modes[i], modes[i + 1]
             if a == b:

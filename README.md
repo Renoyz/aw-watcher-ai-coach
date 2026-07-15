@@ -14,14 +14,13 @@ summaries, and task perception.
 - Runs an optional background daemon and web dashboard.
 - Tracks semantic context, process context, Git context, task signals, and optional screenshots.
 - Provides proactive assistance through an inbox and policy gate.
-- Supports Windows autostart diagnostics for Task Scheduler and Run key setups.
 
 ## Requirements
 
 - Python 3.9 or newer.
 - ActivityWatch running locally.
 - Optional: an OpenAI-compatible API key for hybrid or LLM-backed features.
-- Optional on Windows: Git and PowerShell for service/autostart workflows.
+- Optional on Windows: Git and PowerShell for context capture and notifications.
 
 ## Install For Development
 
@@ -81,17 +80,8 @@ project virtualenv:
 PYTHONPATH=src .venv/bin/python -m aw_coach.daemon
 ```
 
-On Windows, install and inspect autostart:
-
-```powershell
-aw-coach service install
-aw-coach service start
-aw-coach service status
-aw-coach service logs --lines 50
-```
-
-The Windows installer first tries Task Scheduler. If normal user permissions cannot
-register the task, it falls back to the current-user Run key.
+There is currently no built-in `aw-coach service` command. On Windows, run
+`aw-coach-daemon` directly or configure Task Scheduler manually.
 
 ## Configuration
 
@@ -106,6 +96,7 @@ Example:
 ```toml
 [ai]
 backend = "hybrid"   # rule_only | hybrid | openai
+max_remote_classifications_per_hour = 8  # 0 disables remote hourly refinement
 
 [ai.openai]
 api_key = "${DEEPSEEK_API_KEY}"
@@ -148,6 +139,17 @@ capture_git = true
 
 [screenshot]
 enabled = false
+
+[vision]
+enabled = false
+provider = "openai_compatible"
+api_key = "${KIMI_API_KEY}"
+base_url = "https://api.moonshot.cn/v1"
+model = "kimi-k2.7-code"
+interval_minutes = 10
+max_per_hour = 6
+max_per_day = 72
+min_confidence = 0.55
 ```
 
 With the default `hybrid` backend, the classifier stays local-only until
@@ -160,31 +162,43 @@ classification instead of making external calls.
 | --- | --- |
 | `aw-coach inbox list/dismiss/accept` | Proactive assistance inbox |
 | `aw-coach insights DATE [--rebuild --json]` | End-of-day background observations |
-| `aw-coach task list/timeline/explain/rebuild/confirm/set/review` | Task timeline, replay, and calibration |
+| `aw-coach task list/timeline/explain/rebuild/confirm/set/clear/review` | Task timeline, replay, and calibration |
 | `aw-coach debug-day DATE` | Replay diagnostics for raw slices, rules, and task sessions |
 | `aw-coach serve` | Interactive web dashboard |
 | `aw-coach cost` | LLM cost statistics |
 | `aw-coach health` | Daemon, delivery, and schedule health |
 | `aw-coach config show/set/path` | Configuration management |
-| `aw-coach service status/logs` | Windows service diagnostics |
 
 ## Privacy Notes
 
 This tool is local-first, but it can still process sensitive local activity metadata.
 
 - ActivityWatch event data stays in your local ActivityWatch database.
-- AI calls are controlled by the configured backend.
+- AI calls are controlled by the configured backend. Hybrid mode can send uncertain,
+  non-sensitive activity metadata when an API key is configured; rule-only stays local.
+- Local report servers use a one-time bootstrap URL and a localhost session cookie.
+- Local coach state is stored under
+  `~/.local/share/activitywatch/aw-watcher-ai-coach/` with user-only permissions.
+  Before a schema upgrade, the SQLite database is copied to a timestamped
+  `aw-coach.db.bak-vN-*` backup in the same directory.
+- Legacy processed AI queue rows are removed, unprocessed rows expire after 7 days,
+  semantic-state snapshots expire after 30 days, and delivery logs after 90 days.
+  Persisted OCR text is redacted.
 - Context capture stores local cwd, Git repo/branch, and a command summary only;
   it does not read file contents.
 - Screenshot analysis is optional and disabled by default.
+- When both screenshot capture and remote vision are explicitly enabled, the
+  screenshot is sent in memory to the configured vision endpoint. Raw images are
+  not written to disk or SQLite; structured event metadata, OCR, and model output are.
+- Vision credentials are independent from `ai.openai.api_key` and never fall back to
+  the DeepSeek/OpenAI text-model credential.
 - Built-in rules can mark sensitive contexts as `skip_screenshot`.
 - Do not commit local databases, reports, screenshots, logs, or secrets.
 
 ## Development Checks
 
 ```bash
-python -m ruff check .
-PYTHONPATH=src python -m pytest tests/ -p no:anyio -q
+./scripts/verify.sh
 ```
 
 ## GitHub Workflow

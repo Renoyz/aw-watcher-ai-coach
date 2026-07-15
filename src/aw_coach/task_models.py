@@ -4,14 +4,24 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import asdict, dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 
 def stable_session_uid(task_id: str, started_at: datetime) -> str:
     """Return a deterministic id for the same task session start."""
-    raw = f"{task_id}|{started_at.isoformat()}"
+    if started_at.tzinfo is None:
+        started_at = started_at.astimezone()
+    canonical_start = started_at.astimezone(timezone.utc).isoformat()
+    raw = f"{task_id}|{canonical_start}"
     return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def task_local_date(started_at: datetime) -> str:
+    """Return the user's local calendar date for a session start."""
+    if started_at.tzinfo is not None and started_at.utcoffset() is not None:
+        started_at = started_at.astimezone()
+    return started_at.date().isoformat()
 
 
 @dataclass
@@ -47,16 +57,25 @@ class TaskSession:
     confidence: float = 0.0
     evidence: List[TaskEvidence] = field(default_factory=list)
     source: Dict[str, Any] = field(default_factory=dict)
-    version: int = 1
+    local_date: Optional[str] = None
+    last_observed_at: Optional[datetime] = None
+    version: int = 2
 
     def __post_init__(self) -> None:
         if not self.session_uid:
             self.session_uid = stable_session_uid(self.task_id, self.started_at)
+        if not self.local_date:
+            self.local_date = task_local_date(self.started_at)
+        if self.last_observed_at is None:
+            self.last_observed_at = self.ended_at or self.started_at
 
     def to_dict(self) -> Dict:
         d = asdict(self)
         d["started_at"] = self.started_at.isoformat()
         d["ended_at"] = self.ended_at.isoformat() if self.ended_at else None
+        d["last_observed_at"] = (
+            self.last_observed_at.isoformat() if self.last_observed_at else None
+        )
         return d
 
     @classmethod
@@ -78,7 +97,9 @@ class TaskSession:
                     confidence=float(item.get("confidence") or 0.0),
                 )
             )
-        source = data.get("source") if isinstance(data.get("source"), dict) else {}
+        source: Dict[str, Any] = (
+            dict(data["source"]) if isinstance(data.get("source"), dict) else {}
+        )
 
         return cls(
             session_uid=data.get("session_uid"),
@@ -95,6 +116,8 @@ class TaskSession:
             confidence=float(data.get("confidence") or 0.0),
             evidence=evidence,
             source=source,
+            local_date=data.get("local_date"),
+            last_observed_at=_parse_datetime(data.get("last_observed_at")),
             version=int(data.get("version") or 1),
         )
 
