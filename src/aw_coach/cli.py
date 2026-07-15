@@ -2107,7 +2107,7 @@ def _correct_review(
 @click.option("--open/--no-open", "open_browser", default=True, help="Open browser automatically")
 @click.argument("date", default="today")
 def serve(port: int, open_browser: bool, date: str) -> None:
-    """Start an interactive local dashboard with correction API."""
+    """Start the unified visual timeline dashboard and correction API."""
     import time
     import webbrowser
 
@@ -2122,10 +2122,11 @@ def serve(port: int, open_browser: bool, date: str) -> None:
     except Exception as e:
         raise click.ClickException(f"Could not start dashboard server: {e}") from e
 
-    click.echo("AI Coach Web 已启动")
-    click.echo(f"访问地址: {server.bootstrap_url}")
+    click.echo("AI Coach 视觉工作台已启动")
+    click.echo(f"统一入口: {server.bootstrap_url}")
+    click.echo(f"旧版回退: {server.url}legacy.html（需使用同一浏览器会话）")
     click.echo("纠错接口仅接受已认证页面发起的同源请求。")
-    click.echo("提示: 点击时间线条目可修改分类，纠错会写入本地 SQLite。")
+    click.echo("提示: 工作阶段、视觉证据、纠错、行动中心和日报均在此入口中。")
     click.echo("停止服务: Ctrl+C")
     if open_browser:
         webbrowser.open(server.bootstrap_url)

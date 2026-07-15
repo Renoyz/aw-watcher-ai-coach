@@ -68,6 +68,66 @@ def _authenticated_opener(server):
     return opener, origin
 
 
+def test_interactive_server_uses_visual_timeline_home_and_keeps_legacy(tmp_path):
+    daily_dir = tmp_path / "daily"
+    daily_dir.mkdir()
+    (daily_dir / "2026-05-30.md").write_text(
+        "# 当日日报\n\n视觉阶段已接入 <script>alert(1)</script>",
+        encoding="utf-8",
+    )
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path,
+        analysis=AnalysisConfig(),
+        screenshot=SimpleNamespace(enabled=True),
+        vision=SimpleNamespace(enabled=True, min_confidence=0.55),
+    )
+    with patch.object(DataCollector, "__init__", lambda self, **kw: None), \
+         patch.object(DataCollector, "fetch_range", return_value=[_slice()]):
+        server = InteractiveReportServer(cfg, date(2026, 5, 30), port=0)
+        server.start()
+        try:
+            opener, _origin = _authenticated_opener(server)
+            with opener.open(server.url, timeout=5) as response:
+                home = response.read().decode("utf-8")
+                csp = response.headers["Content-Security-Policy"]
+            with opener.open(
+                f"{server.url}assets/visual-timeline.css", timeout=5
+            ) as response:
+                css = response.read().decode("utf-8")
+                css_type = response.headers["Content-Type"]
+            with opener.open(
+                f"{server.url}assets/visual-timeline.js", timeout=5
+            ) as response:
+                script = response.read().decode("utf-8")
+                script_type = response.headers["Content-Type"]
+            with opener.open(f"{server.url}legacy.html", timeout=5) as response:
+                legacy = response.read().decode("utf-8")
+            with opener.open(
+                f"{server.url}reports/2026-05-30.html", timeout=5
+            ) as response:
+                report = response.read().decode("utf-8")
+        finally:
+            server.stop()
+
+    assert "视觉工作回顾" in home
+    assert 'body data-default-date="2026-05-30"' in home
+    assert 'href="assets/visual-timeline.css"' in home
+    assert 'src="assets/visual-timeline.js"' in home
+    assert "workbench-sidebar" not in home
+    assert "script-src 'self'" in csp
+    assert "style-src 'self' 'unsafe-inline'" in csp
+    assert css_type == "text/css; charset=utf-8"
+    assert ":root" in css
+    assert script_type == "text/javascript; charset=utf-8"
+    assert "/api/v2/day" in script
+    assert "workbench-sidebar" in legacy
+    assert "/api/corrections" in legacy
+    assert "当日日报" in report
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in report
+    assert "<script>alert(1)</script>" not in report
+
+
 def test_dashboard_templates_are_package_data():
     template_dir = resources.files("aw_coach").joinpath("web", "templates")
 

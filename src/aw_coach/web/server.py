@@ -1,8 +1,9 @@
-"""Temporary interactive web server for dashboard corrections."""
+"""Unified interactive web server for the AI Coach dashboard."""
 
 from __future__ import annotations
 
 import hmac
+import html as html_lib
 import json
 import logging
 import secrets
@@ -11,6 +12,7 @@ from datetime import date as date_type
 from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import resources
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -23,7 +25,7 @@ from aw_coach.rules.engine import RuleEngine
 from aw_coach.storage import Storage
 from aw_coach.time_utils import format_local_timestamp, parse_stored_timestamp
 from aw_coach.vision_timeline import build_visual_timeline
-from aw_coach.web.dashboard import dashboard_html
+from aw_coach.web.dashboard import dashboard_html, render_template
 from aw_coach.web.data import (
     DashboardConflictError,
     DashboardDataService,
@@ -44,7 +46,21 @@ class InteractiveReportServer:
         self.port = port
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
-        self._html = ""
+        self._home_html = render_template(
+            "dashboard_v2.html", {"target_date": target.isoformat()}
+        )
+        self._legacy_html = ""
+        static_dir = resources.files("aw_coach").joinpath("web").joinpath("static")
+        self._assets = {
+            "/assets/visual-timeline.css": (
+                static_dir.joinpath("visual-timeline.css").read_bytes(),
+                "text/css; charset=utf-8",
+            ),
+            "/assets/visual-timeline.js": (
+                static_dir.joinpath("visual-timeline.js").read_bytes(),
+                "text/javascript; charset=utf-8",
+            ),
+        }
         self._slices: List[Any] = []
         self._rules: List[Any] = []
         self._analysis: Optional[Any] = None
@@ -100,7 +116,7 @@ class InteractiveReportServer:
             ]
             analysis = PatternAnalyzer(self.config.analysis).analyze(slices, rules)
             timeline = build_slice_timeline(slices, rules)
-            html = dashboard_html(
+            legacy_html = dashboard_html(
                 self.config,
                 self.target,
                 analysis,
@@ -113,7 +129,7 @@ class InteractiveReportServer:
             self._rules = rules
             self._analysis = analysis
             self._timeline_by_id = {item["id"]: item for item in timeline}
-            self._html = html
+            self._legacy_html = legacy_html
 
     def start(self) -> None:
         if self._httpd is not None:
@@ -140,14 +156,27 @@ class InteractiveReportServer:
                             {"error": "Dashboard data unavailable"}, status=500
                         )
                     return
-                if path in {"/", "/index.html"}:
+                if path in {"/", "/index.html", "/index-v2.html"}:
+                    self._send_html(server._home_html)
+                    return
+                if path == "/legacy.html":
                     try:
                         server.refresh()
                     except Exception:
                         logger.exception("Dashboard refresh failed")
                         self._send_json({"error": "Dashboard refresh failed"}, status=503)
                         return
-                    self._send_html(server._html)
+                    self._send_html(server._legacy_html)
+                    return
+                if path in server._assets:
+                    body, content_type = server._assets[path]
+                    self._send_bytes(body, content_type)
+                    return
+                if path.startswith("/reports/"):
+                    try:
+                        self._send_html(server.get_report_page(path))
+                    except DashboardNotFoundError:
+                        self.send_error(404)
                     return
                 if path == "/api/timeline":
                     try:
@@ -401,8 +430,8 @@ class InteractiveReportServer:
                 self.send_header(
                     "Content-Security-Policy",
                     "default-src 'none'; "
-                    f"script-src 'nonce-{server._script_nonce}'; "
-                    "style-src 'unsafe-inline'; connect-src 'self'; "
+                    f"script-src 'self' 'nonce-{server._script_nonce}'; "
+                    "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
                     "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; "
                     "form-action 'none'",
                 )
@@ -486,11 +515,19 @@ class InteractiveReportServer:
 
             def _send_html(self, body: str, status: int = 200) -> None:
                 data = body.encode("utf-8")
+                self._send_bytes(data, "text/html; charset=utf-8", status)
+
+            def _send_bytes(
+                self,
+                body: bytes,
+                content_type: str,
+                status: int = 200,
+            ) -> None:
                 self.send_response(status)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(data)
+                self.wfile.write(body)
 
             def _send_json(self, body: dict, status: int = 200) -> None:
                 data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -550,6 +587,29 @@ class InteractiveReportServer:
             "original_type": source_rule.activity_type,
             "corrected_type": corrected_type,
         }
+
+    def get_report_page(self, path: str) -> str:
+        prefix = "/reports/"
+        suffix = ".html"
+        if not path.startswith(prefix) or not path.endswith(suffix):
+            raise DashboardNotFoundError("Daily report not found")
+        day = path[len(prefix) : -len(suffix)]
+        try:
+            target = date_type.fromisoformat(day)
+        except ValueError as exc:
+            raise DashboardNotFoundError("Daily report not found") from exc
+        report_path = self.config.reports_dir / "daily" / f"{target.isoformat()}.md"
+        try:
+            markdown = report_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise DashboardNotFoundError("Daily report not found") from exc
+        return render_template(
+            "report.html",
+            {
+                "target_date": target.isoformat(),
+                "report_markdown": html_lib.escape(markdown, quote=True),
+            },
+        )
 
     def get_dashboard_v2(self, raw_path: str) -> dict:
         parsed = urlparse(raw_path)

@@ -55,7 +55,7 @@ aw-coach task timeline today
 aw-coach task explain today
 aw-coach task rebuild yesterday
 aw-coach debug-day yesterday
-aw-coach serve           # 交互式 Web 仪表盘
+aw-coach serve           # 统一视觉工作台（默认 http://127.0.0.1:5601）
 ```
 
 如果 `aw-coach` 不在 `PATH` 中：
@@ -175,16 +175,18 @@ min_confidence = 0.55
 | `aw-coach insights DATE [--rebuild --json]` | 日终后台额外观察 |
 | `aw-coach task list/timeline/explain/rebuild/confirm/set/clear/review` | 任务时间轴、回放与校准 |
 | `aw-coach debug-day DATE` | 原始切片、规则和任务会话的回放诊断 |
-| `aw-coach serve` | 交互式 Web 仪表盘 |
+| `aw-coach serve` | 统一视觉工作台、视觉证据、纠错、行动中心与日报入口 |
 | `aw-coach cost` | LLM 成本统计 |
 | `aw-coach health` | daemon、推送与调度健康概览 |
 | `aw-coach config show/set/path` | 配置管理 |
 | `aw-coach service install/start/stop/status/logs/uninstall` | Windows 服务管理 |
 
-常驻服务的首页现在以融合工作阶段为主时间线，ActivityWatch 原始记录按需分页加载；
-阶段详情会区分窗口、任务和结构化视觉证据，并支持关键标记、分类纠正与撤销。
-迁移期间可通过同一认证会话访问 `legacy.html` 回退到旧仪表盘。
-服务启动后会把权限为 `0600` 的一次性访问地址写入
+`aw-coach serve` 是统一的交互入口，默认在 `127.0.0.1:5601` 启动。首页以融合工作阶段为
+主时间线，ActivityWatch 原始记录按需分页加载；阶段详情会区分窗口、任务和结构化视觉证据，
+并支持关键标记、分类纠正、撤销、行动中心和文件日报。同一认证会话可访问
+`legacy.html` 回退到旧仪表盘。
+
+常驻 daemon 仍为通知详情提供后台报告服务；启动后会把权限为 `0600` 的一次性访问地址写入
 `~/.local/share/activitywatch/aw-watcher-ai-coach/reports/.dashboard-url`。
 
 ## 隐私说明

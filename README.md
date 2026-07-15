@@ -57,7 +57,7 @@ aw-coach task timeline today
 aw-coach task explain today
 aw-coach task rebuild yesterday
 aw-coach debug-day yesterday
-aw-coach serve
+aw-coach serve           # Unified visual workbench (http://127.0.0.1:5601)
 ```
 
 If `aw-coach` is not on `PATH`, run with `PYTHONPATH=src`:
@@ -182,18 +182,20 @@ classification instead of making external calls.
 | `aw-coach insights DATE [--rebuild --json]` | End-of-day background observations |
 | `aw-coach task list/timeline/explain/rebuild/confirm/set/clear/review` | Task timeline, replay, and calibration |
 | `aw-coach debug-day DATE` | Replay diagnostics for raw slices, rules, and task sessions |
-| `aw-coach serve` | Interactive web dashboard |
+| `aw-coach serve` | Unified visual timeline, evidence, corrections, action center, and reports |
 | `aw-coach cost` | LLM cost statistics |
 | `aw-coach health` | Daemon, delivery, and schedule health |
 | `aw-coach config show/set/path` | Configuration management |
 | `aw-coach service install/start/stop/status/logs/uninstall` | Windows service management |
 
-The daemon dashboard now uses fused work stages as its primary timeline and lazily
-paginates raw ActivityWatch events. Stage details separate window, task, and
-structured visual evidence and support key markers, corrections, and undo. During
-the migration window, `legacy.html` remains available in the same authenticated
-session as a rollback view.
-At startup, the service writes a mode-`0600` one-time launch URL to
+`aw-coach serve` is the canonical interactive entry point and listens on
+`127.0.0.1:5601` by default. It uses fused work stages as its primary timeline,
+lazily paginates raw ActivityWatch events, and includes visual evidence, key markers,
+corrections, undo, the action center, and file reports. `legacy.html` remains
+available in the same authenticated session as a rollback view.
+
+The daemon keeps its background report server for notification details. At startup,
+it writes a mode-`0600` one-time launch URL to
 `~/.local/share/activitywatch/aw-watcher-ai-coach/reports/.dashboard-url`.
 
 ## Privacy Notes
