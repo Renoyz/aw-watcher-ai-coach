@@ -12,7 +12,7 @@ from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from copy import deepcopy
 from datetime import date, datetime, timedelta, timezone
 from functools import partial
-from threading import Lock
+from threading import Event, Lock
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -93,6 +93,7 @@ class CoachScheduler:
         self.reporter = ReportGenerator(config)
         self._collector: Optional[DataCollector] = None
         self._running = False
+        self._stop_event = Event()
         self._bucket_created = False
         self._storage: Optional["Storage"] = None
 
@@ -1870,6 +1871,7 @@ class CoachScheduler:
             logger.debug("Failed to persist last_hourly", exc_info=True)
 
     def run(self) -> None:
+        self._stop_event.clear()
         self._running = True
         signal.signal(signal.SIGINT, self._shutdown)
         signal.signal(signal.SIGTERM, self._shutdown)
@@ -1950,7 +1952,7 @@ class CoachScheduler:
             except Exception:
                 logger.debug("Summary poll failed", exc_info=True)
             self._run_due_cron_jobs(now)
-            time.sleep(60)
+            self._stop_event.wait(60)
 
     @staticmethod
     def _prev_hour_boundary(dt: datetime) -> datetime:
@@ -1958,6 +1960,9 @@ class CoachScheduler:
 
     def _shutdown(self, signum, frame) -> None:
         logger.info("Shutting down scheduler...")
+        stop_event = getattr(self, "_stop_event", None)
+        if stop_event is not None:
+            stop_event.set()
         try:
             now = datetime.now()
             last_boundary = self._prev_hour_boundary(now)
