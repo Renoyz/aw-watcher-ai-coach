@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from aw_coach.task_models import TaskSession, stable_session_uid, task_local_date
 from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 15
 
 INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
 MESSAGE_STATUSES = frozenset({"unread", "read"})
@@ -276,6 +276,25 @@ class Storage:
             except Exception:
                 self._conn.rollback()
                 raise
+
+        if version < 15:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 15:
+                    self._migrate_visual_timeline()
+                    self._conn.execute("PRAGMA user_version = 15")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         self._conn.commit()
 
     def _backup_before_migration(self, version: int) -> None:
@@ -338,6 +357,36 @@ class Storage:
     def _add_column_if_missing(self, table: str, name: str, definition: str) -> None:
         if name not in self._table_columns(table):
             self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+    def _migrate_visual_timeline(self) -> None:
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS stage_annotations (
+                stage_key TEXT PRIMARY KEY,
+                local_date TEXT NOT NULL,
+                is_key INTEGER NOT NULL DEFAULT 0,
+                corrected_type TEXT,
+                version INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_stage_annotations_date
+                ON stage_annotations(local_date);
+            CREATE TABLE IF NOT EXISTS stage_correction_actions (
+                id INTEGER PRIMARY KEY,
+                stage_key TEXT NOT NULL,
+                local_date TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                original_type TEXT NOT NULL,
+                corrected_type TEXT NOT NULL,
+                affected_keys_json TEXT NOT NULL DEFAULT '[]',
+                previous_json TEXT NOT NULL DEFAULT '{}',
+                linked_inbox_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                undone_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_stage_correction_actions_stage
+                ON stage_correction_actions(stage_key, status);
+        """)
 
     def _migrate_task_session_ledger(self) -> None:
         self._add_column_if_missing("task_sessions", "session_uid", "TEXT")
@@ -1118,15 +1167,24 @@ class Storage:
         # Preserve its metadata for compatibility while removing captured text.
         if self._table_exists("screenshot_events"):
             columns = self._table_columns("screenshot_events")
-            assignments = []
             if "ocr_text" in columns:
-                assignments.append("ocr_text = NULL")
+                self._conn.execute("UPDATE screenshot_events SET ocr_text = NULL")
             if "vision_json" in columns:
-                assignments.append("vision_json = '{}'")
-            if assignments:
-                self._conn.execute(
-                    f"UPDATE screenshot_events SET {', '.join(assignments)}"
-                )
+                rows = self._conn.execute(
+                    "SELECT id, vision_json FROM screenshot_events"
+                ).fetchall()
+                for row in rows:
+                    redacted = json.dumps(
+                        self._safe_vision_payload(
+                            self._safe_json_dict(row["vision_json"])
+                        ),
+                        ensure_ascii=False,
+                    )
+                    if redacted != row["vision_json"]:
+                        self._conn.execute(
+                            "UPDATE screenshot_events SET vision_json = ? WHERE id = ?",
+                            (redacted, row["id"]),
+                        )
 
     @staticmethod
     def _redact_sensitive_state_json(raw: str) -> str:
@@ -1259,6 +1317,298 @@ class Storage:
             (min_count,),
         ).fetchall()
         return [dict(row) for row in rows]
+
+    # === Visual work-stage annotations ===
+
+    def get_stage_annotations(self, day: str) -> Dict[str, Dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT stage_key, local_date, is_key, corrected_type, version, updated_at "
+            "FROM stage_annotations WHERE local_date = ?",
+            (day,),
+        ).fetchall()
+        return {
+            str(row["stage_key"]): {
+                **dict(row),
+                "is_key": bool(row["is_key"]),
+            }
+            for row in rows
+        }
+
+    def set_stage_key(
+        self,
+        stage_key: str,
+        day: str,
+        is_key: bool,
+        expected_version: int,
+    ) -> Dict[str, Any]:
+        current = self._conn.execute(
+            "SELECT version FROM stage_annotations WHERE stage_key = ?",
+            (stage_key,),
+        ).fetchone()
+        version = int(current["version"] if current else 0)
+        if version != int(expected_version):
+            raise ValueError("Stage version conflict")
+        self._conn.execute(
+            "INSERT INTO stage_annotations "
+            "(stage_key, local_date, is_key, version, updated_at) "
+            "VALUES (?, ?, ?, 1, ?) "
+            "ON CONFLICT(stage_key) DO UPDATE SET "
+            "local_date = excluded.local_date, is_key = excluded.is_key, "
+            "version = stage_annotations.version + 1, updated_at = excluded.updated_at",
+            (stage_key, day, int(is_key), now_local_iso()),
+        )
+        self._conn.commit()
+        return self._get_stage_annotation(stage_key)
+
+    def apply_stage_correction(
+        self,
+        *,
+        stage_key: str,
+        day: str,
+        original_type: str,
+        corrected_type: str,
+        scope: str,
+        expected_version: int,
+        affected_stages: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        if scope not in {"event", "continuous", "similar"}:
+            raise ValueError("Invalid correction scope")
+        if not affected_stages:
+            raise ValueError("No work stages selected")
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self._conn.execute(
+                "SELECT version FROM stage_annotations WHERE stage_key = ?",
+                (stage_key,),
+            ).fetchone()
+            version = int(current["version"] if current else 0)
+            if version != int(expected_version):
+                raise ValueError("Stage version conflict")
+
+            affected_keys = [str(item["stage_key"]) for item in affected_stages]
+            annotation_rows = self._select_stage_annotations(affected_keys)
+            source_refs = [
+                ref
+                for item in affected_stages
+                for ref in item.get("source_refs", [])
+                if ref.get("kind") == "window" and ref.get("slice_key")
+            ]
+            slice_keys = [str(ref["slice_key"]) for ref in source_refs]
+            correction_rows = self._select_corrections(slice_keys)
+            previous = {
+                "annotations": annotation_rows,
+                "corrections": correction_rows,
+                "applied_slice_keys": slice_keys,
+            }
+            now = now_local_iso()
+            for affected in affected_stages:
+                key = str(affected["stage_key"])
+                self._conn.execute(
+                    "INSERT INTO stage_annotations "
+                    "(stage_key, local_date, is_key, corrected_type, version, updated_at) "
+                    "VALUES (?, ?, 0, ?, 1, ?) "
+                    "ON CONFLICT(stage_key) DO UPDATE SET "
+                    "local_date = excluded.local_date, "
+                    "corrected_type = excluded.corrected_type, "
+                    "version = stage_annotations.version + 1, "
+                    "updated_at = excluded.updated_at",
+                    (key, day, corrected_type, now),
+                )
+            for ref in source_refs:
+                self._upsert_correction_no_commit(
+                    timestamp=str(ref.get("timestamp") or ""),
+                    app=str(ref.get("app") or ""),
+                    title=str(ref.get("title") or ""),
+                    original_type=str(ref.get("original_type") or original_type),
+                    corrected_type=corrected_type,
+                    slice_key=str(ref["slice_key"]),
+                )
+            cursor = self._conn.execute(
+                "INSERT INTO stage_correction_actions "
+                "(stage_key, local_date, scope, original_type, corrected_type, "
+                "affected_keys_json, previous_json, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)",
+                (
+                    stage_key,
+                    day,
+                    scope,
+                    original_type,
+                    corrected_type,
+                    json.dumps(affected_keys, ensure_ascii=False),
+                    json.dumps(previous, ensure_ascii=False),
+                    now,
+                ),
+            )
+            action_id = int(cursor.lastrowid or 0)
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return {
+            "id": action_id,
+            "stage_key": stage_key,
+            "scope": scope,
+            "corrected_type": corrected_type,
+            "affected_keys": affected_keys,
+            "status": "active",
+            "annotations": {
+                key: self._get_stage_annotation(key) for key in affected_keys
+            },
+        }
+
+    def link_stage_correction_inbox(self, action_id: int, inbox_id: int) -> None:
+        self._conn.execute(
+            "UPDATE stage_correction_actions SET linked_inbox_id = ? WHERE id = ?",
+            (inbox_id, action_id),
+        )
+        self._conn.commit()
+
+    def undo_stage_correction(self, action_id: int) -> Dict[str, Any]:
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT * FROM stage_correction_actions WHERE id = ?",
+                (action_id,),
+            ).fetchone()
+            if row is None:
+                self._conn.commit()
+                return {"status": "not_found", "id": action_id}
+            if row["status"] == "undone":
+                self._conn.commit()
+                return {"status": "unchanged", "id": action_id}
+            affected_keys = self._safe_json_list(row["affected_keys_json"])
+            previous = self._safe_json_dict(row["previous_json"])
+            for key in affected_keys:
+                self._conn.execute(
+                    "DELETE FROM stage_annotations WHERE stage_key = ?", (str(key),)
+                )
+            for annotation in previous.get("annotations", []):
+                self._conn.execute(
+                    "INSERT INTO stage_annotations "
+                    "(stage_key, local_date, is_key, corrected_type, version, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        annotation["stage_key"],
+                        annotation["local_date"],
+                        int(annotation.get("is_key") or 0),
+                        annotation.get("corrected_type"),
+                        int(annotation.get("version") or 1),
+                        annotation.get("updated_at") or now_local_iso(),
+                    ),
+                )
+            current_slice_keys = [
+                str(item["slice_key"])
+                for item in self._select_corrections_for_action(row)
+            ]
+            for slice_key in current_slice_keys:
+                self._conn.execute(
+                    "DELETE FROM corrections WHERE slice_key = ?", (slice_key,)
+                )
+            for correction in previous.get("corrections", []):
+                self._conn.execute(
+                    "INSERT INTO corrections "
+                    "(timestamp, app, title, original_type, corrected_type, "
+                    "created_at, slice_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        correction["timestamp"],
+                        correction["app"],
+                        correction["title"],
+                        correction["original_type"],
+                        correction["corrected_type"],
+                        correction.get("created_at") or now_local_iso(),
+                        correction["slice_key"],
+                    ),
+                )
+            linked_inbox_id = row["linked_inbox_id"]
+            if linked_inbox_id:
+                self._conn.execute(
+                    "UPDATE inbox SET status = 'dismissed', dismissed = 1, "
+                    "resolved_at = ? WHERE id = ? AND status = 'open'",
+                    (now_local_iso(), linked_inbox_id),
+                )
+            self._conn.execute(
+                "UPDATE stage_correction_actions SET status = 'undone', undone_at = ? "
+                "WHERE id = ?",
+                (now_local_iso(), action_id),
+            )
+            self._conn.commit()
+            return {"status": "undone", "id": action_id}
+        except Exception:
+            self._conn.rollback()
+            raise
+
+    def _get_stage_annotation(self, stage_key: str) -> Dict[str, Any]:
+        row = self._conn.execute(
+            "SELECT stage_key, local_date, is_key, corrected_type, version, updated_at "
+            "FROM stage_annotations WHERE stage_key = ?",
+            (stage_key,),
+        ).fetchone()
+        if row is None:
+            return {}
+        result = dict(row)
+        result["is_key"] = bool(result["is_key"])
+        return result
+
+    def _select_stage_annotations(self, stage_keys: List[str]) -> List[Dict[str, Any]]:
+        if not stage_keys:
+            return []
+        placeholders = ",".join("?" for _ in stage_keys)
+        rows = self._conn.execute(
+            "SELECT stage_key, local_date, is_key, corrected_type, version, updated_at "
+            f"FROM stage_annotations WHERE stage_key IN ({placeholders})",
+            tuple(stage_keys),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _select_corrections(self, slice_keys: List[str]) -> List[Dict[str, Any]]:
+        if not slice_keys:
+            return []
+        placeholders = ",".join("?" for _ in slice_keys)
+        rows = self._conn.execute(
+            "SELECT timestamp, app, title, original_type, corrected_type, "
+            "created_at, slice_key FROM corrections "
+            f"WHERE slice_key IN ({placeholders})",
+            tuple(slice_keys),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _select_corrections_for_action(self, action: sqlite3.Row) -> List[Dict[str, Any]]:
+        previous = self._safe_json_dict(action["previous_json"])
+        keys = {
+            str(value)
+            for value in previous.get("applied_slice_keys", [])
+            if value
+        }
+        return [{"slice_key": key} for key in keys]
+
+    def _upsert_correction_no_commit(
+        self,
+        *,
+        timestamp: str,
+        app: str,
+        title: str,
+        original_type: str,
+        corrected_type: str,
+        slice_key: str,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO corrections "
+            "(timestamp, app, title, original_type, corrected_type, slice_key, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(slice_key) WHERE slice_key IS NOT NULL DO UPDATE SET "
+            "timestamp = excluded.timestamp, app = excluded.app, title = excluded.title, "
+            "original_type = excluded.original_type, "
+            "corrected_type = excluded.corrected_type, created_at = excluded.created_at",
+            (
+                timestamp,
+                app,
+                title,
+                original_type,
+                corrected_type,
+                slice_key,
+                now_local_iso(),
+            ),
+        )
 
     def get_rule_suggestion_decisions(self) -> Dict[Tuple[str, str], str]:
         rows = self._conn.execute(
@@ -1707,7 +2057,10 @@ class Storage:
                 brightness,
                 ocr_text,
                 state_snapshot_id,
-                json.dumps(vision_json or {}, ensure_ascii=False),
+                json.dumps(
+                    self._safe_vision_payload(vision_json or {}),
+                    ensure_ascii=False,
+                ),
                 vision_status or "",
             ),
         )
@@ -1741,7 +2094,10 @@ class Storage:
             "UPDATE screenshot_events SET vision_json = ?, vision_status = ? "
             "WHERE id = ?",
             (
-                json.dumps(vision_json or {}, ensure_ascii=False),
+                json.dumps(
+                    self._safe_vision_payload(vision_json or {}),
+                    ensure_ascii=False,
+                ),
                 vision_status,
                 event_id,
             ),
@@ -2035,6 +2391,18 @@ class Storage:
         except (TypeError, json.JSONDecodeError):
             return {}
         return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _safe_vision_payload(value: Dict[str, Any]) -> Dict[str, Any]:
+        """Keep the structured interpretation while dropping captured text."""
+        allowed = {
+            "activity",
+            "category",
+            "confidence",
+            "summary",
+            "task_label",
+        }
+        return {key: value[key] for key in allowed if key in value}
 
     # === State Snapshots (change-only) ===
 

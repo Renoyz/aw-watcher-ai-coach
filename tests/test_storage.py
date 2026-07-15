@@ -128,6 +128,60 @@ class TestCorrections:
         assert decisions[("myapp", "programming")] == "rejected"
 
 
+class TestVisualStageAnnotations:
+    def test_key_correction_and_undo_are_persistent(self, storage):
+        annotation = storage.set_stage_key("stage-1", "2026-07-15", True, 0)
+        assert annotation["is_key"] is True
+        assert annotation["version"] == 1
+
+        action = storage.apply_stage_correction(
+            stage_key="stage-1",
+            day="2026-07-15",
+            original_type="research",
+            corrected_type="programming",
+            scope="event",
+            expected_version=1,
+            affected_stages=[
+                {
+                    "stage_key": "stage-1",
+                    "source_refs": [
+                        {
+                            "kind": "window",
+                            "slice_key": "slice-1",
+                            "timestamp": "2026-07-15T09:00:00+08:00",
+                            "app": "Code",
+                            "title": "main.py",
+                            "original_type": "research",
+                        }
+                    ],
+                }
+            ],
+        )
+
+        current = storage.get_stage_annotations("2026-07-15")["stage-1"]
+        assert current["corrected_type"] == "programming"
+        assert current["is_key"] is True
+        correction = storage._conn.execute(
+            "SELECT corrected_type FROM corrections WHERE slice_key = 'slice-1'"
+        ).fetchone()
+        assert correction["corrected_type"] == "programming"
+
+        assert storage.undo_stage_correction(action["id"])["status"] == "undone"
+        restored = storage.get_stage_annotations("2026-07-15")["stage-1"]
+        assert restored["corrected_type"] is None
+        assert restored["is_key"] is True
+        assert storage._conn.execute(
+            "SELECT 1 FROM corrections WHERE slice_key = 'slice-1'"
+        ).fetchone() is None
+        assert storage.undo_stage_correction(action["id"])["status"] == "unchanged"
+
+    def test_stage_updates_reject_stale_versions(self, storage):
+        storage.set_stage_key("stage-1", "2026-07-15", True, 0)
+
+        with pytest.raises(ValueError, match="version conflict"):
+            storage.set_stage_key("stage-1", "2026-07-15", False, 0)
+
+
 class TestStorageInit:
     def test_creates_tables(self, tmp_path):
         db_path = tmp_path / "new.db"
@@ -216,7 +270,7 @@ class TestStorageInit:
 
         migrated = Storage(db_path)
 
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 14
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 15
         backups = list(tmp_path.glob("legacy-v11.db.bak-v11-*"))
         assert len(backups) == 1
         assert backups[0].stat().st_mode & 0o777 == 0o600
@@ -247,7 +301,7 @@ class TestStorageInit:
     def test_rejects_unknown_newer_schema_without_backup(self, tmp_path):
         db_path = tmp_path / "future.db"
         with closing(sqlite3.connect(db_path)) as conn:
-            conn.execute("PRAGMA user_version = 15")
+            conn.execute("PRAGMA user_version = 16")
 
         with pytest.raises(RuntimeError, match="newer than supported"):
             Storage(db_path)
@@ -263,7 +317,7 @@ class TestStorageInit:
 
         storage = Storage(db_path)
 
-        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 14
+        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 15
         backups = list(tmp_path.glob("version-zero.db.bak-v0-*"))
         assert len(backups) == 1
         with closing(sqlite3.connect(backups[0])) as backup:
@@ -539,7 +593,7 @@ def test_v14_adds_message_feed_and_inbox_semantic_columns(tmp_path):
 
     migrated = Storage(db_path)
 
-    assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 14
+    assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 15
     assert migrated._table_exists("message_feed")
     item = migrated.get_inbox_item(item_id)
     assert item["occurrence_count"] == 1
@@ -668,6 +722,37 @@ class TestScreenshotEventsStorage:
         row = storage.get_screenshot_events("2026-07-05")[0]
         assert row["vision_status"] == "ok"
         assert row["vision"]["summary"] == "implemented"
+
+    def test_structured_vision_survives_privacy_scrub_without_raw_text(self, tmp_path):
+        db_path = tmp_path / "vision.db"
+        with Storage(db_path) as storage:
+            storage.save_screenshot_event(
+                timestamp="2026-07-05T09:58:00+08:00",
+                app="Code",
+                title="main.py",
+                activity_type="programming",
+                confidence=0.82,
+                trigger_reason="periodic_10min",
+                diff_ratio=0.2,
+                content_type="code",
+                brightness=0.5,
+                ocr_text="secret source text",
+                vision_json={
+                    "category": "开发",
+                    "summary": "正在修改时间线",
+                    "confidence": 0.9,
+                    "raw_text": "secret source text",
+                },
+                vision_status="ok",
+                state_snapshot_id=None,
+            )
+            storage.set_scheduler_state("storage_maintenance_date", "2000-01-01")
+
+        with Storage(db_path) as reopened:
+            row = reopened.get_screenshot_events("2026-07-05")[0]
+            assert row["ocr_text"] is None
+            assert row["vision"]["summary"] == "正在修改时间线"
+            assert "raw_text" not in row["vision"]
 
 
 class TestTaskSessionLedger:
