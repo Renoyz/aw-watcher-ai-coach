@@ -23,7 +23,7 @@ def main():
     config = load_config()
     web_dir = config.reports_dir / "web"
     web_dir.mkdir(parents=True, exist_ok=True)
-    server = ReportServer(web_dir, db_path=config.db_path)
+    server = ReportServer(web_dir, db_path=config.db_path, config=config)
     server.start()
 
     try:

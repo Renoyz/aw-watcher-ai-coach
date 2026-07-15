@@ -20,6 +20,7 @@ from aw_coach.config import AIConfig, AnalysisConfig, CostConfig, OpenAIConfig
 from aw_coach.rules.engine import RuleResult
 from aw_coach.storage import Storage
 from aw_coach.web.dashboard import dashboard_html, generate_html_dashboard
+from aw_coach.web.data import DashboardConflictError
 from aw_coach.web.helpers import (
     build_activity_heatmap,
     build_daily_overview,
@@ -752,5 +753,82 @@ def test_static_report_server_exposes_authenticated_action_center_api(tmp_path):
         )
         with opener.open(respond, timeout=5) as response:
             assert json.loads(response.read())["status"] == "accepted"
+    finally:
+        server.stop()
+
+
+def test_static_report_server_exposes_authenticated_dashboard_v2_api(tmp_path):
+    (tmp_path / "index.html").write_text("<h1>private</h1>", encoding="utf-8")
+
+    class FakeDashboardData:
+        def get_day(self, day):
+            return {"date": day, "stages": [{"id": "stage-1", "version": 0}]}
+
+        def get_stage(self, stage_id, day):
+            return {"stage": {"id": stage_id}, "date": day}
+
+        def get_raw_events(self, day, **_kwargs):
+            return {"date": day, "items": [], "next_cursor": None}
+
+        def set_stage_key(self, stage_id, day, is_key, version):
+            return {
+                "ok": True,
+                "stage_id": stage_id,
+                "date": day,
+                "is_key": is_key,
+                "version": version + 1,
+            }
+
+        def correct_stage(self, *_args):
+            raise DashboardConflictError("Stage version conflict")
+
+        def undo_correction(self, action_id):
+            return {"ok": True, "id": action_id, "status": "undone"}
+
+        def generate_summary(self, day):
+            return {"ok": True, "date": day, "summary": "done"}
+
+    server = ReportServer(tmp_path, port=0, config=SimpleNamespace())
+    server.dashboard_data = FakeDashboardData()
+    server.start()
+    try:
+        opener = request.build_opener(request.HTTPCookieProcessor(CookieJar()))
+        with opener.open(server.dashboard_url, timeout=5):
+            pass
+        origin = f"http://127.0.0.1:{server.port}"
+        with opener.open(
+            f"{origin}/api/v2/day?date=2026-07-15", timeout=5
+        ) as response:
+            payload = json.loads(response.read())
+        assert payload["stages"][0]["id"] == "stage-1"
+
+        mark_key = request.Request(
+            f"{origin}/api/v2/stages/stage-1/key",
+            data=json.dumps(
+                {"date": "2026-07-15", "is_key": True, "version": 0}
+            ).encode(),
+            headers={"Content-Type": "application/json", "Origin": origin},
+            method="POST",
+        )
+        with opener.open(mark_key, timeout=5) as response:
+            assert json.loads(response.read())["version"] == 1
+
+        correction = request.Request(
+            f"{origin}/api/v2/stages/stage-1/corrections",
+            data=json.dumps(
+                {
+                    "date": "2026-07-15",
+                    "corrected_type": "programming",
+                    "scope": "event",
+                    "version": 0,
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json", "Origin": origin},
+            method="POST",
+        )
+        with pytest.raises(error.HTTPError) as stale:
+            opener.open(correction, timeout=5)
+        with closing(stale.value) as response:
+            assert response.code == 409
     finally:
         server.stop()

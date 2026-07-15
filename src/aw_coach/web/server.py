@@ -24,6 +24,11 @@ from aw_coach.storage import Storage
 from aw_coach.time_utils import format_local_timestamp, parse_stored_timestamp
 from aw_coach.vision_timeline import build_visual_timeline
 from aw_coach.web.dashboard import dashboard_html
+from aw_coach.web.data import (
+    DashboardConflictError,
+    DashboardDataService,
+    DashboardNotFoundError,
+)
 from aw_coach.web.helpers import build_slice_timeline
 
 logger = logging.getLogger(__name__)
@@ -50,6 +55,7 @@ class InteractiveReportServer:
         self._bootstrap_lock = threading.Lock()
         self._script_nonce = secrets.token_urlsafe(24)
         self._refresh_lock = threading.RLock()
+        self.dashboard_data = DashboardDataService(config)
 
     @property
     def url(self) -> str:
@@ -121,6 +127,19 @@ class InteractiveReportServer:
                 if not self._authorize_request():
                     return
                 path = urlparse(self.path).path
+                if path.startswith("/api/v2/"):
+                    try:
+                        self._send_json(server.get_dashboard_v2(self.path))
+                    except DashboardNotFoundError as e:
+                        self._send_json({"error": str(e)}, status=404)
+                    except (TypeError, ValueError) as e:
+                        self._send_json({"error": str(e)}, status=400)
+                    except Exception:
+                        logger.exception("Dashboard V2 read failed")
+                        self._send_json(
+                            {"error": "Dashboard data unavailable"}, status=500
+                        )
+                    return
                 if path in {"/", "/index.html"}:
                     try:
                         server.refresh()
@@ -214,6 +233,19 @@ class InteractiveReportServer:
                 if payload is None:
                     return
                 path = urlparse(self.path).path
+                if path.startswith("/api/v2/"):
+                    try:
+                        self._send_json(server.update_dashboard_v2(path, payload))
+                    except DashboardConflictError as e:
+                        self._send_json({"error": str(e)}, status=409)
+                    except DashboardNotFoundError as e:
+                        self._send_json({"error": str(e)}, status=404)
+                    except (TypeError, ValueError) as e:
+                        self._send_json({"error": str(e)}, status=400)
+                    except Exception:
+                        logger.exception("Dashboard V2 update failed")
+                        self._send_json({"error": "Dashboard update failed"}, status=500)
+                    return
                 if path == "/api/summary":
                     try:
                         server.refresh()
@@ -518,6 +550,72 @@ class InteractiveReportServer:
             "original_type": source_rule.activity_type,
             "corrected_type": corrected_type,
         }
+
+    def get_dashboard_v2(self, raw_path: str) -> dict:
+        parsed = urlparse(raw_path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        day = str(query.get("date", [self.target.isoformat()])[-1])
+        if path == "/api/v2/day":
+            return self.dashboard_data.get_day(day)
+        if path == "/api/v2/raw-events":
+            return self.dashboard_data.get_raw_events(
+                day,
+                cursor=str(query.get("cursor", [""])[-1]),
+                limit=int(query.get("limit", ["50"])[-1]),
+                query=str(query.get("q", [""])[-1]),
+            )
+        parts = path.strip("/").split("/")
+        if len(parts) == 4 and parts[:3] == ["api", "v2", "stages"]:
+            return self.dashboard_data.get_stage(parts[3], day)
+        raise DashboardNotFoundError("Dashboard endpoint not found")
+
+    def update_dashboard_v2(self, path: str, payload: dict) -> dict:
+        parts = path.strip("/").split("/")
+        day = str(payload.get("date") or self.target.isoformat())
+        if (
+            len(parts) == 5
+            and parts[:3] == ["api", "v2", "stages"]
+            and parts[4] == "key"
+        ):
+            is_key = payload.get("is_key")
+            if not isinstance(is_key, bool):
+                raise ValueError("is_key must be a boolean")
+            return self.dashboard_data.set_stage_key(
+                parts[3], day, is_key, self._dashboard_version(payload)
+            )
+        if (
+            len(parts) == 5
+            and parts[:3] == ["api", "v2", "stages"]
+            and parts[4] == "corrections"
+        ):
+            return self.dashboard_data.correct_stage(
+                parts[3],
+                day,
+                str(payload.get("corrected_type") or ""),
+                str(payload.get("scope") or ""),
+                self._dashboard_version(payload),
+            )
+        if (
+            len(parts) == 5
+            and parts[:3] == ["api", "v2", "corrections"]
+            and parts[4] == "undo"
+        ):
+            return self.dashboard_data.undo_correction(int(parts[3]))
+        if (
+            len(parts) == 5
+            and parts[:3] == ["api", "v2", "day"]
+            and parts[4] == "summary"
+        ):
+            return self.dashboard_data.generate_summary(parts[3])
+        raise DashboardNotFoundError("Dashboard endpoint not found")
+
+    @staticmethod
+    def _dashboard_version(payload: dict) -> int:
+        value = payload.get("version")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("version must be a non-negative integer")
+        return value
 
     def generate_summary(self) -> dict:
         if self._analysis is None:

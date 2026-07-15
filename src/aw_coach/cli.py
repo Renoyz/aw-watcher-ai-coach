@@ -1545,7 +1545,9 @@ def notify_test() -> None:
         html_path = generate_html_dashboard(config, target, analysis)
         # Start a temporary webserver for Snap Firefox compatibility
         from aw_coach.webserver import ReportServer
-        server = ReportServer(html_path.parent, db_path=config.db_path)
+        server = ReportServer(
+            html_path.parent, db_path=config.db_path, config=config
+        )
         server.start()
         detail_url = server.dashboard_url
         click.echo(f"📊 Dashboard generated: {html_path}")
