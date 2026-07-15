@@ -388,3 +388,39 @@ def render_evidence_panel(interactive: bool = False) -> str:
       </div>
     </div>
     """
+
+
+def render_visual_timeline(items: List[Dict[str, Any]], status: str) -> str:
+    if not items:
+        message = (
+            "视觉采集未启用；ActivityWatch 时间线仍可用。"
+            if status == "disabled"
+            else "当天暂无视觉数据；ActivityWatch 时间线仍可用。"
+        )
+        return f'<p class="empty">{message}</p>'
+
+    rendered = []
+    for item in items:
+        start = html_lib.escape(str(item.get("start") or item.get("time") or ""))
+        end = html_lib.escape(str(item.get("end") or ""))
+        time_label = f"{start}–{end}" if end and end != start else start
+        summary = html_lib.escape(str(item.get("summary") or ""), quote=True)
+        category = html_lib.escape(str(item.get("category") or "其他"), quote=True)
+        task_label = html_lib.escape(str(item.get("task_label") or ""), quote=True)
+        confidence = max(0.0, min(float(item.get("confidence") or 0.0), 1.0))
+        evidence_count = max(1, int(item.get("evidence_count") or 1))
+        meta_parts = [category, f"confidence {confidence:.2f}"]
+        if task_label:
+            meta_parts.insert(1, task_label)
+        meta_parts.append(f"{evidence_count} evidence")
+        meta = " · ".join(meta_parts)
+        rendered.append(
+            '<div class="visual-timeline-item">'
+            '<div class="visual-timeline-marker">'
+            f'<div class="visual-timeline-time">{time_label}</div></div>'
+            '<div class="visual-timeline-card">'
+            f'<div class="visual-timeline-summary">{summary}</div>'
+            f'<div class="visual-timeline-meta">{meta}</div>'
+            "</div></div>"
+        )
+    return "".join(rendered)

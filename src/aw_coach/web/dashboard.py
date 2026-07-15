@@ -6,10 +6,13 @@ import html as html_lib
 from datetime import date
 from importlib import resources
 from pathlib import Path
+from typing import Any, Dict, List, Tuple
 
 from aw_coach.analyzer import AnalysisResult
 from aw_coach.config import Config
 from aw_coach.reports.markdown import ReportGenerator
+from aw_coach.storage import Storage
+from aw_coach.vision_timeline import build_visual_timeline
 from aw_coach.web.helpers import (
     build_activity_heatmap,
     build_daily_overview,
@@ -22,6 +25,7 @@ from aw_coach.web.helpers import (
     render_hourly_timeline,
     render_slice_timeline,
     render_suggestions,
+    render_visual_timeline,
 )
 
 
@@ -67,6 +71,8 @@ def dashboard_html(
     heatmap = build_activity_heatmap(slices, rules)
     heatmap_html = render_activity_heatmap(heatmap)
     evidence_panel = render_evidence_panel(interactive=interactive)
+    visual_items, visual_status = _load_visual_timeline(config, target)
+    visual_timeline_html = render_visual_timeline(visual_items, visual_status)
     correction_panel = (
         '<div id="correction-status" class="correction-status" '
         'role="status" aria-live="polite"></div>'
@@ -111,6 +117,7 @@ def dashboard_html(
             "top_activity": overview["top_activity"],
             "heatmap_html": heatmap_html,
             "evidence_panel_html": evidence_panel,
+            "visual_timeline_html": visual_timeline_html,
             "correction_panel": correction_panel,
             "ai_summary_hint": ai_summary_hint,
             "ai_summary_disabled": "" if interactive else "disabled",
@@ -118,6 +125,36 @@ def dashboard_html(
             "interactive_script_tag": interactive_script_tag,
         },
     )
+
+
+def _load_visual_timeline(
+    config: Config,
+    target: date,
+) -> Tuple[List[Dict[str, Any]], str]:
+    screenshot_config = getattr(config, "screenshot", None)
+    if not getattr(screenshot_config, "enabled", False):
+        return [], "disabled"
+    db_path = getattr(config, "db_path", None)
+    if db_path is None:
+        return [], "collecting"
+
+    try:
+        storage = Storage(db_path)
+    except Exception:
+        return [], "unavailable"
+    try:
+        day = target.isoformat()
+        vision_config = getattr(config, "vision", None)
+        items = build_visual_timeline(
+            storage.get_task_timeline(day),
+            storage.get_screenshot_events(day),
+            min_confidence=float(
+                getattr(vision_config, "min_confidence", 0.55)
+            ),
+        )
+        return items, "ready" if items else "collecting"
+    finally:
+        storage.close()
 
 
 def generate_html_dashboard(

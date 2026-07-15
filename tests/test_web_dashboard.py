@@ -161,6 +161,51 @@ def test_static_dashboard_excludes_interactive_endpoints_and_has_evidence_fallba
     assert "/api/daily-insights" not in html
 
 
+def test_static_dashboard_renders_persisted_visual_timeline(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path,
+        screenshot=SimpleNamespace(enabled=True),
+        vision=SimpleNamespace(enabled=True, min_confidence=0.55),
+    )
+    storage = Storage(cfg.db_path)
+    storage.save_screenshot_event(
+        timestamp="2026-05-30T09:58:00+08:00",
+        app="Code",
+        title="main.py",
+        activity_type="programming",
+        confidence=0.82,
+        trigger_reason="periodic_10min",
+        diff_ratio=0.42,
+        content_type="scrolling",
+        brightness=0.55,
+        ocr_text=None,
+        vision_json={
+            "category": "开发",
+            "task_label": "视觉时间线",
+            "summary": "用户正在实现活动时间功能",
+            "confidence": 0.86,
+        },
+        vision_status="ok",
+        state_snapshot_id=None,
+    )
+    storage.close()
+
+    html = dashboard_html(
+        cfg,
+        date(2026, 5, 30),
+        _analysis(),
+        slices=[_slice()],
+        rules=[_rule()],
+        interactive=False,
+    )
+
+    assert "用户正在实现活动时间功能" in html
+    assert "视觉时间线" in html
+    assert "confidence 0.86" in html
+    assert "/api/visual-timeline" not in html
+
+
 def test_static_dashboard_disables_ai_summary_button():
     cfg = SimpleNamespace(reports_dir=None)
 
