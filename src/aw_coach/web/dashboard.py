@@ -211,7 +211,7 @@ def generate_html_dashboard(
     rules=None,
 ) -> Path:
     action_center = getattr(config, "db_path", None) is not None
-    html = dashboard_html(
+    legacy_html = dashboard_html(
         config,
         target,
         analysis,
@@ -221,8 +221,22 @@ def generate_html_dashboard(
     )
     web_dir = config.reports_dir / "web"
     web_dir.mkdir(parents=True, exist_ok=True)
+    legacy_path = web_dir / "legacy.html"
+    legacy_path.write_text(legacy_html, encoding="utf-8")
+    html = render_template(
+        "dashboard_v2.html", {"target_date": target.isoformat()}
+    )
     html_path = web_dir / "index.html"
     html_path.write_text(html, encoding="utf-8")
+    (web_dir / "index-v2.html").write_text(html, encoding="utf-8")
+    assets_dir = web_dir / "assets"
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    static_dir = resources.files("aw_coach").joinpath("web").joinpath("static")
+    for name in ("visual-timeline.css", "visual-timeline.js"):
+        assets_dir.joinpath(name).write_text(
+            static_dir.joinpath(name).read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
     if action_center:
         (web_dir / "action-center.js").write_text(
             _action_center_script(), encoding="utf-8"

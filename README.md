@@ -188,6 +188,12 @@ classification instead of making external calls.
 | `aw-coach config show/set/path` | Configuration management |
 | `aw-coach service install/start/stop/status/logs/uninstall` | Windows service management |
 
+The daemon dashboard now uses fused work stages as its primary timeline and lazily
+paginates raw ActivityWatch events. Stage details separate window, task, and
+structured visual evidence and support key markers, corrections, and undo. During
+the migration window, `legacy.html` remains available in the same authenticated
+session as a rollback view.
+
 ## Privacy Notes
 
 This tool is local-first, but it can still process sensitive local activity metadata.

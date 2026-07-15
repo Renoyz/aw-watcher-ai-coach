@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>AI Coach · 视觉工作回顾</title>
+  <link rel="stylesheet" href="assets/visual-timeline.css">
+  <script src="assets/visual-timeline.js" defer></script>
+</head>
+<body data-default-date="{{ target_date }}">
+  <a class="skip-link" href="#main-content">跳到主要内容</a>
+  <header class="topbar">
+    <button class="mobile-menu icon-button" id="mobile-menu" type="button" aria-label="打开筛选">☰</button>
+    <a class="brand" href="#main-content" aria-label="AI Coach 首页">
+      <span class="brand-mark" aria-hidden="true">✦</span>
+      <span><strong>AI Coach</strong><small>视觉工作回顾</small></span>
+    </a>
+    <div class="date-switcher" aria-label="日期切换">
+      <button id="previous-day" type="button" aria-label="前一天">‹</button>
+      <button id="date-button" type="button"><strong id="current-date">—</strong><small id="current-weekday">—</small></button>
+      <button id="next-day" type="button" aria-label="后一天">›</button>
+      <input id="date-picker" type="date" aria-label="选择日期">
+    </div>
+    <div class="top-actions">
+      <span class="updated"><i aria-hidden="true"></i><span id="updated-at">加载中</span></span>
+      <button class="privacy-pill" id="privacy-status" type="button"><span aria-hidden="true">♢</span><span>视觉状态</span></button>
+      <button class="avatar" type="button" aria-label="本地用户">YZ</button>
+    </div>
+  </header>
+
+  <div class="app-shell">
+    <aside class="filter-rail" id="filter-rail" aria-label="时间线筛选">
+      <section>
+        <span class="rail-label">当前日期</span>
+        <strong id="rail-date">—</strong>
+        <p id="rail-weekday">—</p>
+      </section>
+      <section>
+        <div class="rail-heading"><span>活动类型</span><button id="reset-filters" type="button">重置</button></div>
+        <div class="filter-list" id="activity-filters">
+          <button class="filter-item active" type="button" data-filter="all"><i class="dot all"></i><span>全部活动</span><em id="filter-all-count">0</em></button>
+          <button class="filter-item" type="button" data-filter="programming"><i class="dot programming"></i><span>开发</span><em>0</em></button>
+          <button class="filter-item" type="button" data-filter="writing"><i class="dot writing"></i><span>写作</span><em>0</em></button>
+          <button class="filter-item" type="button" data-filter="research"><i class="dot research"></i><span>调研</span><em>0</em></button>
+          <button class="filter-item" type="button" data-filter="meeting"><i class="dot meeting"></i><span>沟通</span><em>0</em></button>
+          <button class="filter-item" type="button" data-filter="design"><i class="dot design"></i><span>设计</span><em>0</em></button>
+          <button class="filter-item" type="button" data-filter="admin"><i class="dot admin"></i><span>行政</span><em>0</em></button>
+          <button class="filter-item" type="button" data-filter="other"><i class="dot other"></i><span>其他</span><em>0</em></button>
+        </div>
+      </section>
+      <section>
+        <span class="rail-label">快速查看</span>
+        <label class="switch-row"><span>仅看关键事件</span><input id="key-only" type="checkbox"><i></i></label>
+        <label class="switch-row"><span>仅看待确认</span><input id="review-only" type="checkbox"><i></i></label>
+      </section>
+      <section>
+        <span class="rail-label">信息来源</span>
+        <ul class="source-legend">
+          <li><span>◉</span>视觉识别</li><li><span>▣</span>窗口活动</li><li><span>✦</span>融合推断</li>
+        </ul>
+      </section>
+      <section class="privacy-note">
+        <span aria-hidden="true">♢</span>
+        <div><strong>本地优先</strong><p>原始截图不持久化，页面只展示结构化摘要。</p><button id="privacy-details" type="button">了解隐私策略 →</button></div>
+      </section>
+    </aside>
+
+    <main id="main-content" tabindex="-1">
+      <section class="hero card" aria-labelledby="hero-title">
+        <span class="eyebrow"><i></i>今日工作脉络</span>
+        <h1 id="hero-title">正在加载工作回顾…</h1>
+        <p id="hero-description">从 ActivityWatch、任务会话和结构化视觉证据生成。</p>
+        <div class="hero-metrics">
+          <article><span>有效工作</span><strong id="effective-time">—</strong><small id="effective-note">本地统计</small></article>
+          <article><span>深度工作</span><strong id="deep-time">—</strong><small id="deep-note">连续专注</small></article>
+          <article><span>主要活动</span><strong id="primary-activity">—</strong><small id="primary-note">活动分布</small></article>
+          <article><span>待确认</span><strong class="warning" id="review-count">—</strong><small>分类需要复核</small></article>
+        </div>
+        <div class="time-map" aria-label="全天活动分布">
+          <div class="time-map-labels"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+          <div class="time-map-track" id="time-map-track"></div>
+        </div>
+      </section>
+
+      <div class="view-toolbar">
+        <div class="segmented" role="tablist" aria-label="回顾视图">
+          <button id="visual-tab" class="active" type="button" role="tab" aria-selected="true" aria-controls="visual-panel">✦ 视觉回顾</button>
+          <button id="raw-tab" type="button" role="tab" aria-selected="false" aria-controls="raw-panel">☷ 原始记录 <span id="raw-count">0</span></button>
+        </div>
+        <button class="secondary-button" id="filter-button" type="button">筛选</button>
+      </div>
+
+      <section class="timeline-panel card" id="visual-panel" role="tabpanel" aria-labelledby="visual-tab">
+        <div class="panel-heading"><div><span class="eyebrow">视觉时间线</span><h2>按工作阶段回顾今天</h2></div><span class="count-pill" id="stage-count">0 个阶段</span></div>
+        <div class="loading-state" id="timeline-loading"><span></span><p>正在融合活动与视觉证据…</p></div>
+        <div class="timeline" id="stage-list"></div>
+        <div class="empty-state" id="stage-empty" hidden><strong>没有符合条件的工作阶段</strong><p>调整筛选条件，或查看原始记录。</p><button id="empty-reset" type="button">重置筛选</button></div>
+      </section>
+
+      <section class="raw-panel card" id="raw-panel" role="tabpanel" aria-labelledby="raw-tab" hidden>
+        <div class="raw-heading"><div><span class="eyebrow">技术视图</span><h2>ActivityWatch 原始记录</h2><p>按需分页加载，不会一次渲染全天数据。</p></div><label class="raw-search"><span aria-hidden="true">⌕</span><input id="raw-search" type="search" placeholder="搜索应用或标题"></label></div>
+        <div class="raw-notice">这些记录用于核验工作阶段，视觉原图从未在此保存。</div>
+        <div class="raw-table" id="raw-table" role="table" aria-label="原始活动记录"></div>
+        <button class="secondary-button load-more" id="load-more" type="button" hidden>加载更多</button>
+      </section>
+    </main>
+
+    <aside class="insight-rail" id="insight-rail" aria-label="每日洞察">
+      <section class="insight-card ai-insight">
+        <div class="insight-heading"><span class="mini-mark">✦</span><div><strong>AI 洞察</strong><small>基于今日工作阶段</small></div></div>
+        <h2 id="insight-title">等待真实数据</h2><p id="insight-body">加载后将展示当天已有的本地洞察。</p>
+        <ul id="insight-list"></ul>
+        <button class="text-link" id="generate-summary" type="button">生成完整日报摘要 →</button>
+      </section>
+      <section class="insight-card focus-card">
+        <div class="card-title"><strong>专注质量</strong><small>当天</small></div>
+        <div class="focus-content"><div class="focus-ring" id="focus-ring"><strong id="focus-score">0</strong><span>良好</span></div><div><strong id="focus-copy">等待统计</strong><p id="focus-detail">深度工作占比</p></div></div>
+        <div class="hour-bars" id="hour-bars"></div>
+      </section>
+      <section class="insight-card action-card">
+        <div class="card-title"><strong>行动中心</strong><span class="alert-count" id="action-count">0</span></div>
+        <button id="show-inbox" type="button"><span>待处理行动项</span><strong id="inbox-count">0</strong></button>
+        <button id="show-messages" type="button"><span>消息与日报</span><strong id="message-count">0</strong></button>
+      </section>
+      <section class="insight-card distribution-card">
+        <div class="card-title"><strong>活动分布</strong><small id="distribution-total">0h</small></div>
+        <div class="stacked-bar" id="distribution-bar"></div><ul id="distribution-list"></ul>
+      </section>
+      <a class="report-link" id="open-report" href="reports/{{ target_date }}.html">打开文件日报 →</a>
+    </aside>
+  </div>
+
+  <nav class="mobile-bottom-nav" aria-label="移动端导航">
+    <button class="active" type="button" data-mobile-target="main-content">✦<span>回顾</span></button>
+    <button type="button" data-mobile-target="insight-rail">☷<span>洞察</span></button>
+    <button type="button" id="mobile-more">•••<span>更多</span></button>
+  </nav>
+
+  <div class="overlay" id="overlay" hidden></div>
+  <aside class="detail-drawer" id="detail-drawer" aria-hidden="true" aria-labelledby="drawer-title">
+    <header><div><span class="eyebrow">事件证据</span><h2 id="drawer-title">工作阶段详情</h2></div><button class="icon-button" id="close-drawer" type="button" aria-label="关闭详情">×</button></header>
+    <div class="drawer-body">
+      <section class="drawer-summary"><span class="stage-badge" id="drawer-category">—</span><h3 id="drawer-event-title">—</h3><p id="drawer-description">—</p><small id="drawer-time">—</small></section>
+      <section><div class="section-title"><h3>判断依据</h3><span>融合推断</span></div><div class="evidence-grid" id="evidence-grid"></div></section>
+      <section><div class="section-title"><h3>底层窗口记录</h3></div><div class="evidence-list" id="window-evidence"></div></section>
+      <section class="privacy-inline"><span aria-hidden="true">♢</span><p><strong>隐私说明</strong><span>视觉内容已在分析后释放，本页面只保留结构化摘要。</span></p></section>
+    </div>
+    <footer><button class="secondary-button" id="drawer-correct" type="button">纠正分类</button><button class="primary-button" id="mark-key" type="button">标记为关键事件</button></footer>
+  </aside>
+
+  <div class="modal" id="correction-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="correction-title">
+    <header><div><span class="eyebrow">分类纠正</span><h2 id="correction-title">确认这个工作阶段</h2></div><button class="icon-button" data-close-modal type="button" aria-label="关闭">×</button></header>
+    <div class="modal-body">
+      <div class="current-classification"><span>当前分类</span><strong id="current-category">—</strong></div>
+      <fieldset><legend>更正为</legend><div class="category-options" id="correction-types">
+        <label><input type="radio" name="corrected_type" value="programming"><span>开发</span></label><label><input type="radio" name="corrected_type" value="writing"><span>写作</span></label><label><input type="radio" name="corrected_type" value="research"><span>调研</span></label><label><input type="radio" name="corrected_type" value="meeting"><span>沟通</span></label><label><input type="radio" name="corrected_type" value="design"><span>设计</span></label><label><input type="radio" name="corrected_type" value="admin"><span>行政</span></label><label><input type="radio" name="corrected_type" value="social"><span>社交</span></label><label><input type="radio" name="corrected_type" value="entertainment"><span>娱乐</span></label>
+      </div></fieldset>
+      <fieldset><legend>应用范围</legend><div class="scope-options">
+        <label><input type="radio" name="scope" value="event" checked><span><strong>仅此工作阶段</strong><small>只修改当前阶段</small></span></label><label><input type="radio" name="scope" value="continuous"><span><strong>当前连续阶段</strong><small>同步修改相邻的同类上下文</small></span></label><label><input type="radio" name="scope" value="similar"><span><strong>相似记录</strong><small>当前阶段立即更正，相似活动进入待确认队列</small></span></label>
+      </div></fieldset>
+    </div>
+    <footer><button class="secondary-button" data-close-modal type="button">取消</button><button class="primary-button" id="save-correction" type="button">保存更正</button></footer>
+  </div>
+
+  <div class="modal feed-modal" id="feed-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="feed-title">
+    <header><div><span class="eyebrow">行动中心</span><h2 id="feed-title">待处理</h2></div><button class="icon-button" data-close-feed type="button" aria-label="关闭">×</button></header>
+    <div class="feed-list" id="feed-list"></div>
+    <footer><button class="secondary-button" data-close-feed type="button">关闭</button></footer>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"><span aria-hidden="true">✓</span><span id="toast-message">操作已保存</span><button id="toast-action" type="button" hidden>撤销</button></div>
+</body>
+</html>

@@ -2395,13 +2395,13 @@ class Storage:
     @staticmethod
     def _safe_vision_payload(value: Dict[str, Any]) -> Dict[str, Any]:
         """Keep the structured interpretation while dropping captured text."""
-        allowed = {
+        allowed = (
             "activity",
             "category",
             "confidence",
             "summary",
             "task_label",
-        }
+        )
         return {key: value[key] for key in allowed if key in value}
 
     # === State Snapshots (change-only) ===

@@ -72,7 +72,13 @@ def test_dashboard_templates_are_package_data():
     template_dir = resources.files("aw_coach").joinpath("web", "templates")
 
     assert template_dir.joinpath("dashboard.html").is_file()
+    assert template_dir.joinpath("dashboard_v2.html").is_file()
     assert template_dir.joinpath("report.html").is_file()
+    static_dir = resources.files("aw_coach").joinpath("web", "static")
+    assert static_dir.joinpath("visual-timeline.css").is_file()
+    assert static_dir.joinpath("visual-timeline.js").is_file()
+    script = static_dir.joinpath("visual-timeline.js").read_text(encoding="utf-8")
+    assert ".innerHTML" not in script
 
 
 def test_generate_html_dashboard_uses_template(tmp_path):
@@ -88,10 +94,13 @@ def test_generate_html_dashboard_uses_template(tmp_path):
 
     html = path.read_text(encoding="utf-8")
     assert path.name == "index.html"
-    assert "AI Coach Dashboard" in html
-    assert "main.py" in html
-    assert "连续专注" in html
-    assert "短暂 AFK" in html
+    assert "视觉工作回顾" in html
+    assert "/api/v2/" not in html
+    assert 'src="assets/visual-timeline.js"' in html
+    assert path.with_name("legacy.html").is_file()
+    assert "main.py" in path.with_name("legacy.html").read_text(encoding="utf-8")
+    assert path.with_name("index-v2.html").is_file()
+    assert path.with_name("assets").joinpath("visual-timeline.css").is_file()
     assert "{{ target_date }}" not in html
     assert "cdn.jsdelivr.net" not in html
     assert "new Chart" not in html
@@ -109,9 +118,12 @@ def test_generated_service_dashboard_includes_action_center_asset(tmp_path):
     )
 
     html = path.read_text(encoding="utf-8")
+    legacy = path.with_name("legacy.html").read_text(encoding="utf-8")
     script = path.with_name("action-center.js")
-    assert 'id="action-center"' in html
-    assert 'src="action-center.js"' in html
+    assert 'id="show-inbox"' in html
+    assert 'id="show-messages"' in html
+    assert 'id="action-center"' in legacy
+    assert 'src="action-center.js"' in legacy
     assert script.is_file()
     assert "/api/inbox/bulk-respond" in script.read_text(encoding="utf-8")
 

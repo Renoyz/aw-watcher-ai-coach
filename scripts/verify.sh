@@ -36,7 +36,10 @@ for required in (
     "aw_coach/rules/builtin/cn.yml",
     "aw_coach/rules/builtin/global.yml",
     "aw_coach/web/templates/dashboard.html",
+    "aw_coach/web/templates/dashboard_v2.html",
     "aw_coach/web/templates/report.html",
+    "aw_coach/web/static/visual-timeline.css",
+    "aw_coach/web/static/visual-timeline.js",
 ):
     if required not in names:
         raise SystemExit(f"Missing packaged data: {required}")

@@ -181,6 +181,10 @@ min_confidence = 0.55
 | `aw-coach config show/set/path` | 配置管理 |
 | `aw-coach service install/start/stop/status/logs/uninstall` | Windows 服务管理 |
 
+常驻服务的首页现在以融合工作阶段为主时间线，ActivityWatch 原始记录按需分页加载；
+阶段详情会区分窗口、任务和结构化视觉证据，并支持关键标记、分类纠正与撤销。
+迁移期间可通过同一认证会话访问 `legacy.html` 回退到旧仪表盘。
+
 ## 隐私说明
 
 这个工具优先使用本地数据，但仍然会处理敏感的本机活动元数据。

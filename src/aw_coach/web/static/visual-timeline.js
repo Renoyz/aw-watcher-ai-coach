@@ -1,0 +1,455 @@
+"use strict";
+
+const $ = (selector, root = document) => root.querySelector(selector);
+const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
+
+const labels = {
+  programming: "开发", ai_assisted: "开发", writing: "写作", research: "调研",
+  meeting: "沟通", social: "社交", design: "设计", admin: "行政",
+  entertainment: "娱乐", unknown: "其他", sensitive: "其他"
+};
+
+const state = {
+  date: document.body.dataset.defaultDate,
+  day: null,
+  activity: "all",
+  keyOnly: false,
+  reviewOnly: false,
+  selectedStage: null,
+  rawCursor: null,
+  rawLoading: false,
+  rawQuery: "",
+  undoAction: null,
+  toastTimer: null,
+  lastFocus: new Map()
+};
+
+function node(tag, className, text) {
+  const value = document.createElement(tag);
+  if (className) value.className = className;
+  if (text !== undefined && text !== null) value.textContent = String(text);
+  return value;
+}
+
+async function api(path, options = {}) {
+  const init = {headers: {Accept: "application/json"}, ...options};
+  if (Object.prototype.hasOwnProperty.call(options, "body")) {
+    init.headers = {...init.headers, "Content-Type": "application/json"};
+    init.body = JSON.stringify(options.body);
+  }
+  const response = await fetch(path, init);
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const error = new Error(payload.error || `请求失败 (${response.status})`);
+    error.status = response.status;
+    throw error;
+  }
+  return payload;
+}
+
+function formatDuration(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.round((total % 3600) / 60);
+  if (hours) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+  return `${minutes}m`;
+}
+
+function formatChineseDate(value) {
+  const date = new Date(`${value}T12:00:00`);
+  return {
+    short: `${date.getMonth() + 1}月${date.getDate()}日`,
+    long: `${date.getFullYear()}年${date.getMonth() + 1}月${date.getDate()}日`,
+    weekday: new Intl.DateTimeFormat("zh-CN", {weekday: "long"}).format(date)
+  };
+}
+
+function typeClass(type) {
+  return `type-${Object.prototype.hasOwnProperty.call(labels, type) ? type : "unknown"}`;
+}
+
+function filterGroup(type) {
+  if (type === "ai_assisted") return "programming";
+  if (type === "social") return "meeting";
+  if (["programming", "writing", "research", "meeting", "design", "admin"].includes(type)) return type;
+  return "other";
+}
+
+async function loadDay() {
+  $("#timeline-loading").hidden = false;
+  $("#stage-list").replaceChildren();
+  $("#stage-empty").hidden = true;
+  try {
+    const payload = await api(`/api/v2/day?date=${encodeURIComponent(state.date)}`);
+    state.day = payload;
+    renderDay(payload);
+  } catch (error) {
+    $("#timeline-loading").hidden = true;
+    $("#stage-empty").hidden = false;
+    $("#stage-empty strong").textContent = "工作回顾加载失败";
+    $("#stage-empty p").textContent = error.message;
+    showToast(error.message, true);
+  }
+}
+
+function renderDay(day) {
+  const dateInfo = formatChineseDate(day.date);
+  $("#current-date").textContent = `${dateInfo.short}${day.date === today() ? " · 今天" : ""}`;
+  $("#current-weekday").textContent = dateInfo.weekday;
+  $("#rail-date").textContent = dateInfo.long;
+  $("#rail-weekday").textContent = dateInfo.weekday;
+  $("#date-picker").value = day.date;
+  $("#updated-at").textContent = `${new Date(day.generated_at).toLocaleTimeString("zh-CN", {hour: "2-digit", minute: "2-digit"})} 已更新`;
+  $("#hero-title").textContent = day.headline;
+  $("#effective-time").textContent = formatDuration(day.overview.effective_seconds);
+  $("#deep-time").textContent = formatDuration(day.overview.deep_work_seconds);
+  $("#primary-activity").textContent = day.overview.primary_activity_label;
+  $("#review-count").textContent = String(day.overview.review_count);
+  $("#raw-count").textContent = String(day.counts.raw_events);
+  $("#stage-count").textContent = `${day.counts.stages} 个阶段`;
+  $("#open-report").href = `reports/${encodeURIComponent(day.date)}.html`;
+  renderPrivacy(day.status);
+  renderTimeMap(day.time_map);
+  renderFilterCounts(day.stages);
+  renderStages();
+  renderInsights(day);
+  $("#timeline-loading").hidden = true;
+}
+
+function renderPrivacy(status) {
+  const button = $("#privacy-status");
+  button.classList.toggle("disabled", status.state === "disabled");
+  const copy = status.state === "disabled" ? "视觉分析未开启" : status.state === "ready" ? "视觉分析已开启" : "视觉数据采集中";
+  $("span:last-child", button).textContent = copy;
+  button.dataset.message = `${copy}。原始截图不持久化，仅保留结构化摘要。`;
+}
+
+function renderTimeMap(items) {
+  const track = $("#time-map-track");
+  track.replaceChildren();
+  items.forEach(item => {
+    const start = timeMinutes(item.start);
+    const end = Math.max(start + 2, timeMinutes(item.end));
+    const block = node("span", `time-block ${typeClass(item.activity_type)}`);
+    block.style.left = `${start / 1440 * 100}%`;
+    block.style.width = `${Math.max(.35, (end - start) / 1440 * 100)}%`;
+    block.title = `${item.start}–${item.end} · ${labels[item.activity_type] || "其他"}`;
+    track.append(block);
+  });
+}
+
+function timeMinutes(value) {
+  const [hour, minute] = String(value || "0:0").split(":").map(Number);
+  return (hour || 0) * 60 + (minute || 0);
+}
+
+function renderFilterCounts(stages) {
+  const counts = {all: stages.length, programming: 0, writing: 0, research: 0, meeting: 0, design: 0, admin: 0, other: 0};
+  stages.forEach(stage => { counts[filterGroup(stage.activity_type)] += 1; });
+  $$(".filter-item").forEach(button => {
+    const count = $("em", button);
+    if (count) count.textContent = String(counts[button.dataset.filter] || 0);
+  });
+}
+
+function visibleStages() {
+  if (!state.day) return [];
+  return state.day.stages.filter(stage => {
+    if (state.activity !== "all" && filterGroup(stage.activity_type) !== state.activity) return false;
+    if (state.keyOnly && !stage.is_key) return false;
+    if (state.reviewOnly && !stage.needs_review) return false;
+    return true;
+  });
+}
+
+function renderStages() {
+  const list = $("#stage-list");
+  list.replaceChildren();
+  const stages = visibleStages();
+  $("#stage-empty").hidden = stages.length !== 0;
+  stages.forEach(stage => list.append(buildStage(stage)));
+}
+
+function buildStage(stage) {
+  const row = node("article", `stage-row ${typeClass(stage.activity_type)}`);
+  row.dataset.stageId = stage.id;
+  const time = node("div", "stage-time", stage.start);
+  time.append(node("small", "", "开始"), node("i"));
+  const card = node("div", "stage-card");
+  const top = node("div", "stage-top");
+  const badges = node("div", "stage-labels");
+  badges.append(node("span", "stage-badge", labels[stage.activity_type] || stage.category || "其他"));
+  if (stage.confidence >= .8) badges.append(node("span", "confidence-badge", "高置信度"));
+  if (stage.needs_review) badges.append(node("span", "stage-badge review-badge", "待确认"));
+  if (stage.is_key) badges.append(node("span", "confidence-badge", "关键事件"));
+  top.append(badges, node("time", "", `${stage.start}–${stage.end} · ${formatDuration(stage.duration_sec)}`));
+  card.append(top, node("h3", "", stage.task_label || "未命名工作阶段"), node("p", "", stage.summary || "暂无结构化摘要"));
+  const meta = node("div", "stage-meta");
+  const sources = stage.sources || {};
+  meta.append(
+    node("span", "", `${(stage.apps || []).slice(0, 3).join(" · ") || "未知应用"}`),
+    node("span", "", `窗口 ${sources.window || 0}`),
+    node("span", "", `视觉 ${sources.visual || 0}`),
+    node("span", "", `证据 ${stage.evidence_count || 0}`)
+  );
+  const actions = node("div", "stage-actions");
+  const evidence = node("button", "", "查看证据"); evidence.type = "button"; evidence.dataset.action = "detail";
+  const correct = node("button", "", "纠正分类"); correct.type = "button"; correct.dataset.action = "correct";
+  const key = node("button", "", stage.is_key ? "取消关键标记" : "标记关键"); key.type = "button"; key.dataset.action = "key";
+  actions.append(evidence, correct, key);
+  card.append(meta, actions);
+  row.append(time, card);
+  return row;
+}
+
+function renderInsights(day) {
+  const insights = day.insights || [];
+  $("#insight-title").textContent = insights[0]?.title || day.headline;
+  $("#insight-body").textContent = insights[0]?.body || "当前洞察来自本地活动分析，完整摘要可按需生成。";
+  const list = $("#insight-list"); list.replaceChildren();
+  insights.slice(0, 3).forEach(item => list.append(node("li", "", item.suggestion || item.title)));
+  if (!insights.length) list.append(node("li", "", `${day.counts.stages} 个阶段已完成融合`));
+  const score = Math.max(0, Math.min(100, Number(day.overview.focus_score) || 0));
+  $("#focus-score").textContent = String(score);
+  $("#focus-ring").style.background = `conic-gradient(var(--brand) ${score}%, #e7eeeb ${score}%)`;
+  $("#focus-copy").textContent = score >= 80 ? "专注表现稳定" : score >= 60 ? "专注表现良好" : "仍有优化空间";
+  const effective = Number(day.overview.effective_seconds) || 0;
+  const deep = Number(day.overview.deep_work_seconds) || 0;
+  $("#focus-detail").textContent = `深度工作占有效时间 ${effective ? Math.round(deep / effective * 100) : 0}%`;
+  const bars = $("#hour-bars"); bars.replaceChildren();
+  (day.hourly_scores || []).forEach(item => { const bar = node("span", "hour-bar"); bar.style.setProperty("--score", String(item.score)); bar.title = `${item.hour}:00 · ${item.score}`; bars.append(bar); });
+  const inbox = day.action_center?.inbox?.open || 0;
+  const messages = day.action_center?.messages?.unread || 0;
+  $("#inbox-count").textContent = String(inbox); $("#message-count").textContent = String(messages); $("#action-count").textContent = String(inbox + messages);
+  renderDistribution(day.activity_distribution || []);
+}
+
+function renderDistribution(items) {
+  const bar = $("#distribution-bar"); const list = $("#distribution-list");
+  bar.replaceChildren(); list.replaceChildren();
+  let total = 0;
+  items.forEach(item => {
+    total += Number(item.hours) || 0;
+    const segment = node("span", typeClass(item.activity_type)); segment.style.width = `${item.percent}%`; segment.title = `${item.label} ${item.percent}%`; bar.append(segment);
+    const entry = node("li", typeClass(item.activity_type)); entry.append(node("i"), node("span", "", item.label), node("strong", "", `${item.percent}%`)); list.append(entry);
+  });
+  $("#distribution-total").textContent = `${total.toFixed(1)}h`;
+}
+
+async function openStage(stageId, thenCorrect = false) {
+  try {
+    const payload = await api(`/api/v2/stages/${encodeURIComponent(stageId)}?date=${encodeURIComponent(state.date)}`);
+    state.selectedStage = payload.stage;
+    renderDrawer(payload);
+    openLayer($("#detail-drawer"), $("#close-drawer"));
+    if (thenCorrect) openCorrection();
+  } catch (error) { showToast(error.message, true); }
+}
+
+function renderDrawer(payload) {
+  const stage = payload.stage;
+  $("#drawer-category").textContent = labels[stage.activity_type] || stage.category || "其他";
+  $("#drawer-event-title").textContent = stage.task_label || "工作阶段";
+  $("#drawer-description").textContent = stage.summary || "暂无摘要";
+  $("#drawer-time").textContent = `${stage.start}–${stage.end} · ${formatDuration(stage.duration_sec)}`;
+  $("#mark-key").textContent = stage.is_key ? "取消关键事件" : "标记为关键事件";
+  const visual = payload.evidence?.visual || [];
+  const grid = $("#evidence-grid"); grid.replaceChildren();
+  if (!visual.length) grid.append(evidenceCard("视觉识别", "当天没有可用视觉观察点。", "已使用窗口活动生成阶段"));
+  visual.forEach(item => grid.append(evidenceCard("视觉识别", item.summary || "结构化观察", `${item.time || ""} · 置信度 ${Math.round((item.confidence || 0) * 100)}% · 原图未保存`)));
+  const windows = $("#window-evidence"); windows.replaceChildren();
+  (payload.evidence?.windows || []).forEach(item => {
+    const row = node("div", "evidence-row"); const copy = node("span"); copy.append(node("strong", "", item.app), node("small", "", item.title)); row.append(node("time", "", item.time), copy, node("em", "", formatDuration(item.duration_sec))); windows.append(row);
+  });
+  if (!windows.children.length) windows.append(node("div", "feed-empty", "没有底层窗口记录"));
+}
+
+function evidenceCard(title, body, note) {
+  const card = node("article", "evidence-card"); card.append(node("strong", "", title), node("p", "", body), node("small", "", note)); return card;
+}
+
+function openCorrection() {
+  const stage = state.selectedStage;
+  if (!stage) return;
+  $("#current-category").textContent = labels[stage.activity_type] || stage.category || "其他";
+  const current = $(`input[name="corrected_type"][value="${stage.activity_type}"]`);
+  if (current) current.checked = true; else $("input[name=corrected_type]").checked = true;
+  $("input[name=scope][value=event]").checked = true;
+  openLayer($("#correction-modal"), $("input[name=corrected_type]:checked"));
+}
+
+async function saveCorrection() {
+  const stage = state.selectedStage;
+  if (!stage) return;
+  const corrected = $("input[name=corrected_type]:checked")?.value;
+  const scope = $("input[name=scope]:checked")?.value;
+  const button = $("#save-correction"); button.disabled = true;
+  try {
+    const payload = await api(`/api/v2/stages/${encodeURIComponent(stage.id)}/corrections`, {method: "POST", body: {date: state.date, corrected_type: corrected, scope, version: stage.version}});
+    state.undoAction = payload.action.id;
+    closeLayer($("#correction-modal"), false);
+    closeLayer($("#detail-drawer"), false);
+    showToast(scope === "similar" ? "更正已保存，相似记录已加入待确认" : "分类更正已保存", false, true);
+    await loadDay();
+  } catch (error) {
+    showToast(error.status === 409 ? "阶段已更新，请刷新后重试" : error.message, true);
+    if (error.status === 409) await loadDay();
+  } finally { button.disabled = false; }
+}
+
+async function toggleKey(stage) {
+  try {
+    await api(`/api/v2/stages/${encodeURIComponent(stage.id)}/key`, {method: "POST", body: {date: state.date, is_key: !stage.is_key, version: stage.version}});
+    showToast(stage.is_key ? "已取消关键标记" : "已标记为关键事件");
+    closeLayer($("#detail-drawer"), false);
+    await loadDay();
+  } catch (error) { showToast(error.message, true); }
+}
+
+async function undoCorrection() {
+  if (!state.undoAction) return;
+  try {
+    await api(`/api/v2/corrections/${state.undoAction}/undo`, {method: "POST", body: {}});
+    state.undoAction = null;
+    showToast("更正已撤销");
+    await loadDay();
+  } catch (error) { showToast(error.message, true); }
+}
+
+async function loadRaw(reset = false) {
+  if (state.rawLoading) return;
+  if (reset) { state.rawCursor = ""; $("#raw-table").replaceChildren(); }
+  state.rawLoading = true; $("#load-more").disabled = true;
+  try {
+    const query = new URLSearchParams({date: state.date, limit: "50", cursor: state.rawCursor || "", q: state.rawQuery});
+    const payload = await api(`/api/v2/raw-events?${query}`);
+    payload.items.forEach(item => $("#raw-table").append(buildRawRow(item)));
+    state.rawCursor = payload.next_cursor;
+    $("#load-more").hidden = !payload.next_cursor;
+    if (!$("#raw-table").children.length) $("#raw-table").append(node("div", "feed-empty", "没有匹配的原始记录"));
+  } catch (error) { showToast(error.message, true); }
+  finally { state.rawLoading = false; $("#load-more").disabled = false; }
+}
+
+function buildRawRow(item) {
+  const row = node("div", "raw-row"); row.setAttribute("role", "row");
+  const copy = node("span"); copy.append(node("strong", "", item.app), node("small", "", item.title || "无标题"));
+  row.append(node("time", "", item.start), copy, node("span", "", item.activity_label), node("span", "", formatDuration(item.duration_sec)));
+  return row;
+}
+
+function switchView(name) {
+  const visual = name === "visual";
+  $("#visual-panel").hidden = !visual; $("#raw-panel").hidden = visual;
+  $("#visual-tab").classList.toggle("active", visual); $("#raw-tab").classList.toggle("active", !visual);
+  $("#visual-tab").setAttribute("aria-selected", String(visual)); $("#raw-tab").setAttribute("aria-selected", String(!visual));
+  if (!visual && !$("#raw-table").children.length) loadRaw(true);
+}
+
+async function openFeed(kind) {
+  const isInbox = kind === "inbox";
+  $("#feed-title").textContent = isInbox ? "待处理行动项" : "消息与日报";
+  const list = $("#feed-list"); list.replaceChildren(node("div", "feed-empty", "加载中…"));
+  openLayer($("#feed-modal"), $("[data-close-feed]"));
+  try {
+    const payload = await api(isInbox ? "/api/inbox" : "/api/messages");
+    list.replaceChildren();
+    (payload.items || []).forEach(item => list.append(buildFeedItem(item, kind)));
+    if (!list.children.length) list.append(node("div", "feed-empty", isInbox ? "没有待处理行动项" : "没有新消息"));
+  } catch (error) { list.replaceChildren(node("div", "feed-empty", error.message)); }
+}
+
+function buildFeedItem(item, kind) {
+  const card = node("article", "feed-item");
+  card.dataset.itemId = item.id;
+  card.append(node("h3", "", kind === "inbox" ? item.signal_type : item.title), node("p", "", kind === "inbox" ? item.reason || item.evidence : item.body), node("small", "", item.local_timestamp || item.timestamp || ""));
+  const actions = node("div", "feed-actions");
+  if (kind === "inbox") {
+    const accept = node("button", "", "标记已处理"); accept.dataset.feedAction = "accept"; accept.type = "button";
+    const dismiss = node("button", "", "忽略"); dismiss.dataset.feedAction = "dismiss"; dismiss.type = "button";
+    actions.append(accept, dismiss);
+  } else if (item.status === "unread") {
+    const read = node("button", "", "标记已读"); read.dataset.feedAction = "read"; read.type = "button"; actions.append(read);
+  }
+  if (actions.children.length) card.append(actions);
+  return card;
+}
+
+async function handleFeedAction(button) {
+  const card = button.closest(".feed-item"); const id = Number(card.dataset.itemId);
+  try {
+    if (button.dataset.feedAction === "read") await api("/api/messages/read", {method: "POST", body: {ids: [id]}});
+    else await api("/api/inbox/respond", {method: "POST", body: {id, action: button.dataset.feedAction}});
+    card.remove(); showToast("行动中心已更新"); await loadDay();
+  } catch (error) { showToast(error.message, true); }
+}
+
+function openLayer(element, focusTarget) {
+  state.lastFocus.set(element, document.activeElement);
+  element.classList.add("open"); element.setAttribute("aria-hidden", "false");
+  $("#overlay").hidden = false; document.body.classList.add("modal-open");
+  window.setTimeout(() => focusTarget?.focus(), 20);
+}
+
+function closeLayer(element, restore = true) {
+  element.classList.remove("open"); element.setAttribute("aria-hidden", "true");
+  if (!$(".detail-drawer.open, .modal.open")) { $("#overlay").hidden = true; document.body.classList.remove("modal-open"); }
+  if (restore) state.lastFocus.get(element)?.focus();
+}
+
+function topLayer() { return $("#correction-modal.open") || $("#feed-modal.open") || $("#detail-drawer.open") || $("#filter-rail.open"); }
+
+function trapFocus(event) {
+  const layer = topLayer(); if (!layer || event.key !== "Tab") return;
+  const focusable = $$('button:not([disabled]), input:not([disabled]), a[href]', layer).filter(item => item.offsetParent !== null);
+  if (!focusable.length) return;
+  const first = focusable[0]; const last = focusable[focusable.length - 1];
+  if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+  else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+}
+
+function showToast(message, error = false, undo = false) {
+  const toast = $("#toast"); $("#toast-message").textContent = message;
+  toast.style.background = error ? "#6d2c27" : "#19382f";
+  $("#toast-action").hidden = !undo; toast.classList.add("show");
+  window.clearTimeout(state.toastTimer); state.toastTimer = window.setTimeout(() => toast.classList.remove("show"), undo ? 8000 : 3500);
+}
+
+function today() { return new Date().toLocaleDateString("en-CA"); }
+function shiftDate(days) { const value = new Date(`${state.date}T12:00:00`); value.setDate(value.getDate() + days); state.date = value.toLocaleDateString("en-CA"); resetDay(); }
+function resetDay() { state.rawCursor = null; $("#raw-table").replaceChildren(); loadDay(); }
+function resetFilters() { state.activity = "all"; state.keyOnly = false; state.reviewOnly = false; $("#key-only").checked = false; $("#review-only").checked = false; $$(".filter-item").forEach(item => item.classList.toggle("active", item.dataset.filter === "all")); renderStages(); }
+
+$("#stage-list").addEventListener("click", event => {
+  const button = event.target.closest("button[data-action]"); if (!button) return;
+  const id = button.closest(".stage-row").dataset.stageId;
+  const stage = state.day?.stages.find(item => item.id === id);
+  if (button.dataset.action === "key" && stage) toggleKey(stage); else openStage(id, button.dataset.action === "correct");
+});
+$$(".filter-item").forEach(button => button.addEventListener("click", () => { state.activity = button.dataset.filter; $$(".filter-item").forEach(item => item.classList.toggle("active", item === button)); renderStages(); }));
+$("#key-only").addEventListener("change", event => { state.keyOnly = event.target.checked; renderStages(); });
+$("#review-only").addEventListener("change", event => { state.reviewOnly = event.target.checked; renderStages(); });
+$("#reset-filters").addEventListener("click", resetFilters); $("#empty-reset").addEventListener("click", resetFilters);
+$("#visual-tab").addEventListener("click", () => switchView("visual")); $("#raw-tab").addEventListener("click", () => switchView("raw"));
+$("#load-more").addEventListener("click", () => loadRaw(false));
+let searchTimer; $("#raw-search").addEventListener("input", event => { window.clearTimeout(searchTimer); searchTimer = window.setTimeout(() => { state.rawQuery = event.target.value; loadRaw(true); }, 250); });
+$("#previous-day").addEventListener("click", () => shiftDate(-1)); $("#next-day").addEventListener("click", () => shiftDate(1));
+$("#date-button").addEventListener("click", () => { try { $("#date-picker").showPicker(); } catch (_error) { $("#date-picker").click(); } });
+$("#date-picker").addEventListener("change", event => { if (event.target.value) { state.date = event.target.value; resetDay(); } });
+$("#close-drawer").addEventListener("click", () => closeLayer($("#detail-drawer"))); $("#drawer-correct").addEventListener("click", openCorrection);
+$("#mark-key").addEventListener("click", () => state.selectedStage && toggleKey(state.selectedStage));
+$$("[data-close-modal]").forEach(button => button.addEventListener("click", () => closeLayer($("#correction-modal"))));
+$$("[data-close-feed]").forEach(button => button.addEventListener("click", () => closeLayer($("#feed-modal"))));
+$("#save-correction").addEventListener("click", saveCorrection); $("#toast-action").addEventListener("click", undoCorrection);
+$("#privacy-status").addEventListener("click", event => showToast(event.currentTarget.dataset.message)); $("#privacy-details").addEventListener("click", () => showToast("原始截图仅在内存中分析；本地只保存分类、摘要、置信度和来源计数。"));
+$("#show-inbox").addEventListener("click", () => openFeed("inbox")); $("#show-messages").addEventListener("click", () => openFeed("messages"));
+$("#feed-list").addEventListener("click", event => { const button = event.target.closest("button[data-feed-action]"); if (button) handleFeedAction(button); });
+$("#generate-summary").addEventListener("click", async event => { const button = event.currentTarget; button.disabled = true; try { const payload = await api(`/api/v2/day/${encodeURIComponent(state.date)}/summary`, {method: "POST", body: {}}); $("#insight-title").textContent = "完整日报摘要"; $("#insight-body").textContent = payload.summary; showToast("日报摘要已生成"); } catch (error) { showToast(error.message, true); } finally { button.disabled = false; } });
+$("#mobile-menu").addEventListener("click", () => openLayer($("#filter-rail"), $(".filter-item", $("#filter-rail")))); $("#filter-button").addEventListener("click", () => openLayer($("#filter-rail"), $(".filter-item", $("#filter-rail"))));
+$("#overlay").addEventListener("click", () => { const layer = topLayer(); if (layer) closeLayer(layer); });
+$$("[data-mobile-target]").forEach(button => button.addEventListener("click", () => { document.getElementById(button.dataset.mobileTarget)?.scrollIntoView({behavior: "smooth"}); $$(".mobile-bottom-nav button").forEach(item => item.classList.toggle("active", item === button)); }));
+$("#mobile-more").addEventListener("click", () => openFeed("inbox"));
+document.addEventListener("keydown", event => { trapFocus(event); if (event.key === "Escape") { const layer = topLayer(); if (layer) closeLayer(layer); } });
+$(".segmented").addEventListener("keydown", event => { if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return; event.preventDefault(); const visual = document.activeElement === $("#raw-tab"); const next = event.key === "ArrowRight" ? !visual : visual; const target = next ? $("#raw-tab") : $("#visual-tab"); target.focus(); target.click(); });
+
+loadDay();

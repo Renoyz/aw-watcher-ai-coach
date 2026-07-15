@@ -70,7 +70,9 @@ class DashboardDataService:
             )
         review_count = sum(bool(stage.get("needs_review")) for stage in stages)
         key_count = sum(bool(stage.get("is_key")) for stage in stages)
-        status = self._vision_status(bool(stages))
+        status = self._vision_status(
+            any(int(stage.get("sources", {}).get("visual", 0)) > 0 for stage in stages)
+        )
         return {
             "date": day,
             "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -460,7 +462,7 @@ class DashboardDataService:
             return "当天暂无有效活动记录"
         label = ACTIVITY_LABELS.get(primary_type, "工作")
         suffix = f"，有 {review_count} 个阶段待确认" if review_count else ""
-        return f"今天主要投入{label}，形成了 {stage_count} 个工作阶段{suffix}"
+        return f"当天主要投入{label}，形成了 {stage_count} 个工作阶段{suffix}"
 
     @staticmethod
     def _validate_day(value: str) -> str:
