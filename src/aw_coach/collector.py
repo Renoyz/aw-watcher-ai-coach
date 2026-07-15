@@ -401,11 +401,45 @@ def _enrich_slice_from_git(s: ActivitySlice) -> None:
 
 class DataCollector:
     def __init__(self, client=None, client_name: str = "aw-coach-cli"):
+        self._owns_client = client is None
+        self._closed = False
         if client is None:
             from aw_client import ActivityWatchClient
             client = ActivityWatchClient(client_name)
         self.client = client
         self._hostname: Optional[str] = None
+
+    def close(self) -> None:
+        if self._closed or not self._owns_client:
+            return
+        self._closed = True
+        client = getattr(self, "client", None)
+        if client is None:
+            return
+        try:
+            request_queue = getattr(client, "request_queue", None)
+            if request_queue is not None and request_queue.is_alive():
+                client.disconnect()
+        except Exception:
+            pass
+        lock_file = getattr(getattr(client, "instance", None), "fp", None)
+        if lock_file is not None:
+            try:
+                lock_file.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "DataCollector":
+        return self
+
+    def __exit__(self, exc_type, exc_value, traceback) -> None:
+        self.close()
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     @property
     def hostname(self) -> str:

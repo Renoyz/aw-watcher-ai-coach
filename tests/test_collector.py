@@ -3,6 +3,8 @@
 import os
 import time
 from datetime import datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 from aw_coach.collector import (
     ActivitySlice,
@@ -11,6 +13,32 @@ from aw_coach.collector import (
     merge_events,
 )
 from aw_coach.git_context import GitContext
+
+
+def test_collector_closes_owned_activitywatch_resources(monkeypatch):
+    lock_file = Mock()
+    request_queue = Mock()
+    request_queue.is_alive.return_value = True
+    client = Mock(
+        instance=SimpleNamespace(fp=lock_file),
+        request_queue=request_queue,
+    )
+    monkeypatch.setattr("aw_client.ActivityWatchClient", lambda _name: client)
+
+    with DataCollector() as collector:
+        assert collector.client is client
+
+    client.disconnect.assert_called_once_with()
+    lock_file.close.assert_called_once_with()
+
+
+def test_collector_does_not_close_injected_client():
+    client = Mock()
+
+    with DataCollector(client=client):
+        pass
+
+    client.disconnect.assert_not_called()
 
 
 def _make_window_event(ts: datetime, duration_sec: float, app: str, title: str):
