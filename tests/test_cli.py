@@ -216,6 +216,59 @@ def test_report_atomically_overwrites_existing_daily_file(tmp_path):
     assert "fresh-task" in report_path.read_text(encoding="utf-8")
 
 
+def test_report_writes_persisted_visual_events_to_markdown(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        ai=SimpleNamespace(backend="rule_only"),
+        screenshot=SimpleNamespace(enabled=True),
+        vision=SimpleNamespace(enabled=True, min_confidence=0.55),
+    )
+    with Storage(cfg.db_path) as storage:
+        storage.save_screenshot_event(
+            timestamp="2026-06-23T10:15:00",
+            app="Code",
+            title="report.py",
+            activity_type="programming",
+            confidence=0.9,
+            trigger_reason="periodic_10min",
+            diff_ratio=0.2,
+            content_type="scrolling",
+            brightness=0.5,
+            ocr_text="must not reach markdown",
+            state_snapshot_id=None,
+            vision_json={
+                "category": "开发",
+                "activity": "编写日报",
+                "task_label": "文件日报接入",
+                "project_hint": "aw-coach",
+                "summary": "将视觉事件写入 Markdown 日报",
+                "confidence": 0.92,
+            },
+            vision_status="ok",
+        )
+    analysis = AnalysisResult(
+        total_hours=1.0,
+        effective_hours=1.0,
+        deep_work_hours=0.0,
+        focus_score=50,
+        switch_count=1,
+        activity_breakdown={"programming": 1.0},
+        hourly_scores=[],
+    )
+
+    with patch("aw_coach.cli.load_config", return_value=cfg), \
+         patch("aw_coach.cli._get_analysis", return_value=analysis):
+        result = CliRunner().invoke(main, ["report", "2026-06-23"])
+
+    report_path = cfg.reports_dir / "daily" / "2026-06-23.md"
+    report_text = report_path.read_text(encoding="utf-8")
+    assert result.exit_code == 0
+    assert "## 视觉活动明细" in report_text
+    assert "将视觉事件写入 Markdown 日报" in report_text
+    assert "must not reach markdown" not in report_text
+
+
 def test_report_prefers_task_session_ledger(tmp_path):
     cfg = SimpleNamespace(
         db_path=tmp_path / "coach.db",

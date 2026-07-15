@@ -117,6 +117,123 @@ class TestDailyReport:
         assert "Open file and update function main implementation" in report
         assert "10:15" in report
 
+    def test_visual_activity_details_include_all_statuses_without_sensitive_fields(
+        self,
+        generator,
+        sample_analysis,
+    ):
+        report = generator.generate_daily(
+            date(2026, 5, 30),
+            sample_analysis,
+            daily_insights=[
+                {
+                    "date": "2026-05-30",
+                    "kind": "screenshot_context",
+                    "title": "Generic visual context",
+                    "body": "Duplicate visual signal",
+                },
+                {
+                    "date": "2026-05-30",
+                    "kind": "fragmented_main_task",
+                    "title": "Keep this insight",
+                    "body": "Task context remains useful.",
+                },
+            ],
+            visual_events=[
+                {
+                    "id": 3,
+                    "timestamp": "2026-05-30T10:20:00",
+                    "app": "Firefox",
+                    "title": "Broken | window",
+                    "vision_status": "failed",
+                    "vision": {},
+                    "ocr_text": "SECRET_FAILED_OCR",
+                },
+                {
+                    "id": 1,
+                    "timestamp": "2026-05-30T10:00:00",
+                    "app": "Code",
+                    "title": "report.py",
+                    "vision_status": "ok",
+                    "vision": {
+                        "category": "开发",
+                        "activity": "修改 Markdown 日报",
+                        "task_label": "日报接入",
+                        "project_hint": "aw-coach",
+                        "summary": "实现\n视觉日报明细",
+                        "confidence": 0.4,
+                        "visible_text": ["SECRET_VISIBLE_TEXT"],
+                        "ui_entities": ["SECRET_UI_ENTITY"],
+                        "concerns": ["SECRET_CONCERN"],
+                    },
+                    "ocr_text": "SECRET_OCR",
+                    "raw_image": b"SECRET_IMAGE",
+                    "image_path": "/tmp/secret.png",
+                },
+                {
+                    "id": 2,
+                    "timestamp": "2026-05-30T10:10:00",
+                    "app": "Code",
+                    "title": "tests.py",
+                    "vision_status": "pending",
+                    "vision": {},
+                },
+                {
+                    "id": 4,
+                    "timestamp": "2026-05-30T10:30:00",
+                    "app": "Terminal",
+                    "title": "pytest",
+                    "vision_status": "disabled",
+                    "vision": {},
+                },
+            ],
+        )
+
+        assert "## 视觉活动明细" in report
+        assert "共 4 条" in report
+        assert "成功 1" in report
+        assert "低置信度 1" in report
+        assert "失败 1" in report
+        assert "处理中 1" in report
+        assert "本地分析 1" in report
+        assert "实现 视觉日报明细" in report
+        assert "日报接入" in report
+        assert "aw-coach" in report
+        assert "Code / report.py" in report
+        assert report.index("10:00") < report.index("10:10") < report.index("10:20")
+        assert "Generic visual context" not in report
+        assert "Keep this insight" in report
+        for sensitive in (
+            "SECRET_OCR",
+            "SECRET_FAILED_OCR",
+            "SECRET_VISIBLE_TEXT",
+            "SECRET_UI_ENTITY",
+            "SECRET_CONCERN",
+            "SECRET_IMAGE",
+            "/tmp/secret.png",
+        ):
+            assert sensitive not in report
+
+    def test_visual_activity_section_distinguishes_disabled_and_empty_days(
+        self,
+        generator,
+        sample_analysis,
+    ):
+        disabled = generator.generate_daily(
+            date(2026, 5, 30),
+            sample_analysis,
+            visual_events=None,
+        )
+        enabled_but_empty = generator.generate_daily(
+            date(2026, 5, 30),
+            sample_analysis,
+            visual_events=[],
+        )
+
+        assert "## 视觉活动明细" not in disabled
+        assert "## 视觉活动明细" in enabled_but_empty
+        assert "今日无视觉事件" in enabled_but_empty
+
 
 class TestStatusOutput:
     def test_contains_current_stats(self, generator, sample_analysis):

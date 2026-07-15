@@ -1027,11 +1027,22 @@ def report(full: bool, dry_run: bool, date: str) -> None:
     project_breakdown = None
     inbox_items = None
     daily_insights = None
+    visual_events = None
     try:
         from aw_coach.storage import Storage
 
         with Storage(config.db_path) as storage:
             inbox_items = storage.get_inbox_items(dismissed=False, limit=10)
+            stored_visual_events = storage.get_screenshot_events(
+                target.isoformat(),
+                limit=1000,
+            )
+            visual_enabled = bool(
+                getattr(getattr(config, "screenshot", None), "enabled", False)
+                or getattr(getattr(config, "vision", None), "enabled", False)
+            )
+            if stored_visual_events or visual_enabled:
+                visual_events = stored_visual_events
             project_breakdown = _task_breakdown_from_sessions(storage, target)
             if project_breakdown is None:
                 project_breakdown = analysis.task_breakdown or None
@@ -1084,6 +1095,7 @@ def report(full: bool, dry_run: bool, date: str) -> None:
         project_breakdown=project_breakdown,
         inbox_items=inbox_items,
         daily_insights=daily_insights,
+        visual_events=visual_events,
     )
 
     if dry_run and config.ai.backend != "rule_only":

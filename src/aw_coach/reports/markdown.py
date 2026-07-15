@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from datetime import date
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 from aw_coach.analyzer import AnalysisResult
 from aw_coach.config import Config
@@ -43,6 +44,153 @@ def _energy_trend(score: int, prev: Optional[int]) -> str:
     return " →"
 
 
+def render_visual_activity_details(
+    events: List[dict],
+    *,
+    min_confidence: float = 0.55,
+) -> str:
+    """Render persisted visual events without exposing raw screenshot evidence."""
+    ordered = sorted(
+        events,
+        key=lambda item: (str(item.get("timestamp") or ""), int(item.get("id") or 0)),
+    )
+    if not ordered:
+        return "## 视觉活动明细\n\n今日无视觉事件。"
+
+    status_counts = {
+        "ok": 0,
+        "failed": 0,
+        "pending": 0,
+        "disabled": 0,
+        "unknown": 0,
+    }
+    low_confidence = 0
+    normalized = []
+    for event in ordered:
+        status = str(event.get("vision_status") or "unknown").lower()
+        if status not in status_counts:
+            status = "unknown"
+        status_counts[status] += 1
+        vision = _visual_result(event)
+        confidence = _optional_float(vision.get("confidence"))
+        is_low_confidence = (
+            status == "ok"
+            and (confidence is None or confidence < min_confidence)
+        )
+        if is_low_confidence:
+            low_confidence += 1
+        normalized.append((event, status, vision, confidence, is_low_confidence))
+
+    lines = [
+        "## 视觉活动明细",
+        "",
+        (
+            f"共 {len(ordered)} 条：成功 {status_counts['ok']}"
+            f"（低置信度 {low_confidence}），"
+            f"失败 {status_counts['failed']}，"
+            f"处理中 {status_counts['pending']}，"
+            f"本地分析 {status_counts['disabled']}，"
+            f"未知 {status_counts['unknown']}。"
+        ),
+        "",
+    ]
+    for event, status, vision, confidence, is_low_confidence in normalized:
+        status_label = _visual_status_label(status, is_low_confidence)
+        headline = [
+            _visual_event_time(event.get("timestamp")),
+            f"**{status_label}**",
+        ]
+        category = _clean_visual_text(vision.get("category"), 60)
+        if category:
+            headline.append(category)
+        if confidence is not None:
+            headline.append(f"视觉置信度 {confidence:.2f}")
+        lines.append("- " + " · ".join(headline))
+
+        task_label = _clean_visual_text(vision.get("task_label"), 120)
+        project_hint = _clean_visual_text(vision.get("project_hint"), 120)
+        task_parts = [value for value in (task_label, project_hint) if value]
+        if task_parts:
+            lines.append("  - 任务：" + " · ".join(task_parts))
+
+        activity = _clean_visual_text(vision.get("activity"), 180)
+        if activity:
+            lines.append(f"  - 活动：{activity}")
+
+        summary = _clean_visual_text(vision.get("summary"), 300)
+        if summary:
+            lines.append(f"  - 摘要：{summary}")
+
+        app = _clean_visual_text(event.get("app"), 80)
+        title = _clean_visual_text(event.get("title"), 180)
+        source_parts = [value for value in (app, title) if value]
+        if source_parts:
+            lines.append("  - 应用：" + " / ".join(source_parts))
+
+    return "\n".join(lines).rstrip()
+
+
+def _daily_insight_kind(item: Any) -> str:
+    if isinstance(item, dict):
+        return str(item.get("kind") or "")
+    return str(getattr(item, "kind", "") or "")
+
+
+def _visual_result(event: Dict[str, Any]) -> Dict[str, Any]:
+    value = event.get("vision")
+    if isinstance(value, dict):
+        return value
+    value = event.get("vision_json")
+    if isinstance(value, dict):
+        return value
+    if isinstance(value, str):
+        try:
+            parsed = json.loads(value)
+        except json.JSONDecodeError:
+            return {}
+        if isinstance(parsed, dict):
+            return parsed
+    return {}
+
+
+def _optional_float(value: Any) -> Optional[float]:
+    try:
+        return max(0.0, min(float(value), 1.0))
+    except (TypeError, ValueError):
+        return None
+
+
+def _visual_status_label(status: str, low_confidence: bool) -> str:
+    labels = {
+        "ok": "成功",
+        "failed": "失败",
+        "pending": "处理中",
+        "disabled": "本地分析",
+        "unknown": "未知",
+    }
+    label = labels[status]
+    if low_confidence:
+        label += "（低置信度）"
+    return label
+
+
+def _visual_event_time(value: Any) -> str:
+    text = str(value or "")
+    if "T" in text and len(text) >= 16:
+        return text[11:16]
+    if " " in text and len(text) >= 16:
+        return text[11:16]
+    return _clean_visual_text(text, 32) or "--:--"
+
+
+def _clean_visual_text(value: Any, limit: int) -> str:
+    text = " ".join(str(value or "").split())
+    text = text.replace("\\", "\\\\").replace("`", "\\`").replace("|", "\\|")
+    if len(text) <= limit:
+        return text
+    return text[: max(0, limit - 1)].rstrip() + "…"
+
+
 class ReportGenerator:
     def __init__(self, config: Optional[Config] = None):
         self.config = config
@@ -55,6 +203,7 @@ class ReportGenerator:
         project_breakdown: Optional[Dict[str, float]] = None,
         inbox_items: Optional[List[dict]] = None,
         daily_insights: Optional[List[dict]] = None,
+        visual_events: Optional[List[dict]] = None,
     ) -> str:
         sections = [
             self._header(report_date),
@@ -64,8 +213,23 @@ class ReportGenerator:
             project_breakdown = analysis.task_breakdown
         if project_breakdown:
             sections.append(self._project_breakdown_section(project_breakdown, analysis))
+        sections.append(self._breakdown_section(analysis))
+        if visual_events is not None:
+            min_confidence = float(
+                getattr(getattr(self.config, "vision", None), "min_confidence", 0.55)
+            )
+            sections.append(
+                render_visual_activity_details(
+                    visual_events,
+                    min_confidence=min_confidence,
+                )
+            )
+            daily_insights = [
+                item
+                for item in (daily_insights or [])
+                if _daily_insight_kind(item) != "screenshot_context"
+            ]
         sections.extend([
-            self._breakdown_section(analysis),
             self._energy_curve(analysis),
             self._suggestions_section(analysis, use_ai=use_ai),
         ])

@@ -2721,6 +2721,7 @@ class CoachScheduler:
             }
         inbox_items = self.storage.get_inbox_items(dismissed=False, limit=10)
         daily_insights = self._get_or_generate_daily_insights(report_date, analysis)
+        visual_events = self._load_visual_events_for_report(report_date)
         report_text = self.reporter.generate_daily(
             report_date,
             analysis,
@@ -2728,6 +2729,7 @@ class CoachScheduler:
             project_breakdown=task_breakdown,
             inbox_items=inbox_items,
             daily_insights=daily_insights,
+            visual_events=visual_events,
         )
 
         # Save report to file
@@ -2800,6 +2802,24 @@ class CoachScheduler:
             detail_url=detail_url,
             delivery=self.config.report.delivery.daily_report,
         )
+
+    def _load_visual_events_for_report(
+        self,
+        report_date: date,
+    ) -> Optional[List[Dict]]:
+        try:
+            events = self.storage.get_screenshot_events(
+                report_date.isoformat(),
+                limit=1000,
+            )
+        except Exception:
+            logger.debug("Daily report visual events failed", exc_info=True)
+            return None
+        enabled = bool(
+            getattr(getattr(self.config, "screenshot", None), "enabled", False)
+            or getattr(getattr(self.config, "vision", None), "enabled", False)
+        )
+        return events if events or enabled else None
 
     def _get_or_generate_daily_insights(self, report_date: date, analysis) -> List[Dict]:
         try:

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -177,3 +177,31 @@ def test_persisted_rate_limit_survives_scheduler_restart():
     )
 
     scheduler._screenshot_executor.submit.assert_not_called()
+
+
+def test_daily_report_visual_events_load_all_rows_for_target_day():
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler.config = Config(screenshot=ScreenshotConfig(enabled=True))
+    scheduler._storage = Mock()
+    events = [{"id": 1, "vision_status": "ok", "vision": {"summary": "done"}}]
+    scheduler._storage.get_screenshot_events.return_value = events
+
+    result = scheduler._load_visual_events_for_report(date(2026, 7, 5))
+
+    assert result == events
+    scheduler._storage.get_screenshot_events.assert_called_once_with(
+        "2026-07-05",
+        limit=1000,
+    )
+
+
+def test_daily_report_visual_events_distinguish_disabled_and_empty():
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler._storage = Mock()
+    scheduler._storage.get_screenshot_events.return_value = []
+
+    scheduler.config = Config()
+    assert scheduler._load_visual_events_for_report(date(2026, 7, 5)) is None
+
+    scheduler.config = Config(screenshot=ScreenshotConfig(enabled=True))
+    assert scheduler._load_visual_events_for_report(date(2026, 7, 5)) == []
