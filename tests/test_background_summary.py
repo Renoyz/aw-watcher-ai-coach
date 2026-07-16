@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from threading import Lock
 from types import SimpleNamespace
 from typing import Optional
+from unittest.mock import Mock
 
 from aw_coach.ai.base import ClassificationResult
 from aw_coach.analyzer import AnalysisResult
@@ -182,6 +183,31 @@ class TestBackgroundSummary:
 
         assert delivered == [("summary", "AI Coach 摘要", "fallback", None)]
         assert scheduler._summary_future is None
+        assert scheduler._pending_summary_delivery is None
+
+    def test_silent_final_summary_updates_report_without_delivery(self):
+        scheduler = CoachScheduler.__new__(CoachScheduler)
+        future = Future()
+        future.set_result("final AI summary")
+        scheduler._summary_future = future
+        received = []
+        scheduler._pending_summary_delivery = {
+            "kind": "daily_report_finalization",
+            "title": "final",
+            "fallback_body": "deterministic",
+            "now": datetime(2026, 6, 18, 9, 0),
+            "detail_url": None,
+            "silent": True,
+            "prefer_notify": False,
+            "deliver_result": False,
+            "on_result": lambda body, used_ai: received.append((body, used_ai)),
+        }
+        scheduler._deliver_summary = Mock()
+
+        scheduler._poll_summary_future()
+
+        scheduler._deliver_summary.assert_not_called()
+        assert received == [("final AI summary", True)]
         assert scheduler._pending_summary_delivery is None
 
     def test_summary_notify_success_records_delivery_without_inbox(self, tmp_path, monkeypatch):
@@ -645,6 +671,44 @@ class TestBackgroundSummary:
 
         assert [row["kind"] for row in rows] == ["fresh"]
         assert rows[0]["source_version"] == SOURCE_VERSION
+
+    def test_daily_insights_rebuild_when_snapshot_fingerprint_changes(
+        self, tmp_path, monkeypatch
+    ):
+        scheduler = _scheduler_for_delivery(tmp_path)
+        day = "2026-06-17"
+        scheduler.storage.save_daily_insights(
+            day,
+            [
+                DailyInsight(
+                    date=day,
+                    kind="old",
+                    title="old",
+                    body="old",
+                    source_fingerprint="before",
+                )
+            ],
+        )
+        monkeypatch.setattr(
+            "aw_coach.daily_insights.generate_daily_insights",
+            lambda report_date, storage, analysis: [
+                DailyInsight(
+                    date=day,
+                    kind="fresh",
+                    title="fresh",
+                    body="fresh",
+                )
+            ],
+        )
+
+        rows = scheduler._get_or_generate_daily_insights(
+            datetime.fromisoformat(day).date(),
+            _analysis(),
+            source_fingerprint="after",
+        )
+
+        assert [row["kind"] for row in rows] == ["fresh"]
+        assert rows[0]["source_fingerprint"] == "after"
 
     def test_message_delivery_is_idempotent_within_same_tick(self, tmp_path):
         scheduler = _scheduler_for_delivery(tmp_path)

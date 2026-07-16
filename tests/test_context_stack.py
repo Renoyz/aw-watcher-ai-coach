@@ -169,6 +169,21 @@ class TestContextStack:
         mins = stack.get_active_block_minutes()
         assert mins >= 5
 
+    def test_pause_resets_live_continuity(self):
+        from datetime import timedelta
+
+        stack = ContextStack()
+        now = datetime.now(timezone.utc).astimezone()
+        state = self._make_state("coding", project="x_system")
+        stack.update(state, now)
+        stack.update(state, now + timedelta(minutes=1))
+        stack.pause()
+        assert stack.primary is None
+
+        stack.update(state, now + timedelta(hours=1))
+        assert stack.primary is not None
+        assert stack.primary.accumulated_sec == 0
+
     def test_interruption_summary(self):
         from datetime import timedelta
         stack = ContextStack()

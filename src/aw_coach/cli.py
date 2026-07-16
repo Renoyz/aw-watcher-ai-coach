@@ -14,7 +14,7 @@ import tempfile
 from datetime import date as date_type
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -360,6 +360,15 @@ def _try_read_from_bucket(target_date: date_type, config: Config):
         hourly_events = _dedupe_hourly_analysis_events(events)
         if not hourly_events:
             return None
+        newest_analysis_version = max(
+            int(e.data.get("analysis_version", 1) or 1) for e in hourly_events
+        )
+        hourly_events = [
+            e
+            for e in hourly_events
+            if int(e.data.get("analysis_version", 1) or 1)
+            == newest_analysis_version
+        ]
 
         total_effective = sum(e.data.get("effective_hours", 0) for e in hourly_events)
         total_deep = sum(e.data.get("deep_work_hours", 0) for e in hourly_events)
@@ -416,6 +425,23 @@ def _try_read_from_bucket(target_date: date_type, config: Config):
             task_switch_count=total_task_switches,
             task_breakdown=dict(task_breakdown),
             task_deep_work_breakdown=dict(task_deep_breakdown),
+            analysis_version=newest_analysis_version,
+            task_coverage=(
+                sum(float(e.data.get("task_coverage", 0.0) or 0.0) for e in hourly_events)
+                / len(hourly_events)
+            ),
+            focus_confidence=(
+                "low"
+                if any(e.data.get("focus_confidence", "low") == "low" for e in hourly_events)
+                else "medium"
+                if any(e.data.get("focus_confidence") == "medium" for e in hourly_events)
+                else "high"
+            ),
+            focus_switch_source=(
+                "task"
+                if all(e.data.get("focus_switch_source") == "task" for e in hourly_events)
+                else "activity"
+            ),
         )
     except Exception:
         logger.debug(
@@ -547,6 +573,7 @@ def _format_task_hours(seconds: float) -> str:
 
 def _collect_task_replay(target: date_type, config: Config):
     from aw_coach.collector import DataCollector
+    from aw_coach.day_snapshot import build_task_sessions_from_slices
     from aw_coach.rules.engine import RuleEngine
     from aw_coach.task_signals import annotate_task_slices
 
@@ -564,7 +591,15 @@ def _collect_task_replay(target: date_type, config: Config):
     ]
     if config.tasks.enabled:
         annotate_task_slices(slices, rules, config.tasks)
-    sessions = _build_task_sessions_from_slices(slices, rules)
+    analysis_config = getattr(config, "analysis", None)
+    gap_tolerance = int(
+        getattr(analysis_config, "heartbeat_gap_tolerance_seconds", 10)
+    )
+    sessions = build_task_sessions_from_slices(
+        slices,
+        rules,
+        heartbeat_gap_tolerance_seconds=gap_tolerance,
+    )
     return slices, rules, sessions
 
 
@@ -1003,6 +1038,20 @@ def state() -> None:
             import json
 
             data = json.loads(raw)
+            activity_status = data.get("activity_status", {})
+            if activity_status and not activity_status.get("active", False):
+                reason_labels = {
+                    "afk": "AFK",
+                    "stale": "活动数据已停止更新",
+                    "no_data": "暂无活动数据",
+                }
+                reason = str(activity_status.get("reason") or "idle")
+                click.echo("💤 当前状态：空闲")
+                click.echo(f"原因：{reason_labels.get(reason, reason)}")
+                if activity_status.get("last_event_at"):
+                    click.echo(f"最后活动：{activity_status['last_event_at']}")
+                click.echo("\n(数据来自 scheduler 缓存)")
+                return
             state_dict = data.get("state", {})
             chain_dict = data.get("chain", {})
             cs_dict = data.get("context_stack", {})
@@ -1599,6 +1648,7 @@ def health() -> None:
             "diagnostic:hourly_classification"
         )
         scheduler_error = storage.get_scheduler_state("diagnostic:last_error")
+        semantic_state = storage.get_scheduler_state("semantic_state")
         inbox_health = storage.get_inbox_health()
         message_health = storage.get_message_health()
         insight_count = len(storage.get_daily_insights(date_type.today().isoformat()))
@@ -1617,6 +1667,8 @@ def health() -> None:
     summary_diag = _diagnostic(summary_diagnostic)
     hourly_diag = _diagnostic(hourly_diagnostic)
     error_diag = _diagnostic(scheduler_error)
+    semantic_diag = _diagnostic(semantic_state)
+    activity_status = semantic_diag.get("activity_status", {})
     next_summary = "unknown"
     if last_summary and last_summary != "unknown":
         try:
@@ -1632,6 +1684,15 @@ def health() -> None:
     click.echo(f"last_summary:   {_format_health_time(last_summary)}")
     click.echo(f"next_summary:   {next_summary}")
     click.echo(f"daily_report:   {'done' if daily_done == '1' else 'pending'}")
+    if activity_status:
+        click.echo(
+            "activity:       "
+            + (
+                "active"
+                if activity_status.get("active")
+                else f"idle ({activity_status.get('reason', 'unknown')})"
+            )
+        )
     click.echo(f"delivery_mode:  summary={config.report.delivery.instant_summary}, "
                f"daily={config.report.delivery.daily_report}, "
                f"medium={config.report.delivery.medium_signal}")
@@ -2370,6 +2431,221 @@ def reclassify(from_date: str, to_date: Optional[str]) -> None:
 
     click.echo(f"\n✅ Reclassified {total_days} day(s), {total_slices} slices total.")
     click.echo("Reports updated in ~/.local/share/activitywatch/aw-watcher-ai-coach/reports/daily/")
+
+
+@main.command("repair-history")
+@click.option("--from", "from_date", required=True, help="Start date (YYYY-MM-DD)")
+@click.option("--to", "to_date", default=None, help="End date (default: --from)")
+@click.option(
+    "--apply",
+    "apply_changes",
+    is_flag=True,
+    help="Apply the repair (default is a read-only dry run)",
+)
+def repair_history(
+    from_date: str,
+    to_date: Optional[str],
+    apply_changes: bool,
+) -> None:
+    """Rebuild past task ledgers and reports from raw ActivityWatch data."""
+    from aw_coach.collector import DataCollector, _local_to_utc
+    from aw_coach.daily_insights import generate_daily_insights
+    from aw_coach.day_snapshot import build_day_snapshot
+    from aw_coach.report import ReportGenerator, generate_html_dashboard
+    from aw_coach.storage import Storage
+
+    start = _parse_date(from_date)
+    end = _parse_date(to_date) if to_date else start
+    if end < start:
+        raise click.BadParameter("must not be earlier than --from", param_hint="--to")
+    if end >= date_type.today():
+        raise click.BadParameter(
+            "today and future dates cannot be repaired",
+            param_hint="--to" if to_date else "--from",
+        )
+
+    config = load_config()
+    try:
+        collector = DataCollector()
+    except Exception as error:
+        raise click.ClickException(
+            f"Could not connect to ActivityWatch: {error}"
+        ) from error
+
+    snapshots = []
+    try:
+        storage_context = Storage(config.db_path, readonly=not apply_changes)
+    except FileNotFoundError as error:
+        raise click.ClickException(str(error)) from error
+
+    with storage_context as storage:
+        current = start
+        while current <= end:
+            snapshot = build_day_snapshot(
+                current,
+                config,
+                collector=collector,
+                storage=storage,
+            )
+            snapshots.append(snapshot)
+            old_task_hours = sum(
+                float(row.get("total_sec") or 0.0)
+                for row in storage.get_task_session_summary(current.isoformat())
+            ) / 3600
+            assigned_hours = sum(
+                hours
+                for label, hours in snapshot.task_breakdown.items()
+                if label != "未归属任务"
+            )
+            invariant_delta = abs(
+                sum(snapshot.task_breakdown.values())
+                - snapshot.analysis.effective_hours
+            )
+            click.echo(
+                f"{current.isoformat()}  old_task={old_task_hours:.2f}h  "
+                f"new_effective={snapshot.analysis.effective_hours:.2f}h  "
+                f"assigned={assigned_hours:.2f}h  "
+                f"focus_v2={snapshot.analysis.focus_score}  "
+                f"activity_switches={snapshot.analysis.switch_count}  "
+                f"task_switches={snapshot.analysis.task_switch_count}  "
+                f"invariant_delta={invariant_delta * 3600:.1f}s"
+            )
+            if invariant_delta > 1 / 3600:
+                raise click.ClickException(
+                    f"{current.isoformat()} task/effective invariant exceeded 1 second"
+                )
+            current += timedelta(days=1)
+
+        if not apply_changes:
+            click.echo(
+                f"Dry run complete: {len(snapshots)} day(s); no repair data was written."
+            )
+            return
+
+        backup = storage.create_backup(
+            f"repair-history-{start.isoformat()}-{end.isoformat()}"
+        )
+        click.echo(f"SQLite backup: {backup}")
+        reporter = ReportGenerator(config)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        for snapshot in snapshots:
+            day = snapshot.target.isoformat()
+            storage.replace_task_sessions_for_day(day, snapshot.task_sessions)
+            storage.delete_daily_insights(day)
+            insights = generate_daily_insights(
+                snapshot.target,
+                storage,
+                snapshot.analysis,
+            )
+            for insight in insights:
+                insight.source_fingerprint = snapshot.source_fingerprint
+            if insights:
+                storage.save_daily_insights(day, cast(List[object], insights))
+            insight_rows = storage.get_daily_insights(day)
+
+            report_text = reporter.generate_daily(
+                snapshot.target,
+                snapshot.analysis,
+                use_ai=False,
+                project_breakdown=snapshot.task_breakdown,
+                inbox_items=snapshot.inbox_items[:10],
+                daily_insights=insight_rows,
+                visual_events=snapshot.visual_events,
+            )
+            report_path = config.reports_dir / "daily" / f"{day}.md"
+            if report_path.exists():
+                report_backup = report_path.with_name(
+                    f"{report_path.name}.bak-repair-{stamp}"
+                )
+                shutil.copy2(report_path, report_backup)
+            _atomic_write_text(report_path, report_text)
+            generate_html_dashboard(
+                config,
+                snapshot.target,
+                snapshot.analysis,
+                snapshot.slices,
+                snapshot.rules,
+            )
+            _upsert_repair_daily_event(
+                collector,
+                snapshot,
+                report_path,
+                _local_to_utc,
+            )
+            storage.set_scheduler_state(
+                f"daily_report_state:{day}",
+                json.dumps(
+                    {
+                        "status": "final",
+                        "source_fingerprint": snapshot.source_fingerprint,
+                        "generated_at": datetime.now().astimezone().isoformat(),
+                        "delivered": True,
+                        "repaired": True,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            click.echo(f"  applied {day}")
+
+    click.echo(f"Repair complete: {len(snapshots)} day(s).")
+
+
+def _upsert_repair_daily_event(collector, snapshot, report_path: Path, to_utc) -> None:
+    from aw_core.models import Event
+
+    day = snapshot.target
+    bucket_id = f"ai-coach_{collector.hostname}"
+    start = datetime.combine(day, datetime.min.time())
+    end = datetime.combine(day, datetime.max.time())
+    try:
+        buckets = collector.client.get_buckets()
+        if bucket_id not in buckets:
+            collector.client.create_bucket(
+                bucket_id,
+                type="ai-coach-analysis",
+                client="aw-watcher-ai-coach",
+                hostname=collector.hostname,
+            )
+        for existing in collector.client.get_events(
+            bucket_id, start=to_utc(start), end=to_utc(end)
+        ):
+            data = getattr(existing, "data", {}) or {}
+            if (
+                data.get("type") == "daily_report"
+                and data.get("report_date") == day.isoformat()
+                and getattr(existing, "id", None) is not None
+            ):
+                collector.client.delete_event(bucket_id, existing.id)
+        analysis = snapshot.analysis
+        collector.client.insert_event(
+            bucket_id,
+            Event(
+                timestamp=to_utc(start),
+                duration=timedelta(0),
+                data={
+                    "schema_version": analysis.analysis_version,
+                    "type": "daily_report",
+                    "report_date": day.isoformat(),
+                    "report_path": str(report_path),
+                    "report_status": "final",
+                    "source_fingerprint": snapshot.source_fingerprint,
+                    "total_hours": round(analysis.total_hours, 2),
+                    "effective_hours": round(analysis.effective_hours, 2),
+                    "deep_work_hours": round(analysis.deep_work_hours, 2),
+                    "focus_score": analysis.focus_score,
+                    "switch_count": analysis.switch_count,
+                    "task_switch_count": analysis.task_switch_count,
+                    "analysis_version": analysis.analysis_version,
+                    "task_coverage": round(analysis.task_coverage, 3),
+                    "focus_confidence": analysis.focus_confidence,
+                    "focus_switch_source": analysis.focus_switch_source,
+                },
+            ),
+        )
+    except Exception as error:
+        raise click.ClickException(
+            f"Failed to replace ActivityWatch report event for {day}: {error}"
+        ) from error
 
 
 @main.group()

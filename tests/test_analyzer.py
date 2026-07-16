@@ -160,8 +160,8 @@ class TestDeepWork:
         result = analyzer.analyze(slices, rules)
         assert result.deep_work_hours == 0.0
 
-    def test_short_afk_does_not_break_streak(self, analyzer):
-        """AFK <= 5 minutes does not interrupt deep work streak."""
+    def test_afk_breaks_streak(self, analyzer):
+        """An explicit AFK interval ends the active heartbeat chain."""
         slices = [
             _slice(9, 0, 10),                              # programming
             _slice(9, 10, 4, is_afk=True),                 # 4min AFK (short)
@@ -169,8 +169,7 @@ class TestDeepWork:
         ]
         rules = [_rule("programming"), _rule("programming"), _rule("programming")]
         result = analyzer.analyze(slices, rules)
-        # 10 + 10 = 20 min streak, short AFK didn't break it
-        assert result.deep_work_hours >= 20 / 60
+        assert result.deep_work_hours == 0.0
 
     def test_long_afk_breaks_streak(self, analyzer):
         """AFK > 5 minutes breaks deep work streak."""
@@ -253,6 +252,36 @@ class TestDeepWork:
 
 
 class TestSwitchCount:
+    def test_five_second_heartbeat_gap_is_continuous(self, analyzer):
+        first = _slice(9, 0, 1)
+        second = ActivitySlice(
+            start=first.end + timedelta(seconds=5),
+            end=first.end + timedelta(seconds=65),
+            duration=60,
+            is_afk=False,
+            primary_app="chrome",
+            primary_title="meeting",
+        )
+        result = analyzer.analyze(
+            [first, second], [_rule("programming"), _rule("meeting")]
+        )
+        assert result.switch_count == 1
+
+    def test_eleven_second_heartbeat_gap_breaks_chain(self, analyzer):
+        first = _slice(9, 0, 1)
+        second = ActivitySlice(
+            start=first.end + timedelta(seconds=11),
+            end=first.end + timedelta(seconds=71),
+            duration=60,
+            is_afk=False,
+            primary_app="chrome",
+            primary_title="meeting",
+        )
+        result = analyzer.analyze(
+            [first, second], [_rule("programming"), _rule("meeting")]
+        )
+        assert result.switch_count == 0
+
     def test_no_switches(self, analyzer):
         slices = [_slice(9, 0, 30), _slice(9, 30, 30)]
         rules = [_rule("programming"), _rule("programming")]
@@ -335,6 +364,20 @@ class TestSwitchCount:
 
 
 class TestFocusScore:
+    def test_focus_v2_uses_task_switches_at_sufficient_coverage(self, analyzer):
+        slices = [_slice(9, 0, 30), _slice(9, 30, 30, app="chrome")]
+        for item in slices:
+            item.task_id = "same:task"
+            item.task_label = "same task"
+        result = analyzer.analyze(
+            slices, [_rule("programming"), _rule("meeting")]
+        )
+        assert result.analysis_version == 2
+        assert result.task_coverage == pytest.approx(1.0)
+        assert result.focus_switch_source == "task"
+        assert result.focus_confidence == "high"
+        assert result.task_switch_count == 0
+        assert result.switch_count == 1
     def test_perfect_focus(self, analyzer):
         """Long deep work, no switches, no distractions → high score."""
         slices = [_slice(9, 0, 120)]

@@ -115,6 +115,10 @@ api_key = "${DEEPSEEK_API_KEY}"
 model = "deepseek-v4-flash"
 base_url = "https://api.deepseek.com/v1"
 
+[analysis]
+live_activity_freshness_seconds = 120
+heartbeat_gap_tolerance_seconds = 10
+
 [policy]
 quiet_hours_enabled = true
 quiet_hours_start = "22:00"
@@ -123,6 +127,8 @@ quiet_hours_end = "08:00"
 [report]
 instant_summary_interval_hours = 2
 background_ai_summary = false
+daily_report_time = "21:00"          # provisional report, delivered once
+daily_report_finalize_time = "09:00" # next-morning silent finalization
 morning_brief_time = "09:00"
 notification_budget_exempt_kinds = ["summary", "daily_report", "morning_brief"]
 hourly_backfill_hours = 168
@@ -188,6 +194,7 @@ classification instead of making external calls.
 | `aw-coach insights DATE [--rebuild --json]` | End-of-day background observations |
 | `aw-coach task list/timeline/explain/rebuild/confirm/set/clear/review` | Task timeline, replay, and calibration |
 | `aw-coach debug-day DATE` | Replay diagnostics for raw slices, rules, and task sessions |
+| `aw-coach repair-history --from DATE [--to DATE] [--apply]` | Dry-run/apply Focus v2 and task-ledger repair |
 | `aw-coach serve` | Unified visual timeline, evidence, corrections, action center, and reports |
 | `aw-coach cost` | LLM cost statistics |
 | `aw-coach health` | Daemon, delivery, and schedule health |

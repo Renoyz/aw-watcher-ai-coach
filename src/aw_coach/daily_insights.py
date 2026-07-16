@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-SOURCE_VERSION = 2
+SOURCE_VERSION = 3
 CHAT_ACTIVITY_TYPES = {"meeting", "social", "chatting"}
 RESEARCH_INTENTS = {"research", "ai_assisted", "browse", "unknown"}
 BUILD_INTENTS = {"implement", "test", "debug", "commit", "programming", "terminal"}
@@ -66,6 +66,7 @@ class DailyInsight:
     severity: float = 0.0
     confidence: float = 0.0
     source_version: int = SOURCE_VERSION
+    source_fingerprint: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -82,6 +83,7 @@ class DailyInsight:
             severity=float(row.get("severity") or 0.0),
             confidence=float(row.get("confidence") or 0.0),
             source_version=int(row.get("source_version") or SOURCE_VERSION),
+            source_fingerprint=str(row.get("source_fingerprint") or ""),
         )
 
 

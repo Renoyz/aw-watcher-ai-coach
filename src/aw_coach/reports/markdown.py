@@ -329,7 +329,7 @@ class ReportGenerator:
         ai_line = f"| AI 协作占比 | {ai_ratio} |\n" if ai_ratio else ""
         primary_switches = (
             analysis.task_switch_count
-            if analysis.task_switch_count
+            if analysis.focus_switch_source == "task"
             else analysis.switch_count
         )
         switch_line = f"| 任务切换 | {primary_switches} 次 |\n"
@@ -338,12 +338,19 @@ class ReportGenerator:
             if analysis.switch_count != analysis.task_switch_count
             else ""
         )
+        confidence_labels = {"high": "高", "medium": "中", "low": "低"}
+        confidence = confidence_labels.get(
+            analysis.focus_confidence, analysis.focus_confidence
+        )
         return f"""## 今日概览
 
 | 指标 | 数值 |
 |------|------|
 | 有效工作时长 | {analysis.effective_hours:.1f}h |
 | 专注得分 | {analysis.focus_score}/100 |
+| 专注口径 | Focus v{analysis.analysis_version} · {analysis.focus_switch_source} |
+| 任务覆盖率 | {analysis.task_coverage * 100:.0f}% |
+| 专注置信度 | {confidence} |
 {productivity_line}{ai_line}{switch_line}{activity_switch_line}"""
 
     def _project_breakdown_section(
@@ -451,6 +458,15 @@ class ReportGenerator:
         if not daily_results:
             return "# 周报\n\n暂无数据"
 
+        # Scores from different focus formulas are not comparable.  A weekly
+        # report therefore uses only the newest analysis version present.
+        newest_version = max(result.analysis_version for result in daily_results)
+        daily_results = [
+            result
+            for result in daily_results
+            if result.analysis_version == newest_version
+        ]
+
         total_effective = sum(a.effective_hours for a in daily_results)
         avg_focus = int(sum(a.focus_score for a in daily_results) / len(daily_results))
         avg_productivity = int(
@@ -480,6 +496,23 @@ class ReportGenerator:
             switch_count=total_switches,
             activity_breakdown=dict(merged_breakdown),
             hourly_scores=[],
+            analysis_version=newest_version,
+            task_coverage=(
+                sum(item.task_coverage for item in daily_results)
+                / len(daily_results)
+            ),
+            focus_confidence=(
+                "low"
+                if any(item.focus_confidence == "low" for item in daily_results)
+                else "medium"
+                if any(item.focus_confidence == "medium" for item in daily_results)
+                else "high"
+            ),
+            focus_switch_source=(
+                "task"
+                if all(item.focus_switch_source == "task" for item in daily_results)
+                else "activity"
+            ),
         )
 
         return f"""# 周报 - {week_start.isoformat()} 起

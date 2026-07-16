@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from aw_coach.task_models import TaskSession, stable_session_uid, task_local_date
 from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
 MESSAGE_STATUSES = frozenset({"unread", "read"})
@@ -27,17 +27,27 @@ INBOX_EXPIRY_DAYS = {
 
 
 class Storage:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, *, readonly: bool = False):
         if not isinstance(db_path, (str, PathLike)):
             raise TypeError(
                 f"db_path must be a filesystem path, got {type(db_path).__name__}"
             )
         db_path = Path(db_path)
+        self.db_path = db_path
+        self._closed = False
+        self._readonly = readonly
+        if readonly:
+            if not db_path.exists():
+                raise FileNotFoundError(f"Database does not exist: {db_path}")
+            uri = db_path.resolve().as_uri() + "?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            return
+
         db_path.parent.mkdir(parents=True, exist_ok=True)
         os.chmod(db_path.parent, 0o700)
         existed = db_path.exists() and db_path.stat().st_size > 0
-        self.db_path = db_path
-        self._closed = False
         self._conn = sqlite3.connect(str(db_path))
         os.chmod(db_path, 0o600)
         self._conn.row_factory = sqlite3.Row
@@ -314,6 +324,29 @@ class Storage:
             except Exception:
                 self._conn.rollback()
                 raise
+
+        if version < 17:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 17:
+                    self._add_column_if_missing(
+                        "daily_insights",
+                        "source_fingerprint",
+                        "TEXT NOT NULL DEFAULT ''",
+                    )
+                    self._conn.execute("PRAGMA user_version = 17")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         self._conn.commit()
 
     def _backup_before_migration(self, version: int) -> None:
@@ -343,6 +376,34 @@ class Storage:
             except Exception:
                 pass
         os.chmod(backup_path, 0o600)
+
+    def create_backup(self, label: str = "manual") -> Path:
+        """Create and verify an online SQLite backup, returning its path."""
+        safe_label = "".join(
+            char if char.isalnum() or char in {"-", "_"} else "-"
+            for char in label
+        ).strip("-") or "manual"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        backup_path = self.db_path.with_name(
+            f"{self.db_path.name}.bak-{safe_label}-{stamp}"
+        )
+        backup = sqlite3.connect(str(backup_path))
+        try:
+            self._conn.backup(backup)
+            backup.execute("PRAGMA journal_mode=DELETE")
+            backup.commit()
+            self._assert_database_integrity(backup, "manual backup")
+        except Exception:
+            backup.close()
+            backup_path.unlink(missing_ok=True)
+            raise
+        finally:
+            try:
+                backup.close()
+            except Exception:
+                pass
+        os.chmod(backup_path, 0o600)
+        return backup_path
 
     @staticmethod
     def _assert_database_integrity(connection: sqlite3.Connection, label: str) -> None:
@@ -2199,12 +2260,13 @@ class Storage:
         self._conn.executemany(
             "INSERT INTO daily_insights "
             "(date, kind, title, body, evidence_json, suggestion, severity, "
-            "confidence, source_version, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) "
+            "confidence, source_version, source_fingerprint, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) "
             "ON CONFLICT(date, kind, title) DO UPDATE SET "
             "body=excluded.body, evidence_json=excluded.evidence_json, "
             "suggestion=excluded.suggestion, severity=excluded.severity, "
             "confidence=excluded.confidence, source_version=excluded.source_version, "
+            "source_fingerprint=excluded.source_fingerprint, "
             "created_at=datetime('now')",
             [
                 (
@@ -2220,6 +2282,7 @@ class Storage:
                     self._insight_value(insight, "severity", 0.0),
                     self._insight_value(insight, "confidence", 0.0),
                     self._insight_value(insight, "source_version", 1),
+                    self._insight_value(insight, "source_fingerprint", ""),
                 )
                 for insight in insights
             ],
@@ -2235,7 +2298,7 @@ class Storage:
     def get_daily_insights(self, day: str) -> List[Dict]:
         rows = self._conn.execute(
             "SELECT date, kind, title, body, evidence_json, suggestion, severity, "
-            "confidence, source_version, created_at "
+            "confidence, source_version, source_fingerprint, created_at "
             "FROM daily_insights WHERE date = ? "
             "ORDER BY severity DESC, confidence DESC, id ASC",
             (day,),

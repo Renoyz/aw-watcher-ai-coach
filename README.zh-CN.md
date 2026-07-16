@@ -111,6 +111,10 @@ api_key = "${DEEPSEEK_API_KEY}"
 model = "deepseek-v4-flash"
 base_url = "https://api.deepseek.com/v1"
 
+[analysis]
+live_activity_freshness_seconds = 120
+heartbeat_gap_tolerance_seconds = 10
+
 [policy]
 quiet_hours_enabled = true
 quiet_hours_start = "22:00"
@@ -119,6 +123,8 @@ quiet_hours_end = "08:00"
 [report]
 instant_summary_interval_hours = 2
 background_ai_summary = false   # 灰度开启后台 LLM 叙事摘要
+daily_report_time = "21:00"          # 投递一次暂定日报
+daily_report_finalize_time = "09:00" # 次日上午静默封版
 morning_brief_time = "09:00"
 notification_budget_exempt_kinds = ["summary", "daily_report", "morning_brief"]
 hourly_backfill_hours = 168      # daemon 重启后最多回填最近 7 天完整小时
@@ -180,6 +186,7 @@ min_confidence = 0.55
 | `aw-coach insights DATE [--rebuild --json]` | 日终后台额外观察 |
 | `aw-coach task list/timeline/explain/rebuild/confirm/set/clear/review` | 任务时间轴、回放与校准 |
 | `aw-coach debug-day DATE` | 原始切片、规则和任务会话的回放诊断 |
+| `aw-coach repair-history --from DATE [--to DATE] [--apply]` | 预览/执行 Focus v2 与任务账本历史修复 |
 | `aw-coach serve` | 统一视觉工作台、视觉证据、纠错、行动中心与日报入口 |
 | `aw-coach cost` | LLM 成本统计 |
 | `aw-coach health` | daemon、推送与调度健康概览 |

@@ -1,8 +1,9 @@
 """Tests for CLI entry point."""
 
+import json
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -43,6 +44,101 @@ def test_no_subcommand_shows_help():
     assert "report" in result.output
     assert "doctor" in result.output
     assert "rule-test" in result.output
+
+
+def _repair_snapshot(day: date):
+    analysis = AnalysisResult(
+        total_hours=1.0,
+        effective_hours=1.0,
+        deep_work_hours=0.5,
+        focus_score=70,
+        switch_count=2,
+        task_switch_count=1,
+        activity_breakdown={"programming": 1.0},
+        hourly_scores=[],
+    )
+    session = TaskSession(
+        task_id="task:one",
+        label="one",
+        project="project",
+        intent="programming",
+        started_at=datetime.combine(day, datetime.min.time()) + timedelta(hours=9),
+        ended_at=datetime.combine(day, datetime.min.time()) + timedelta(hours=10),
+        accumulated_sec=3600,
+        outcome="progressed",
+    )
+    return SimpleNamespace(
+        target=day,
+        slices=[SimpleNamespace()],
+        rules=[],
+        analysis=analysis,
+        task_sessions=[session],
+        task_breakdown={"one": 1.0},
+        visual_events=[],
+        inbox_items=[],
+        source_fingerprint="fingerprint-1",
+    )
+
+
+def test_repair_history_defaults_to_dry_run_without_replacing_sessions(tmp_path):
+    day = date(2020, 1, 2)
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        tasks=TasksConfig(enabled=True),
+        vision=SimpleNamespace(min_confidence=0.55),
+    )
+    with Storage(cfg.db_path):
+        pass
+    before_mtime = cfg.db_path.stat().st_mtime_ns
+    with patch("aw_coach.cli.load_config", return_value=cfg), patch.object(
+        DataCollector, "__init__", lambda self, **_kwargs: None
+    ), patch(
+        "aw_coach.day_snapshot.build_day_snapshot",
+        return_value=_repair_snapshot(day),
+    ):
+        result = CliRunner().invoke(
+            main, ["repair-history", "--from", day.isoformat()]
+        )
+
+    assert result.exit_code == 0
+    assert "Dry run complete" in result.output
+    with Storage(cfg.db_path) as storage:
+        assert storage.get_task_sessions_for_day(day.isoformat()) == []
+    assert cfg.db_path.stat().st_mtime_ns == before_mtime
+    assert not list(tmp_path.glob("coach.db.bak-repair-history-*"))
+
+
+def test_repair_history_apply_creates_backup_and_replaces_ledger(tmp_path):
+    day = date(2020, 1, 2)
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        tasks=TasksConfig(enabled=True),
+        vision=SimpleNamespace(min_confidence=0.55),
+    )
+    with patch("aw_coach.cli.load_config", return_value=cfg), patch.object(
+        DataCollector, "__init__", lambda self, **_kwargs: None
+    ), patch(
+        "aw_coach.day_snapshot.build_day_snapshot",
+        return_value=_repair_snapshot(day),
+    ), patch("aw_coach.cli.generate_html_dashboard", create=True), patch(
+        "aw_coach.cli._upsert_repair_daily_event"
+    ):
+        result = CliRunner().invoke(
+            main,
+            ["repair-history", "--from", day.isoformat(), "--apply"],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert list(tmp_path.glob("coach.db.bak-repair-history-*"))
+    with Storage(cfg.db_path) as storage:
+        rows = storage.get_task_sessions_for_day(day.isoformat())
+        assert [row["task_id"] for row in rows] == ["task:one"]
+        state = json.loads(
+            storage.get_scheduler_state(f"daily_report_state:{day.isoformat()}")
+        )
+        assert state["status"] == "final"
 
 
 def test_dedupe_hourly_analysis_events_prefers_full_hour():

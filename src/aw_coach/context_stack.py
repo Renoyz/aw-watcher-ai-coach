@@ -198,6 +198,15 @@ class ContextStack:
         # Case C: in-between — keep observing
         return
 
+    def pause(self) -> None:
+        """End live accumulation so an idle gap cannot be charged on resume."""
+        primary = self.primary
+        if primary is not None:
+            primary.is_active = False
+        self._last_update_at = None
+        self._left_primary_at = None
+        self._interrupt_mode = None
+
     # ------------------------------------------------------------------ #
     # Helpers
     # ------------------------------------------------------------------ #

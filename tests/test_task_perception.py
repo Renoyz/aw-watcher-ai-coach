@@ -224,6 +224,38 @@ class TestTaskFusion:
 
 
 class TestTaskTracker:
+    def test_duplicate_observation_end_does_not_accumulate(self):
+        from aw_coach.task_models import WorkTask
+
+        tracker = TaskSessionTracker()
+        observed_end = datetime(2026, 6, 11, 10, 0)
+        task = WorkTask("aw-coach:main.py", "main.py", "aw-coach", "implement", 0.7)
+        session = tracker.update(
+            task,
+            _state(),
+            observed_end,
+            observation_duration_sec=30,
+        )
+        tracker.update(task, _state(), observed_end, observation_duration_sec=30)
+        assert session.accumulated_sec == 30
+
+    def test_pause_prevents_offline_gap_from_accumulating(self):
+        from aw_coach.task_models import WorkTask
+
+        tracker = TaskSessionTracker()
+        start = datetime(2026, 6, 11, 10, 0)
+        task = WorkTask("aw-coach:main.py", "main.py", "aw-coach", "implement", 0.7)
+        tracker.update(task, _state(), start, observation_duration_sec=30)
+        tracker.pause(start)
+        resumed = tracker.update(
+            task,
+            _state(),
+            start + timedelta(hours=1),
+            observation_duration_sec=20,
+        )
+        assert sum(s.accumulated_sec for s in tracker.completed_sessions) == 30
+        assert resumed.accumulated_sec == 20
+
     def test_tracks_session_duration(self):
         tracker = TaskSessionTracker()
         now = datetime(2026, 6, 11, 10, 0)

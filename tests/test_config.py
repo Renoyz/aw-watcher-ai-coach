@@ -19,6 +19,9 @@ def test_default_config_no_file():
     assert config.cost.monthly_budget_usd == 2.86
     assert config.analysis.deep_work_threshold_minutes == 15
     assert config.report.daily_report_time == "21:00"
+    assert config.report.daily_report_finalize_time == "09:00"
+    assert config.analysis.live_activity_freshness_seconds == 120
+    assert config.analysis.heartbeat_gap_tolerance_seconds == 10
     assert config.report.delivery.instant_summary == "notify"
     assert config.report.delivery.daily_report == "notify"
     assert config.report.delivery.medium_signal == "inbox"

@@ -270,7 +270,7 @@ class TestStorageInit:
 
         migrated = Storage(db_path)
 
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 16
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 17
         backups = list(tmp_path.glob("legacy-v11.db.bak-v11-*"))
         assert len(backups) == 1
         assert backups[0].stat().st_mode & 0o777 == 0o600
@@ -301,7 +301,7 @@ class TestStorageInit:
     def test_rejects_unknown_newer_schema_without_backup(self, tmp_path):
         db_path = tmp_path / "future.db"
         with closing(sqlite3.connect(db_path)) as conn:
-            conn.execute("PRAGMA user_version = 17")
+            conn.execute("PRAGMA user_version = 18")
 
         with pytest.raises(RuntimeError, match="newer than supported"):
             Storage(db_path)
@@ -317,7 +317,7 @@ class TestStorageInit:
 
         storage = Storage(db_path)
 
-        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 16
+        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 17
         backups = list(tmp_path.glob("version-zero.db.bak-v0-*"))
         assert len(backups) == 1
         with closing(sqlite3.connect(backups[0])) as backup:
@@ -593,7 +593,7 @@ def test_v14_adds_message_feed_and_inbox_semantic_columns(tmp_path):
 
     migrated = Storage(db_path)
 
-    assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 16
+    assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 17
     assert migrated._table_exists("message_feed")
     item = migrated.get_inbox_item(item_id)
     assert item["occurrence_count"] == 1
@@ -616,7 +616,7 @@ def test_v16_adds_visual_request_diagnostics(tmp_path):
     storage.close()
 
     with Storage(db_path) as migrated:
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 16
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 17
         columns = migrated._table_columns("screenshot_events")
 
     assert {
@@ -1137,6 +1137,20 @@ class TestDailyInsightsStorage:
         assert len(rows) == 1
         assert rows[0]["kind"] == "fragmented_main_task"
         assert rows[0]["evidence"] == [{"segments": 4}]
+        assert rows[0]["source_fingerprint"] == ""
+
+    def test_daily_insight_source_fingerprint_round_trips(self, storage):
+        insight = DailyInsight(
+            "2026-06-23",
+            "x",
+            "title",
+            "body",
+            source_fingerprint="snapshot-1",
+        )
+        storage.save_daily_insights("2026-06-23", [insight])
+        assert storage.get_daily_insights("2026-06-23")[0][
+            "source_fingerprint"
+        ] == "snapshot-1"
 
     def test_daily_insight_corrupt_evidence_falls_back_to_empty(self, storage):
         storage._conn.execute(

@@ -55,9 +55,15 @@ class TaskSessionTracker:
         *,
         evidence: Optional[List[TaskEvidence]] = None,
         source: Optional[Dict[str, Any]] = None,
+        observation_duration_sec: Optional[float] = None,
     ) -> TaskSession:
-        elapsed = 60.0
-        raw_elapsed = 60.0
+        initial_elapsed = (
+            60.0
+            if observation_duration_sec is None
+            else max(0.0, min(float(observation_duration_sec), 300.0))
+        )
+        elapsed = initial_elapsed
+        raw_elapsed = initial_elapsed
         if self._last_update is not None:
             raw_elapsed = _elapsed_seconds(now, self._last_update)
             elapsed = max(0.0, min(raw_elapsed, 300.0))
@@ -131,6 +137,21 @@ class TaskSessionTracker:
             self._current.blockers.append(state.risk_level)
         self._current.confidence = max(self._current.confidence, task.confidence)
         return self._current
+
+    def pause(self, observed_at: Optional[datetime] = None) -> None:
+        """End the active session without charging time after the last observation."""
+        if self._current is not None:
+            end = (
+                observed_at
+                or self._current.last_observed_at
+                or self._last_update
+                or self._current.started_at
+            )
+            last_observed = self._current.last_observed_at or self._current.started_at
+            if _elapsed_seconds(end, last_observed) < 0:
+                end = last_observed
+            self._finalize_current(end)
+        self._last_update = None
 
     @staticmethod
     def _new_session(

@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from aw_coach.collector import ActivitySlice
 from aw_coach.config import Config, ScreenshotConfig
 from aw_coach.scheduler import CoachScheduler
 from aw_coach.screenshot import ScreenshotAnalysisResult, VisionActivityResult
@@ -253,3 +254,100 @@ def test_daily_report_visual_events_distinguish_disabled_and_empty():
 
     scheduler.config = Config(screenshot=ScreenshotConfig(enabled=True))
     assert scheduler._load_visual_events_for_report(date(2026, 7, 5)) == []
+
+
+def _live_slice(start: datetime, duration: int = 60, *, afk: bool = False):
+    return ActivitySlice(
+        start=start,
+        end=start + timedelta(seconds=duration),
+        duration=duration,
+        is_afk=afk,
+        primary_app="Code",
+        primary_title="main.py",
+    )
+
+
+def test_current_activity_rejects_stale_foreground_data():
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler.config = Config()
+    now = datetime(2026, 7, 5, 10, 10)
+
+    slices, status = scheduler._derive_current_activity(
+        [_live_slice(datetime(2026, 7, 5, 10, 0))], now
+    )
+
+    assert slices == []
+    assert status["active"] is False
+    assert status["reason"] == "stale"
+
+
+def test_current_activity_afk_breaks_live_chain():
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler.config = Config()
+    active = _live_slice(datetime(2026, 7, 5, 10, 0))
+    afk = _live_slice(datetime(2026, 7, 5, 10, 1), afk=True)
+
+    slices, status = scheduler._derive_current_activity(
+        [active, afk], datetime(2026, 7, 5, 10, 2)
+    )
+
+    assert slices == []
+    assert status["reason"] == "afk"
+
+
+def test_daily_finalizer_silently_regenerates_unchanged_snapshot_as_final():
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler.config = Config()
+    scheduler._collector = Mock()
+    scheduler._storage = Mock()
+    scheduler._get_daily_report_generation = Mock(
+        return_value={
+            "status": "provisional",
+            "source_fingerprint": "same",
+            "delivered": True,
+        }
+    )
+    scheduler._set_daily_report_generation = Mock()
+    scheduler._generate_daily_report = Mock(return_value=True)
+    snapshot = SimpleNamespace(slices=[object()], source_fingerprint="same")
+
+    with patch("aw_coach.day_snapshot.build_day_snapshot", return_value=snapshot):
+        assert scheduler._finalize_previous_daily_report(
+            datetime(2026, 7, 6, 9, 0)
+        )
+
+    scheduler._generate_daily_report.assert_called_once_with(
+        date(2026, 7, 5),
+        deliver=False,
+        final=True,
+        snapshot=snapshot,
+    )
+    scheduler._set_daily_report_generation.assert_called_once_with(
+        date(2026, 7, 5),
+        status="finalizing",
+        source_fingerprint="same",
+        delivered=True,
+    )
+
+
+def test_daily_finalizer_delivers_when_provisional_is_missing():
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler.config = Config()
+    scheduler._collector = Mock()
+    scheduler._storage = Mock()
+    scheduler._get_daily_report_generation = Mock(return_value={})
+    scheduler._set_daily_report_generation = Mock()
+    scheduler._generate_daily_report = Mock(return_value=True)
+    snapshot = SimpleNamespace(slices=[object()], source_fingerprint="new")
+
+    with patch("aw_coach.day_snapshot.build_day_snapshot", return_value=snapshot):
+        assert scheduler._finalize_previous_daily_report(
+            datetime(2026, 7, 6, 9, 0)
+        )
+
+    scheduler._generate_daily_report.assert_called_once_with(
+        date(2026, 7, 5),
+        deliver=True,
+        final=True,
+        snapshot=snapshot,
+    )

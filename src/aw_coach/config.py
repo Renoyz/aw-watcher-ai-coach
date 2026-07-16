@@ -37,6 +37,8 @@ DEFAULT_DATA_DIR = Path("~/.local/share/activitywatch/aw-watcher-ai-coach").expa
 
 class AnalysisConfig(BaseModel):
     deep_work_threshold_minutes: int = 15
+    live_activity_freshness_seconds: int = 120
+    heartbeat_gap_tolerance_seconds: int = 10
     distraction_apps: List[str] = [
         "youtube", "bilibili", "twitter", "reddit", "tiktok"
     ]
@@ -51,6 +53,20 @@ class AnalysisConfig(BaseModel):
     def validate_positive_threshold(cls, v: int) -> int:
         if v <= 0:
             raise ValueError("deep_work_threshold_minutes must be greater than 0")
+        return v
+
+    @field_validator("live_activity_freshness_seconds")
+    @classmethod
+    def validate_live_activity_freshness(cls, v: int) -> int:
+        if v < 30 or v > 600:
+            raise ValueError("live_activity_freshness_seconds must be between 30 and 600")
+        return v
+
+    @field_validator("heartbeat_gap_tolerance_seconds")
+    @classmethod
+    def validate_heartbeat_gap_tolerance(cls, v: int) -> int:
+        if v < 0 or v > 60:
+            raise ValueError("heartbeat_gap_tolerance_seconds must be between 0 and 60")
         return v
 
     @field_validator("work_hours_start", "work_hours_end")
@@ -121,6 +137,7 @@ class DeliveryConfig(BaseModel):
 
 class ReportConfig(BaseModel):
     daily_report_time: str = "21:00"
+    daily_report_finalize_time: str = "09:00"
     morning_brief_time: str = "09:00"
     instant_summary_interval_hours: int = 2
     notification_method: str = "both"
@@ -138,7 +155,9 @@ class ReportConfig(BaseModel):
     always_notify_signals: List[str] = ["stuck", "search_loop", "death_loop"]
     delivery: DeliveryConfig = DeliveryConfig()
 
-    @field_validator("daily_report_time", "morning_brief_time")
+    @field_validator(
+        "daily_report_time", "daily_report_finalize_time", "morning_brief_time"
+    )
     @classmethod
     def validate_report_time(cls, v: str) -> str:
         return _validate_time(v)

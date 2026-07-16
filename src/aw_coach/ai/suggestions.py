@@ -140,6 +140,8 @@ def _build_prompt(
 - 总工作时长: {analysis.total_hours:.1f}h
 - 有效工作时长: {analysis.effective_hours:.1f}h
 - 专注得分: {analysis.focus_score}/100
+- 专注分析: Focus v{analysis.analysis_version}
+- 专注置信度: {analysis.focus_confidence}，任务覆盖率 {analysis.task_coverage * 100:.0f}%
 - 生产力得分: {analysis.productivity_score}/100 (加权计算，1.0=高效编程，-0.5=娱乐)
 - 任务切换次数: {analysis.switch_count}{death_loops_text}
 - 活动分布: {breakdown_text or '无数据'}
@@ -151,8 +153,9 @@ def _build_prompt(
 3. 如有切换循环，指出具体是哪两个应用反复切换并给出减少循环的建议
 4. 建议要具体、可执行，避免空泛口号
 5. 如果数据表现优秀，给予正面鼓励
-6. 用中文回答，每条建议 30-60 字
-7. 直接返回 JSON 数组格式: ["建议1", "建议2", ...]"""
+6. 专注置信度为 low 时，不得推断疲劳、能力或心理状态
+7. 用中文回答，每条建议 30-60 字
+8. 直接返回 JSON 数组格式: ["建议1", "建议2", ...]"""
 
 
 def _json_candidates(text: str) -> List[str]:
