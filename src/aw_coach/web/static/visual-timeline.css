@@ -151,3 +151,8 @@ main { min-width: 0; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; }
 }
+
+/* raw -> stage cross link */
+.raw-row { grid-template-columns: 92px minmax(180px, 1fr) 100px 64px auto; }
+.raw-jump { padding: 3px 8px; color: var(--brand); background: var(--brand-soft); border: 0; border-radius: 6px; font-size: 10px; cursor: pointer; }
+.raw-jump:hover { color: #fff; background: var(--brand); }

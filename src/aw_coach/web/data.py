@@ -357,8 +357,30 @@ class DashboardDataService:
             annotations=annotations,
             min_confidence=min_confidence,
         )
+        stage_spans = []
+        for stage in stages:
+            ref_starts = []
+            ref_ends = []
+            for ref in stage.get("_source_refs", []):
+                if ref.get("kind") != "window":
+                    continue
+                try:
+                    ref_ts = datetime.fromisoformat(str(ref.get("timestamp") or ""))
+                except ValueError:
+                    continue
+                ref_starts.append(ref_ts)
+                ref_ends.append(
+                    ref_ts + timedelta(seconds=float(ref.get("duration_sec") or 0))
+                )
+            if ref_starts:
+                stage_spans.append((min(ref_starts), max(ref_ends), stage["id"]))
         raw_rows = [
-            self._raw_row(index, item, rules[index])
+            self._raw_row(
+                index,
+                item,
+                rules[index],
+                stage_id=self._stage_id_for_slice(item, stage_spans),
+            )
             for index, item in enumerate(slices)
             if not item.is_afk
         ]
@@ -470,7 +492,19 @@ class DashboardDataService:
         ][:20]
 
     @staticmethod
-    def _raw_row(index: int, item: Any, rule: Any) -> Dict[str, Any]:
+    def _stage_id_for_slice(item: Any, stage_spans: List[Any]) -> Optional[str]:
+        """Return the id of the stage whose time span overlaps this slice."""
+        for start, end, stage_id in stage_spans:
+            if not isinstance(start, datetime) or not isinstance(end, datetime):
+                continue
+            if item.start < end and item.end > start:
+                return str(stage_id)
+        return None
+
+    @staticmethod
+    def _raw_row(
+        index: int, item: Any, rule: Any, *, stage_id: Optional[str] = None
+    ) -> Dict[str, Any]:
         raw_id = hashlib.sha256(
             f"{item.start.isoformat()}\x1f{item.primary_app}\x1f{item.primary_title}".encode(
                 "utf-8"
@@ -487,6 +521,7 @@ class DashboardDataService:
             "activity_type": str(rule.activity_type or "unknown"),
             "activity_label": ACTIVITY_LABELS.get(rule.activity_type, "其他"),
             "confidence": round(float(rule.confidence or 0.0), 2),
+            "stage_id": stage_id,
         }
 
     def _vision_status(

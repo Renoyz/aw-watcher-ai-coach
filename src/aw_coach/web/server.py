@@ -14,6 +14,7 @@ from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -22,6 +23,7 @@ from aw_coach.ai.summary import generate_ai_summary
 from aw_coach.analyzer import PatternAnalyzer
 from aw_coach.collector import DataCollector
 from aw_coach.correction import VALID_ACTIVITY_TYPES
+from aw_coach.private_permissions import ensure_private_path
 from aw_coach.rules.engine import RuleEngine
 from aw_coach.storage import Storage
 from aw_coach.time_utils import format_local_timestamp, parse_stored_timestamp
@@ -70,11 +72,14 @@ class InteractiveReportServer:
         self._timeline_by_id: Dict[str, Dict[str, Any]] = {}
         self._bootstrap_token = secrets.token_urlsafe(32)
         self._session_token = secrets.token_urlsafe(32)
-        self._bootstrap_consumed = False
         self._bootstrap_lock = threading.Lock()
         self._script_nonce = secrets.token_urlsafe(24)
         self._refresh_lock = threading.RLock()
         self.dashboard_data = DashboardDataService(config)
+        discovery_dir = Path(
+            getattr(config, "data_dir", None) or config.reports_dir
+        )
+        self.bootstrap_path = discovery_dir / ".serve-url"
 
     @property
     def url(self) -> str:
@@ -85,21 +90,31 @@ class InteractiveReportServer:
         return f"{self.url}?{urlencode({'token': self._bootstrap_token})}"
 
     def _consume_bootstrap_token(self, supplied: str) -> bool:
-        """Atomically exchange the one-time bootstrap token."""
+        """Atomically exchange the one-time bootstrap token.
+
+        A successful exchange immediately rotates the token, so the
+        discovery file always holds exactly one usable one-time URL.
+        """
         with self._bootstrap_lock:
-            if self._bootstrap_consumed:
-                return False
             if not hmac.compare_digest(supplied, self._bootstrap_token):
                 return False
-            self._bootstrap_consumed = True
+            self._bootstrap_token = secrets.token_urlsafe(32)
+            self._write_bootstrap_file()
             return True
+
+    def _write_bootstrap_file(self) -> None:
+        try:
+            self.bootstrap_path.parent.mkdir(parents=True, exist_ok=True)
+            self.bootstrap_path.write_text(self.bootstrap_url + "\n", encoding="utf-8")
+            ensure_private_path(self.bootstrap_path)
+        except OSError:
+            logger.warning("Could not write dashboard discovery file", exc_info=True)
 
     def _rotate_auth_tokens(self) -> None:
         """Start a fresh auth session when this server object is restarted."""
         with self._bootstrap_lock:
             self._bootstrap_token = secrets.token_urlsafe(32)
             self._session_token = secrets.token_urlsafe(32)
-            self._bootstrap_consumed = False
             self._script_nonce = secrets.token_urlsafe(24)
 
     def refresh(self) -> None:
@@ -589,6 +604,7 @@ class InteractiveReportServer:
             name="aw-coach-interactive-web",
         )
         self._thread.start()
+        self._write_bootstrap_file()
 
     def add_correction(self, slice_id: str, corrected_type: str) -> dict:
         if corrected_type not in VALID_ACTIVITY_TYPES:
@@ -846,3 +862,4 @@ class InteractiveReportServer:
                 thread.join(timeout=5)
             self._thread = None
             self._rotate_auth_tokens()
+            self.bootstrap_path.unlink(missing_ok=True)

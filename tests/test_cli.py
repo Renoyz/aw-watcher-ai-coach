@@ -1071,3 +1071,21 @@ def test_correct_time_records_real_activity_range(tmp_path):
         assert rows[0]["app"] == "Code"
         assert rows[0]["original_type"] == "programming"
         assert rows[0]["corrected_type"] == "admin"
+
+
+def test_url_prints_discovery_entry(tmp_path):
+    discovery = tmp_path / ".serve-url"
+    discovery.write_text("http://127.0.0.1:5601/?token=abc123\n", encoding="utf-8")
+    cfg = SimpleNamespace(data_dir=tmp_path)
+    with patch("aw_coach.cli.load_config", return_value=cfg):
+        result = CliRunner().invoke(main, ["url"])
+    assert result.exit_code == 0
+    assert "http://127.0.0.1:5601/?token=abc123" in result.output
+
+
+def test_url_without_running_server_errors(tmp_path):
+    cfg = SimpleNamespace(data_dir=tmp_path)
+    with patch("aw_coach.cli.load_config", return_value=cfg):
+        result = CliRunner().invoke(main, ["url"])
+    assert result.exit_code != 0
+    assert "serve" in result.output

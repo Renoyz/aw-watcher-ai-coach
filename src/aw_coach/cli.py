@@ -2286,6 +2286,7 @@ def serve(port: int, open_browser: bool, date: str) -> None:
     click.echo(f"旧版回退: {server.url}legacy.html（需使用同一浏览器会话）")
     click.echo("纠错接口仅接受已认证页面发起的同源请求。")
     click.echo("提示: 工作阶段、视觉证据、纠错、行动中心和日报均在此入口中。")
+    click.echo("找回入口: aw-coach url（令牌已消费或更换浏览器时使用）")
     click.echo("停止服务: Ctrl+C")
     if open_browser:
         webbrowser.open(server.bootstrap_url)
@@ -2295,6 +2296,24 @@ def serve(port: int, open_browser: bool, date: str) -> None:
     except KeyboardInterrupt:
         server.stop()
         click.echo("\nAI Coach Web stopped.")
+
+
+@main.command()
+def url() -> None:
+    """Print the current dashboard entry URL.
+
+    The bootstrap token is single-use; the file always holds the freshest
+    one while serve is running.
+    """
+    config = load_config()
+    discovery = Path(config.data_dir) / ".serve-url"
+    try:
+        entry = discovery.read_text(encoding="utf-8").strip()
+    except OSError:
+        entry = ""
+    if not entry:
+        raise click.ClickException("serve 未在运行，请先执行 aw-coach serve。")
+    click.echo(entry)
 
 
 @main.command()

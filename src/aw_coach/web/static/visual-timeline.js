@@ -21,7 +21,9 @@ const state = {
   rawQuery: "",
   undoAction: null,
   toastTimer: null,
-  lastFocus: new Map()
+  lastFocus: new Map(),
+  pendingRefresh: false,
+  refreshing: false
 };
 
 function node(tag, className, text) {
@@ -247,7 +249,50 @@ function renderStages() {
   list.replaceChildren();
   const stages = visibleStages();
   $("#stage-empty").hidden = stages.length !== 0;
+  if (!stages.length) renderEmptyHint();
   stages.forEach(stage => list.append(buildStage(stage)));
+}
+
+function renderEmptyHint() {
+  const strong = $("#stage-empty strong");
+  const para = $("#stage-empty p");
+  const reset = $("#empty-reset");
+  const hasFilters = state.activity !== "all" || state.keyOnly || state.reviewOnly;
+  const status = (state.day && state.day.status) || {};
+  const total = state.day && Array.isArray(state.day.stages) ? state.day.stages.length : 0;
+  if (total === 0 && !hasFilters && status.state === "collecting") {
+    const cadence = Number(status.visual && status.visual.interval_minutes) || 10;
+    strong.textContent = "视觉采样进行中";
+    para.textContent = `每 ${cadence} 分钟采集一帧，首个工作阶段将在采样积累后自动生成，无需手动操作。`;
+    reset.hidden = true;
+    return;
+  }
+  if (total === 0 && !hasFilters && status.state === "disabled") {
+    strong.textContent = "视觉分析未开启";
+    para.textContent = "当前仅展示窗口活动记录；开启截图与视觉分析后可生成融合工作阶段。";
+    reset.hidden = true;
+    return;
+  }
+  strong.textContent = "没有符合条件的工作阶段";
+  para.textContent = "调整筛选条件，或查看原始记录。";
+  reset.hidden = false;
+}
+
+async function checkForUpdates() {
+  if (!state.day || state.refreshing) return;
+  if (topLayer()) { state.pendingRefresh = true; return; }
+  state.refreshing = true;
+  try {
+    const payload = await api(`/api/v2/day?date=${encodeURIComponent(state.date)}`);
+    if (payload.generated_at && payload.generated_at !== state.day.generated_at) {
+      state.day = payload;
+      renderDay(payload);
+      showToast("数据已更新");
+      if (!$("#raw-panel").hidden) loadRaw(true);
+    }
+  } catch (_error) {
+    // 后台刷新静默失败，下一个周期自动重试
+  } finally { state.refreshing = false; }
 }
 
 function buildStage(stage) {
@@ -482,6 +527,13 @@ function buildRawRow(item) {
   const row = node("div", "raw-row"); row.setAttribute("role", "row");
   const copy = node("span"); copy.append(node("strong", "", item.app), node("small", "", item.title || "无标题"));
   row.append(node("time", "", item.start), copy, node("span", "", item.activity_label), node("span", "", formatDuration(item.duration_sec)));
+  if (item.stage_id) {
+    const jump = node("button", "raw-jump", "定位阶段");
+    jump.type = "button";
+    jump.dataset.stageId = item.stage_id;
+    jump.title = "在视觉回顾中查看所属工作阶段";
+    row.append(jump);
+  }
   return row;
 }
 
@@ -542,6 +594,7 @@ function closeLayer(element, restore = true) {
   element.classList.remove("open"); element.setAttribute("aria-hidden", "true");
   if (!$(".detail-drawer.open, .modal.open")) { $("#overlay").hidden = true; document.body.classList.remove("modal-open"); }
   if (restore) state.lastFocus.get(element)?.focus();
+  if (!topLayer() && state.pendingRefresh) { state.pendingRefresh = false; checkForUpdates(); }
 }
 
 function topLayer() { return $("#correction-modal.open") || $("#feed-modal.open") || $("#detail-drawer.open") || $("#filter-rail.open"); }
@@ -579,6 +632,15 @@ $("#review-only").addEventListener("change", event => { state.reviewOnly = event
 $("#reset-filters").addEventListener("click", resetFilters); $("#empty-reset").addEventListener("click", resetFilters);
 $("#visual-tab").addEventListener("click", () => switchView("visual")); $("#raw-tab").addEventListener("click", () => switchView("raw"));
 $("#load-more").addEventListener("click", () => loadRaw(false));
+$("#raw-table").addEventListener("click", event => {
+  const button = event.target.closest("button[data-stage-id]");
+  if (!button) return;
+  switchView("visual");
+  openStage(button.dataset.stageId, false);
+  $(`.stage-row[data-stage-id="${CSS.escape(button.dataset.stageId)}"]`)?.scrollIntoView({behavior: "smooth", block: "center"});
+});
+window.setInterval(() => { if (!document.hidden) checkForUpdates(); }, 60000);
+document.addEventListener("visibilitychange", () => { if (!document.hidden) checkForUpdates(); });
 let searchTimer; $("#raw-search").addEventListener("input", event => { window.clearTimeout(searchTimer); searchTimer = window.setTimeout(() => { state.rawQuery = event.target.value; loadRaw(true); }, 250); });
 $("#previous-day").addEventListener("click", () => shiftDate(-1)); $("#next-day").addEventListener("click", () => shiftDate(1));
 $("#date-button").addEventListener("click", () => { try { $("#date-picker").showPicker(); } catch (_error) { $("#date-picker").click(); } });

@@ -129,6 +129,48 @@ def test_interactive_server_uses_visual_timeline_home_and_keeps_legacy(tmp_path)
     assert "<script>alert(1)</script>" not in report
 
 
+def test_interactive_server_rotates_discovery_file(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path,
+        data_dir=tmp_path,
+        analysis=AnalysisConfig(),
+        screenshot=SimpleNamespace(enabled=False),
+        vision=SimpleNamespace(enabled=False, min_confidence=0.55),
+    )
+    discovery = tmp_path / ".serve-url"
+    with patch.object(DataCollector, "__init__", lambda self, **kw: None), \
+         patch.object(DataCollector, "fetch_range", return_value=[_slice()]):
+        server = InteractiveReportServer(cfg, date(2026, 5, 30), port=0)
+        server.start()
+        try:
+            first_url = server.bootstrap_url
+            assert discovery.read_text(encoding="utf-8").strip() == first_url
+
+            # Consuming the token rotates it and refreshes the discovery file.
+            opener = request.build_opener(request.HTTPCookieProcessor(CookieJar()))
+            with opener.open(first_url, timeout=5) as response:
+                assert response.status == 200
+            rotated_url = server.bootstrap_url
+            assert rotated_url != first_url
+            assert discovery.read_text(encoding="utf-8").strip() == rotated_url
+
+            # The spent URL no longer authenticates.
+            with pytest.raises(error.HTTPError) as denied:
+                request.build_opener(
+                    request.HTTPCookieProcessor(CookieJar())
+                ).open(first_url, timeout=5)
+            assert denied.value.code == 401
+
+            # The rotated URL works for a new browser session.
+            new_opener = request.build_opener(request.HTTPCookieProcessor(CookieJar()))
+            with new_opener.open(rotated_url, timeout=5) as response:
+                assert response.status == 200
+        finally:
+            server.stop()
+        assert not discovery.exists()
+
+
 def test_dashboard_templates_are_package_data():
     template_dir = resources.files("aw_coach").joinpath("web", "templates")
 

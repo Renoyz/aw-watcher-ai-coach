@@ -171,6 +171,20 @@ def test_dashboard_data_exposes_overview_stage_evidence_and_pagination(tmp_path)
     assert second_page["next_cursor"] is None
 
 
+def test_dashboard_data_raw_rows_link_to_stages(tmp_path):
+    service = _service(tmp_path)
+
+    day = service.get_day("2026-07-15")
+    stage_ids = {stage["id"] for stage in day["stages"]}
+    rows = service.get_raw_events("2026-07-15", limit=10)["items"]
+
+    assert len(rows) == 2
+    assert rows[0]["app"] == "Code"
+    assert rows[0]["stage_id"] in stage_ids
+    assert rows[1]["app"] == "Chrome"
+    assert rows[1]["stage_id"] in stage_ids
+
+
 def test_dashboard_data_key_correction_and_undo_round_trip(tmp_path):
     service = _service(tmp_path)
     stage = service.get_day("2026-07-15")["stages"][1]
