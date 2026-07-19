@@ -161,9 +161,9 @@ def test_start_and_stop_cover_run_key_daemon_processes(tmp_path, monkeypatch):
     manager.start()
     start_script = runner.call_args.args[0][-1]
     assert "Start-ScheduledTask -TaskName 'aw-coach'" in start_script
-    assert "Start-Process" in start_script
-    assert "-ArgumentList '-NoProfile" in start_script
-    assert "aw_coach.daemon" in start_script
+    assert "Invoke-CimMethod -ClassName Win32_Process -MethodName Create" in start_script
+    assert "CommandLine = $cmd" in start_script
+    assert "aw-coach" in start_script
 
     manager.stop()
     stop_script = runner.call_args.args[0][-1]

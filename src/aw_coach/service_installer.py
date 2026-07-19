@@ -145,17 +145,19 @@ class ServiceManager:
     def _start_script(self) -> str:
         run_key_path = self._quote_ps(self._run_key_path())
         run_key_name = self._quote_ps(self._run_key_name())
-        launch_arguments = self._quote_ps(self._powershell_launch_arguments())
+        # Start-Process -ArgumentList mangles the nested quoting of the daemon
+        # command, so launch the raw Run-key command line verbatim via WMI,
+        # which is exactly how Explorer starts it at logon.
         return (
             "$task = Get-ScheduledTask -TaskName 'aw-coach' -ErrorAction SilentlyContinue; "
             "if ($task) { "
             "Start-ScheduledTask -TaskName 'aw-coach' "
             "} else { "
-            f"$runEntry = Get-ItemProperty -Path {run_key_path} -Name {run_key_name} "
-            "-ErrorAction SilentlyContinue; "
-            "if ($runEntry) { "
-            "Start-Process -FilePath 'powershell.exe' "
-            f"-ArgumentList {launch_arguments} -WindowStyle Hidden "
+            f"$cmd = (Get-ItemProperty -Path {run_key_path} -Name {run_key_name} "
+            f"-ErrorAction SilentlyContinue).{run_key_name}; "
+            "if ($cmd) { "
+            "Invoke-CimMethod -ClassName Win32_Process -MethodName Create "
+            "-Arguments @{ CommandLine = $cmd } | Out-Null "
             "}}"
         )
 
@@ -205,13 +207,29 @@ class ServiceManager:
         commands = []
         if pythonpath:
             commands.append(f"$env:PYTHONPATH = {self._quote_ps(pythonpath)}")
-        commands.append(f"& {python_executable} -m aw_coach.daemon *> {log_file} 2> {err_file}")
+        # PowerShell stream redirection (`*>`/`2>`) spawns pipes that the
+        # launcher closes when it exits, killing the GUI-subsystem pythonw on
+        # its first write. Start-Process redirects via inherited file handles
+        # instead, so the detached daemon keeps running and logging.
+        commands.append(
+            f"Start-Process -FilePath {python_executable} "
+            "-ArgumentList '-m aw_coach.daemon' "
+            f"-RedirectStandardOutput {log_file} "
+            f"-RedirectStandardError {err_file} "
+            "-WindowStyle Hidden"
+        )
         return "; ".join(commands)
 
     def _powershell_launch_arguments(self) -> str:
+        # The daemon command contains only single-quoted PowerShell strings,
+        # so plain double quotes safely group it as one argv element for
+        # powershell.exe. Do NOT use _quote_ps_double here: nothing will
+        # unescape the backticks, and `` `$ `` would break $env:PYTHONPATH
+        # when Explorer/Task Scheduler runs this command line directly.
         return (
-            "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "
-            + self._quote_ps_double(self._daemon_command())
+            '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -Command "'
+            + self._daemon_command()
+            + '"'
         )
 
     def _powershell_launch_command(self) -> str:
