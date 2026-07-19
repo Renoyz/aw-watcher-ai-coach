@@ -54,6 +54,7 @@ aw-coach inbox list
 aw-coach task list
 aw-coach task timeline today
 aw-coach task explain today
+aw-coach task content today --json
 aw-coach task rebuild yesterday
 aw-coach debug-day yesterday
 aw-coach serve
@@ -173,7 +174,7 @@ classification instead of making external calls.
 | --- | --- |
 | `aw-coach inbox list/dismiss/accept` | Proactive assistance inbox |
 | `aw-coach insights DATE [--rebuild --json]` | End-of-day background observations |
-| `aw-coach task list/timeline/explain/rebuild/confirm/set/clear/review` | Task timeline, replay, and calibration |
+| `aw-coach task list/timeline/explain/content/rebuild/confirm/set/clear/review` | Task timeline, concrete work content, replay, and calibration |
 | `aw-coach debug-day DATE` | Replay diagnostics for raw slices, rules, and task sessions |
 | `aw-coach serve` | Interactive web dashboard |
 | `aw-coach cost` | LLM cost statistics |
@@ -186,11 +187,15 @@ classification instead of making external calls.
 This tool is local-first, but it can still process sensitive local activity metadata.
 
 - ActivityWatch event data stays in your local ActivityWatch database.
-- AI calls are controlled by the configured backend. Hybrid mode can send uncertain,
-  non-sensitive activity metadata when an API key is configured; rule-only stays local.
+- AI calls are controlled by the configured backend. Hybrid mode can send uncertain
+  activity metadata when an API key is configured; rule-only stays local.
+- Work-content enrichment sends at most three OCR snippets of 120 characters each to the
+  configured remote LLM; raw screenshots, image paths, and full OCR text are excluded.
 - Local report servers use a one-time bootstrap URL and a localhost session cookie.
 - Local coach state is stored under
   `~/.local/share/activitywatch/aw-watcher-ai-coach/` with user-only permissions.
+  On Windows the app applies current-user ACLs; if that operation fails, the app continues
+  and reports a `permissions: warning` through logs, `doctor`, and `health`.
   Before a schema upgrade, the SQLite database is copied to a timestamped
   `aw-coach.db.bak-vN-*` backup in the same directory.
 - Legacy processed AI queue rows are removed, unprocessed rows expire after 7 days,

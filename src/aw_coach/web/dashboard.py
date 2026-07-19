@@ -203,7 +203,8 @@ const endpoint = {
   corrections: "/api/corrections",
   screenshotEvents: "/api/screenshot-events",
   dailyInsights: "/api/daily-insights",
-  visualTimeline: "/api/visual-timeline"
+  visualTimeline: "/api/visual-timeline",
+  workContent: "/api/work-content"
 };
 const statusBox = document.getElementById("correction-status");
 const summaryButton = document.getElementById("ai-summary-button");
@@ -215,6 +216,7 @@ const evidencePanels = document.getElementById("evidence-panels");
 const screenshotEventsList = document.getElementById("screenshot-events-list");
 const dailyInsightsList = document.getElementById("daily-insights-list");
 const visualTimelineList = document.getElementById("visual-timeline-list");
+const workContentList = document.getElementById("work-content-list");
 
 function showStatus(message, isError = false) {
   if (!statusBox) return;
@@ -307,6 +309,40 @@ function renderVisualTimeline(items, status) {
   });
 }
 
+function renderWorkContent(items) {
+  if (!workContentList) return;
+  workContentList.replaceChildren();
+  if (!Array.isArray(items) || items.length === 0) {
+    const empty = document.createElement("p");
+    empty.className = "empty";
+    empty.textContent = "No work-content blocks are available for this day.";
+    workContentList.appendChild(empty);
+    return;
+  }
+  items.forEach((item) => {
+    const row = document.createElement("div");
+    row.className = "visual-timeline-item";
+    const marker = document.createElement("div");
+    marker.className = "visual-timeline-marker";
+    const start = String(item.started_at || "").slice(11, 16);
+    const end = String(item.ended_at || "").slice(11, 16);
+    marker.textContent = `${start}-${end}`;
+    const card = document.createElement("div");
+    card.className = "visual-timeline-card";
+    const summary = document.createElement("div");
+    summary.className = "visual-timeline-summary";
+    summary.textContent = item.summary || item.title || "Unnamed work block";
+    const meta = document.createElement("div");
+    meta.className = "visual-timeline-meta";
+    meta.textContent = [item.project, item.outcome, item.next_step].filter(Boolean).join(" · ");
+    card.appendChild(summary);
+    card.appendChild(meta);
+    row.appendChild(marker);
+    row.appendChild(card);
+    workContentList.appendChild(row);
+  });
+}
+
 async function loadWorkbenchData() {
   if (!evidenceLoading || !evidencePanels) {
     return;
@@ -314,16 +350,25 @@ async function loadWorkbenchData() {
 
   evidenceLoading.textContent = "Loading screenshot evidence and insights...";
   try {
-    const [screenshotResponse, insightsResponse, visualTimelineResponse] = await Promise.all([
+    const responses = await Promise.all([
       fetch(endpoint.screenshotEvents, {method: "GET"}),
       fetch(endpoint.dailyInsights, {method: "GET"}),
       fetch(endpoint.visualTimeline, {method: "GET"}),
+      fetch(endpoint.workContent, {method: "GET"}),
     ]);
+    const [
+      screenshotResponse,
+      insightsResponse,
+      visualTimelineResponse,
+      workContentResponse
+    ] = responses;
     const screenshots = await screenshotResponse.json().catch(() => ({}));
     const insights = await insightsResponse.json().catch(() => ({}));
     const visualTimeline = await visualTimelineResponse.json().catch(() => ({}));
+    const workContent = await workContentResponse.json().catch(() => ({}));
 
-    if (!screenshotResponse.ok || !insightsResponse.ok || !visualTimelineResponse.ok) {
+    const allResponsesOk = responses.every((response) => response.ok);
+    if (!allResponsesOk) {
       showSummaryStatus("Workbench data failed to load.", true);
       return;
     }
@@ -337,6 +382,7 @@ async function loadWorkbenchData() {
       visualTimeline.items || visualTimeline,
       visualTimeline.status || "collecting"
     );
+    renderWorkContent(workContent.items || workContent);
     evidencePanels.style.display = "block";
   } catch (error) {
     showSummaryStatus(error.message || "Workbench load failed", true);

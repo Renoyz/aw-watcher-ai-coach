@@ -2722,6 +2722,18 @@ class CoachScheduler:
         inbox_items = self.storage.get_inbox_items(dismissed=False, limit=10)
         daily_insights = self._get_or_generate_daily_insights(report_date, analysis)
         visual_events = self._load_visual_events_for_report(report_date)
+        work_content_items = []
+        try:
+            from aw_coach.work_content_pipeline import get_or_generate_work_content
+
+            work_content_items = get_or_generate_work_content(
+                self.storage,
+                report_date,
+                config=self.config if use_ai else None,
+                analysis=analysis,
+            )
+        except Exception:
+            logger.debug("Work content generation failed", exc_info=True)
         report_text = self.reporter.generate_daily(
             report_date,
             analysis,
@@ -2730,6 +2742,7 @@ class CoachScheduler:
             inbox_items=inbox_items,
             daily_insights=daily_insights,
             visual_events=visual_events,
+            work_content_items=work_content_items,
         )
 
         # Save report to file

@@ -296,6 +296,7 @@ def test_config_load_continues_when_chmod_is_unsupported(
         raise OSError("chmod unsupported")
 
     monkeypatch.setattr(Path, "chmod", fail_chmod)
+    monkeypatch.setattr("aw_coach.private_permissions._is_windows", lambda: False)
 
     config = load_config(path)
 

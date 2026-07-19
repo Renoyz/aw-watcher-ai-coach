@@ -21,6 +21,8 @@ else:
 
 from pydantic import BaseModel, PrivateAttr, field_validator
 
+from aw_coach.private_permissions import ensure_private_path
+
 VALID_BACKENDS = ("rule_only", "openai", "hybrid")
 VALID_DELIVERY_CHANNELS = ("notify", "inbox", "both", "off")
 VALID_COMMAND_ARGS_MODES = ("off", "summary", "full")
@@ -431,10 +433,11 @@ def _expand_env_in_dict(
 
 
 def _enforce_private_config_mode(path: Path) -> None:
-    try:
-        path.chmod(0o600)
-    except OSError as exc:
-        logger.warning("Could not set config permissions to 0600 for %s: %s", path, exc)
+    status = ensure_private_path(path)
+    if not status.ok:
+        logger.warning(
+            "Could not set config permissions for %s: %s", path, status.detail
+        )
 
 
 def load_config(config_path: Optional[Path] = None) -> Config:

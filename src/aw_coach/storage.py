@@ -4,17 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
 from os import PathLike
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from aw_coach.task_models import TaskSession, stable_session_uid, task_local_date
+from aw_coach.private_permissions import (
+    PermissionStatus,
+    ensure_private_data_directory,
+    ensure_private_path,
+)
+from aw_coach.task_models import TaskSession, WorkContent, stable_session_uid, task_local_date
 from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
 
-SCHEMA_VERSION = 13
+SCHEMA_VERSION = 14
 
 INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
 INBOX_EXPIRY_DAYS = {
@@ -33,12 +37,14 @@ class Storage:
             )
         db_path = Path(db_path)
         db_path.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(db_path.parent, 0o700)
+        self.permission_statuses: List[Tuple[Path, PermissionStatus]] = [
+            (db_path.parent, ensure_private_data_directory(db_path.parent))
+        ]
         existed = db_path.exists() and db_path.stat().st_size > 0
         self.db_path = db_path
         self._closed = False
         self._conn = sqlite3.connect(str(db_path))
-        os.chmod(db_path, 0o600)
+        self.permission_statuses.append((db_path, ensure_private_path(db_path)))
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA busy_timeout=5000")
         try:
@@ -256,7 +262,50 @@ class Storage:
             except Exception:
                 self._conn.rollback()
                 raise
+        if version < 14:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 14:
+                    self._migrate_work_content()
+                    self._conn.execute("PRAGMA user_version = 14")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         self._conn.commit()
+
+    def _migrate_work_content(self) -> None:
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS work_content_items (
+                id INTEGER PRIMARY KEY,
+                date TEXT NOT NULL,
+                task_id TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                project TEXT,
+                started_at TEXT NOT NULL,
+                ended_at TEXT NOT NULL,
+                duration_sec REAL NOT NULL DEFAULT 0,
+                intent TEXT NOT NULL DEFAULT 'unknown',
+                summary TEXT NOT NULL DEFAULT '',
+                outcome TEXT NOT NULL DEFAULT 'in_progress',
+                next_step TEXT NOT NULL DEFAULT '',
+                confidence REAL NOT NULL DEFAULT 0,
+                evidence_json TEXT NOT NULL DEFAULT '[]',
+                source_version INTEGER NOT NULL DEFAULT 1,
+                source_event_count INTEGER NOT NULL DEFAULT 0,
+                source_event_max_id INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(date, task_id, started_at)
+            );
+            CREATE INDEX IF NOT EXISTS idx_work_content_date
+                ON work_content_items(date, started_at);
+        """)
 
     def _backup_before_migration(self, version: int) -> None:
         """Create a consistent SQLite backup before a destructive migration."""
@@ -266,7 +315,7 @@ class Storage:
             f"{self.db_path.name}.bak-v{version}-{stamp}"
         )
         backup = sqlite3.connect(str(backup_path))
-        os.chmod(backup_path, 0o600)
+        self.permission_statuses.append((backup_path, ensure_private_path(backup_path)))
         try:
             self._conn.backup(backup)
             # SQLite backup copies the source journal-mode header.  Convert the
@@ -284,7 +333,7 @@ class Storage:
                 backup.close()
             except Exception:
                 pass
-        os.chmod(backup_path, 0o600)
+        self.permission_statuses.append((backup_path, ensure_private_path(backup_path)))
 
     @staticmethod
     def _assert_database_integrity(connection: sqlite3.Connection, label: str) -> None:
@@ -302,7 +351,7 @@ class Storage:
             self.db_path.with_name(f"{self.db_path.name}-shm"),
         ):
             if path.exists():
-                os.chmod(path, 0o600)
+                self.permission_statuses.append((path, ensure_private_path(path)))
 
     def _table_columns(self, table: str) -> set[str]:
         rows = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
@@ -1470,6 +1519,18 @@ class Storage:
             result.append(item)
         return result
 
+    def get_screenshot_source_state(self, day: str) -> Dict[str, int]:
+        row = self._conn.execute(
+            "SELECT COUNT(*) AS source_event_count, "
+            "COALESCE(MAX(id), 0) AS source_event_max_id "
+            "FROM screenshot_events WHERE substr(timestamp, 1, 10) = ?",
+            (day,),
+        ).fetchone()
+        return {
+            "source_event_count": int(row["source_event_count"] if row else 0),
+            "source_event_max_id": int(row["source_event_max_id"] if row else 0),
+        }
+
     def update_screenshot_event_vision(
         self,
         event_id: int,
@@ -1495,6 +1556,81 @@ class Storage:
             (timestamp,),
         ).fetchone()
         return int(row["count"] if row else 0)
+
+    # === Work content ===
+
+    def replace_work_content_items_for_day(
+        self,
+        day: str,
+        items: List[WorkContent],
+        *,
+        source_event_count: int,
+        source_event_max_id: int,
+    ) -> None:
+        try:
+            self._conn.execute("BEGIN")
+            self._conn.execute("DELETE FROM work_content_items WHERE date = ?", (day,))
+            self._conn.executemany(
+                "INSERT INTO work_content_items "
+                "(date, task_id, title, project, started_at, ended_at, duration_sec, "
+                "intent, summary, outcome, next_step, confidence, evidence_json, "
+                "source_version, source_event_count, source_event_max_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    (
+                        item.date,
+                        item.task_id,
+                        item.title,
+                        item.project,
+                        item.started_at,
+                        item.ended_at,
+                        item.duration_sec,
+                        item.intent,
+                        item.summary,
+                        item.outcome,
+                        item.next_step,
+                        item.confidence,
+                        json.dumps(item.evidence, ensure_ascii=False),
+                        item.source_version,
+                        max(0, int(source_event_count)),
+                        max(0, int(source_event_max_id)),
+                    )
+                    for item in items
+                ],
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+
+    def get_work_content_items_for_day(self, day: str) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT date, task_id, title, project, started_at, ended_at, duration_sec, "
+            "intent, summary, outcome, next_step, confidence, evidence_json, "
+            "source_version FROM work_content_items WHERE date = ? "
+            "ORDER BY started_at ASC, id ASC",
+            (day,),
+        ).fetchall()
+        output = []
+        for row in rows:
+            item = dict(row)
+            item["evidence"] = self._safe_json_list(item.pop("evidence_json", "[]"))
+            output.append(item)
+        return output
+
+    def get_work_content_source_state(self, day: str) -> Optional[Dict[str, int]]:
+        row = self._conn.execute(
+            "SELECT source_version, source_event_count, source_event_max_id "
+            "FROM work_content_items WHERE date = ? ORDER BY id ASC LIMIT 1",
+            (day,),
+        ).fetchone()
+        if row is None:
+            return None
+        return {key: int(row[key] or 0) for key in row.keys()}
+
+    def delete_work_content_items_for_day(self, day: str) -> None:
+        self._conn.execute("DELETE FROM work_content_items WHERE date = ?", (day,))
+        self._conn.commit()
 
     # === Daily insights ===
 

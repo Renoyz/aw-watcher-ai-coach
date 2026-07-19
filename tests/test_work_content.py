@@ -1,0 +1,328 @@
+"""Work-content extraction, persistence, and fallback summarization."""
+
+from __future__ import annotations
+
+from datetime import date, datetime
+
+from aw_coach.storage import Storage
+from aw_coach.task_models import TaskSession, WorkContent
+
+
+def _event(timestamp: str, *, app: str = "Code", title: str = "main.py", ocr: str = ""):
+    return {
+        "id": 1,
+        "timestamp": timestamp,
+        "app": app,
+        "title": title,
+        "activity_type": "programming",
+        "confidence": 0.8,
+        "trigger_reason": "interval",
+        "content_type": "editing",
+        "ocr_text": ocr,
+    }
+
+
+def test_work_content_round_trip_preserves_public_fields() -> None:
+    item = WorkContent(
+        date="2026-07-05",
+        task_id="repo:aw-coach",
+        title="Implement report",
+        project="aw-coach",
+        started_at="2026-07-05T09:00:00+08:00",
+        ended_at="2026-07-05T09:45:00+08:00",
+        duration_sec=2700,
+        intent="implement",
+        summary="Implemented report output",
+        outcome="progressed",
+        next_step="Run tests",
+        confidence=0.9,
+        evidence=[{"app": "Code", "ocr_snippet": "pytest"}],
+        source_version=1,
+    )
+
+    assert WorkContent.from_dict(item.to_dict()) == item
+
+
+def test_extractor_prefers_task_sessions_and_bounds_ocr() -> None:
+    from aw_coach.work_content_extractor import extract_work_content_from_screenshot_events
+
+    session = TaskSession(
+        task_id="repo:aw-coach",
+        label="Implement report",
+        project="aw-coach",
+        intent="implement",
+        started_at=datetime.fromisoformat("2026-07-05T09:00:00+08:00"),
+        ended_at=datetime.fromisoformat("2026-07-05T10:00:00+08:00"),
+        accumulated_sec=3600,
+        confidence=0.9,
+    )
+    events = [
+        _event("2026-07-05T09:05:00+08:00", ocr="alpha " * 80),
+        _event("2026-07-05T09:15:00+08:00", title="tests.py", ocr="pytest"),
+    ]
+
+    items = extract_work_content_from_screenshot_events(
+        events, task_sessions=[session.to_dict()]
+    )
+
+    assert len(items) == 1
+    assert items[0].task_id == "repo:aw-coach"
+    assert items[0].title == "Implement report"
+    assert items[0].duration_sec == 3600
+    assert len(items[0].evidence) == 2
+    assert len(items[0].evidence[0]["ocr_snippet"]) <= 120
+    assert "ocr_text" not in items[0].evidence[0]
+
+
+def test_extractor_clusters_unmatched_events_by_app_title_and_gap() -> None:
+    from aw_coach.work_content_extractor import extract_work_content_from_screenshot_events
+
+    events = [
+        _event("2026-07-05T09:00:00+08:00"),
+        _event("2026-07-05T09:10:00+08:00"),
+        _event("2026-07-05T09:30:00+08:00"),
+        _event("2026-07-05T09:35:00+08:00", app="Browser", title="Docs"),
+    ]
+
+    items = extract_work_content_from_screenshot_events(events, task_sessions=[])
+
+    assert len(items) == 3
+    assert items[0].duration_sec == 600
+    assert items[0].task_id.startswith("work-content:")
+    assert items[0].task_id != items[1].task_id
+
+
+def test_extractor_clips_cross_midnight_session_to_event_day() -> None:
+    from aw_coach.work_content_extractor import extract_work_content_from_screenshot_events
+
+    session = TaskSession(
+        task_id="repo:overnight",
+        label="Overnight work",
+        project="aw-coach",
+        intent="implement",
+        started_at=datetime.fromisoformat("2026-07-04T23:30:00+08:00"),
+        ended_at=datetime.fromisoformat("2026-07-05T00:30:00+08:00"),
+        accumulated_sec=3600,
+        confidence=0.9,
+    )
+
+    items = extract_work_content_from_screenshot_events(
+        [_event("2026-07-05T00:05:00+08:00")],
+        task_sessions=[session],
+    )
+
+    assert items[0].date == "2026-07-05"
+    assert items[0].started_at == "2026-07-05T00:00:00+08:00"
+    assert items[0].ended_at == "2026-07-05T00:30:00+08:00"
+    assert items[0].duration_sec == 1800
+
+
+def test_storage_persists_work_content_and_source_state(tmp_path) -> None:
+    item = WorkContent(
+        date="2026-07-05",
+        task_id="repo:aw-coach",
+        title="Implement report",
+        project="aw-coach",
+        started_at="2026-07-05T09:00:00+08:00",
+        ended_at="2026-07-05T10:00:00+08:00",
+        duration_sec=3600,
+        intent="implement",
+        summary="Implemented report output",
+        outcome="progressed",
+        next_step="Run tests",
+        confidence=0.9,
+        evidence=[{"app": "Code", "ocr_snippet": "pytest"}],
+        source_version=1,
+    )
+
+    with Storage(tmp_path / "coach.db") as storage:
+        storage.replace_work_content_items_for_day(
+            "2026-07-05", [item], source_event_count=2, source_event_max_id=7
+        )
+        rows = storage.get_work_content_items_for_day("2026-07-05")
+        assert rows[0]["summary"] == "Implemented report output"
+        assert rows[0]["evidence"][0]["ocr_snippet"] == "pytest"
+        assert storage.get_work_content_source_state("2026-07-05") == {
+            "source_version": 1,
+            "source_event_count": 2,
+            "source_event_max_id": 7,
+        }
+        storage.delete_work_content_items_for_day("2026-07-05")
+        assert storage.get_work_content_items_for_day("2026-07-05") == []
+
+
+def test_pipeline_invalidates_cache_when_screenshot_source_changes() -> None:
+    from aw_coach.work_content_pipeline import get_or_generate_work_content
+
+    class FakeStorage:
+        def __init__(self):
+            self.replaced = []
+
+        def get_screenshot_source_state(self, _day):
+            return {"source_event_count": 1, "source_event_max_id": 9}
+
+        def get_work_content_source_state(self, _day):
+            return {"source_version": 1, "source_event_count": 1, "source_event_max_id": 8}
+
+        def get_work_content_items_for_day(self, _day):
+            return [{"summary": "stale"}]
+
+        def get_screenshot_events(self, _day, limit=1000):
+            return [_event("2026-07-05T09:00:00+08:00") | {"id": 9}]
+
+        def get_task_sessions_for_day(self, _day):
+            return []
+
+        def replace_work_content_items_for_day(self, day, items, **source):
+            self.replaced.append((day, items, source))
+
+        def delete_work_content_items_for_day(self, _day):
+            pass
+
+    storage = FakeStorage()
+    rows = get_or_generate_work_content(storage, date(2026, 7, 5))
+
+    assert rows[0]["summary"] == "main.py"
+    assert storage.replaced
+
+
+def test_llm_summary_tracks_cost_and_preserves_stable_fields() -> None:
+    from aw_coach.work_content_summary import finalize_work_content_items
+
+    item = WorkContent(
+        date="2026-07-05",
+        task_id="repo:aw-coach",
+        title="main.py",
+        project="aw-coach",
+        started_at="2026-07-05T09:00:00+08:00",
+        ended_at="2026-07-05T09:30:00+08:00",
+        duration_sec=1800,
+        intent="implement",
+        evidence=[{"app": "Code", "ocr_snippet": "pytest"}],
+    )
+
+    class Backend:
+        model = "test-model"
+
+        def estimate_cost(self, operation, count):
+            return 0.01
+
+        def chat_completion(self, **_kwargs):
+            return {
+                "choices": [{"message": {"content": (
+                    '{"items":[{"index":0,"summary":"Implemented tests",'
+                    '"outcome":"progressed","next_step":"Run pytest",'
+                    '"intent":"implement"}]}'
+                )}}],
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+            }
+
+    class Cost:
+        calls = []
+
+        def can_use_llm(self, _estimated):
+            return True
+
+        def track_call(self, *args):
+            self.calls.append(args)
+
+    cost = Cost()
+    result = finalize_work_content_items([item], Backend(), cost_controller=cost)[0]
+
+    assert result.summary == "Implemented tests"
+    assert result.task_id == item.task_id
+    assert result.evidence == item.evidence
+    assert cost.calls == [("test-model", 20, 10, "work_content_summary")]
+
+
+def test_malformed_llm_response_is_costed_then_falls_back() -> None:
+    from aw_coach.work_content_summary import finalize_work_content_items
+
+    item = WorkContent(
+        date="2026-07-05",
+        task_id="unknown:test",
+        title="main.py",
+        project=None,
+        started_at="2026-07-05T09:00:00+08:00",
+        ended_at="2026-07-05T09:10:00+08:00",
+        duration_sec=600,
+    )
+
+    class Backend:
+        model = "test-model"
+
+        def chat_completion(self, **_kwargs):
+            return "not json"
+
+    class Cost:
+        calls = []
+
+        def can_use_llm(self, _estimated):
+            return True
+
+        def track_call(self, *args):
+            self.calls.append(args)
+
+    cost = Cost()
+    result = finalize_work_content_items([item], Backend(), cost_controller=cost)[0]
+
+    assert result.summary == "main.py"
+    assert cost.calls and cost.calls[0][-1] == "work_content_summary"
+
+
+def test_prompt_only_contains_bounded_ocr_snippet() -> None:
+    from aw_coach.work_content_summary import build_work_content_prompt
+
+    raw = "sensitive " * 100
+    item = WorkContent(
+        date="2026-07-05",
+        task_id="unknown:test",
+        title="main.py",
+        project=None,
+        started_at="2026-07-05T09:00:00+08:00",
+        ended_at="2026-07-05T09:10:00+08:00",
+        duration_sec=600,
+        evidence=[{"ocr_text": raw, "raw_image_path": "secret.png"}],
+    )
+
+    prompt = build_work_content_prompt([item])
+
+    assert raw not in prompt
+    assert "raw_image_path" not in prompt
+    assert "ocr_snippet" in prompt
+
+
+def test_task_content_cli_outputs_json(tmp_path, monkeypatch) -> None:
+    import json
+    from types import SimpleNamespace
+
+    from click.testing import CliRunner
+
+    from aw_coach.cli import main
+
+    db_path = tmp_path / "coach.db"
+    with Storage(db_path) as storage:
+        storage.save_screenshot_event(
+            timestamp="2026-07-05T09:00:00+08:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.9,
+            trigger_reason="interval",
+            diff_ratio=0.2,
+            content_type="editing",
+            brightness=0.5,
+            ocr_text="pytest",
+            state_snapshot_id=None,
+        )
+    config = SimpleNamespace(
+        db_path=db_path,
+        ai=SimpleNamespace(backend="rule_only"),
+    )
+    monkeypatch.setattr("aw_coach.cli.load_config", lambda: config)
+
+    result = CliRunner().invoke(main, ["task", "content", "2026-07-05", "--json"])
+
+    assert result.exit_code == 0, result.exception
+    payload = json.loads(result.output)
+    assert payload[0]["summary"] == "main.py"

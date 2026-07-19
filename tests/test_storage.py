@@ -217,7 +217,7 @@ class TestStorageInit:
 
         migrated = Storage(db_path)
 
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 14
         backups = list(tmp_path.glob("legacy-v11.db.bak-v11-*"))
         assert len(backups) == 1
         if os.name != "nt":  # Windows chmod does not apply Unix permission bits
@@ -250,7 +250,7 @@ class TestStorageInit:
     def test_rejects_unknown_newer_schema_without_backup(self, tmp_path):
         db_path = tmp_path / "future.db"
         with closing(sqlite3.connect(db_path)) as conn:
-            conn.execute("PRAGMA user_version = 14")
+            conn.execute("PRAGMA user_version = 15")
 
         with pytest.raises(RuntimeError, match="newer than supported"):
             Storage(db_path)
@@ -266,7 +266,7 @@ class TestStorageInit:
 
         storage = Storage(db_path)
 
-        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 13
+        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 14
         backups = list(tmp_path.glob("version-zero.db.bak-v0-*"))
         assert len(backups) == 1
         with closing(sqlite3.connect(backups[0])) as backup:

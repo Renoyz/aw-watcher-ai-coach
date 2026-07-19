@@ -36,6 +36,18 @@ _SECRET_KEY_PARTS = ("api_key", "password", "secret", "token")
 _TOML_BARE_KEY_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
+def _permission_health(config: Config) -> str:
+    from aw_coach.private_permissions import ensure_private_path, format_permission_health
+
+    statuses = []
+    if DEFAULT_CONFIG_PATH.exists():
+        statuses.append((DEFAULT_CONFIG_PATH, ensure_private_path(DEFAULT_CONFIG_PATH)))
+    data_dir = Path(config.data_dir)
+    if data_dir.exists():
+        statuses.append((data_dir, ensure_private_path(data_dir)))
+    return format_permission_health(statuses)
+
+
 def _parse_date(date_str: str) -> date_type:
     if date_str == "today":
         return date_type.today()
@@ -1113,6 +1125,7 @@ def report(full: bool, dry_run: bool, date: str) -> None:
     inbox_items = None
     daily_insights = None
     visual_events = None
+    work_content_items = None
     try:
         from aw_coach.storage import Storage
 
@@ -1143,6 +1156,17 @@ def report(full: bool, dry_run: bool, date: str) -> None:
                 )
             except Exception:
                 logger.debug("Daily insights failed", exc_info=True)
+            try:
+                from aw_coach.work_content_pipeline import get_or_generate_work_content
+
+                work_content_items = get_or_generate_work_content(
+                    storage,
+                    target,
+                    config=None if dry_run else config,
+                    analysis=analysis,
+                )
+            except Exception:
+                logger.debug("Work content generation failed", exc_info=True)
     except Exception:
         logger.debug("Stored report context failed", exc_info=True)
 
@@ -1181,6 +1205,7 @@ def report(full: bool, dry_run: bool, date: str) -> None:
         inbox_items=inbox_items,
         daily_insights=daily_insights,
         visual_events=visual_events,
+        work_content_items=work_content_items,
     )
 
     if dry_run and config.ai.backend != "rule_only":
@@ -1295,6 +1320,11 @@ def doctor(run_calibrate: bool) -> None:
     from aw_coach.rules.engine import RuleEngine
 
     config = load_config()
+    permission_health = _permission_health(config)
+    permission_color = "green" if permission_health == "ok" else "yellow"
+    click.echo(
+        click.style("permissions", fg=permission_color) + f"  {permission_health}"
+    )
 
     # 1. Check aw-server
     try:
@@ -1580,6 +1610,7 @@ def health() -> None:
         )
 
     service_state = _service_state_for_health(config)
+    permission_health = _permission_health(config)
 
     with Storage(config.db_path) as storage:
         last_hourly = storage.get_scheduler_state("last_hourly", "unknown")
@@ -1621,6 +1652,7 @@ def health() -> None:
             next_summary = "unknown"
 
     click.echo(f"service:        {service_state}")
+    click.echo(f"permissions:    {permission_health}")
     click.echo(f"last_hourly:    {_format_health_time(last_hourly)}")
     click.echo(f"last_summary:   {_format_health_time(last_summary)}")
     click.echo(f"next_summary:   {next_summary}")
@@ -2425,6 +2457,37 @@ def task_timeline(date: str) -> None:
             f"{row.get('label') or row.get('task_id')} "
             f"[{outcome}, conf={confidence:.2f}]"
         )
+
+
+@task.command("content")
+@click.argument("date", default="today")
+@click.option("--rebuild", is_flag=True, help="Rebuild from current screenshot events")
+@click.option("--json", "as_json", is_flag=True, help="Output machine-readable JSON")
+def task_content(date: str, rebuild: bool, as_json: bool) -> None:
+    """Show concrete work-content blocks for a day."""
+    from aw_coach.storage import Storage
+    from aw_coach.work_content_pipeline import get_or_generate_work_content
+
+    config = load_config()
+    target = _parse_date(date)
+    with Storage(config.db_path) as storage:
+        rows = get_or_generate_work_content(
+            storage, target, config=config, rebuild=rebuild
+        )
+    if as_json:
+        click.echo(json.dumps(rows, ensure_ascii=False))
+        return
+    if not rows:
+        click.echo(f"{target.isoformat()} 暂无主要工作内容。")
+        return
+    click.echo(f"主要工作内容 — {target.isoformat()}")
+    for row in rows:
+        start = _task_time(row.get("started_at"))
+        end = _task_time(row.get("ended_at"))
+        project = f" [{row['project']}]" if row.get("project") else ""
+        click.echo(f"  {start}-{end}  {row.get('summary') or row.get('title')}{project}")
+        if row.get("next_step"):
+            click.echo(f"    下一步: {row['next_step']}")
 
 
 @task.command("explain")

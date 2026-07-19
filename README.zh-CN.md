@@ -52,6 +52,7 @@ aw-coach inbox list      # 查看主动辅助消息
 aw-coach task list       # 今日任务分布
 aw-coach task timeline today
 aw-coach task explain today
+aw-coach task content today --json
 aw-coach task rebuild yesterday
 aw-coach debug-day yesterday
 aw-coach serve           # 交互式 Web 仪表盘
@@ -167,7 +168,7 @@ min_confidence = 0.55
 | --- | --- |
 | `aw-coach inbox list/dismiss/accept` | 主动辅助收件箱 |
 | `aw-coach insights DATE [--rebuild --json]` | 日终后台额外观察 |
-| `aw-coach task list/timeline/explain/rebuild/confirm/set/clear/review` | 任务时间轴、回放与校准 |
+| `aw-coach task list/timeline/explain/content/rebuild/confirm/set/clear/review` | 任务时间轴、主要工作内容、回放与校准 |
 | `aw-coach debug-day DATE` | 原始切片、规则和任务会话的回放诊断 |
 | `aw-coach serve` | 交互式 Web 仪表盘 |
 | `aw-coach cost` | LLM 成本统计 |
@@ -180,9 +181,11 @@ min_confidence = 0.55
 这个工具优先使用本地数据，但仍然会处理敏感的本机活动元数据。
 
 - ActivityWatch 事件数据保留在本地 ActivityWatch 数据库中。
-- AI 调用由配置中的后端决定。配置 API key 后，hybrid 可能发送不敏感的低置信度活动元数据；rule-only 始终留在本地。
+- AI 调用由配置中的后端决定。配置 API key 后，hybrid 可能发送低置信度活动元数据；rule-only 始终留在本地。
+- 工作内容增强最多向所配置的远程 LLM 发送 3 条、每条 120 字的 OCR 片段；不会发送原始截图、图片路径或完整 OCR 文本。
 - 本地报告服务使用一次性引导地址和仅限 localhost 的会话 Cookie。
 - 教练本地状态保存在 `~/.local/share/activitywatch/aw-watcher-ai-coach/`，权限仅限当前用户。
+  Windows 下应用会设置当前用户 ACL；若设置失败，应用继续运行，并在日志、`doctor` 和 `health` 中显示 `permissions: warning`。
   数据库 schema 升级前，会在同目录生成带时间戳的 `aw-coach.db.bak-vN-*` 一致性备份。
 - 旧 AI 队列中已处理记录会清理，未处理记录保留 7 天，语义状态快照保留 30 天，投递日志保留 90 天；持久化 OCR 文本会被脱敏清除。
 - 上下文采集只保存本地 cwd、Git repo/branch 和命令摘要，不读取文件内容。

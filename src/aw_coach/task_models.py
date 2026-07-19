@@ -32,6 +32,53 @@ class TaskEvidence:
 
 
 @dataclass
+class WorkContent:
+    """A finalized, reportable block of concrete work."""
+
+    date: str
+    task_id: str
+    title: str
+    project: Optional[str]
+    started_at: str
+    ended_at: str
+    duration_sec: float
+    intent: str = "unknown"
+    summary: str = ""
+    outcome: str = "in_progress"
+    next_step: str = ""
+    confidence: float = 0.0
+    evidence: List[Dict[str, Any]] = field(default_factory=list)
+    source_version: int = 1
+
+    def to_dict(self) -> Dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "WorkContent":
+        evidence = [
+            dict(item)
+            for item in data.get("evidence") or []
+            if isinstance(item, dict)
+        ]
+        return cls(
+            date=str(data.get("date") or ""),
+            task_id=str(data.get("task_id") or "unknown:unknown"),
+            title=str(data.get("title") or ""),
+            project=(str(data["project"]) if data.get("project") else None),
+            started_at=str(data.get("started_at") or ""),
+            ended_at=str(data.get("ended_at") or data.get("started_at") or ""),
+            duration_sec=max(0.0, float(data.get("duration_sec") or 0.0)),
+            intent=str(data.get("intent") or "unknown"),
+            summary=str(data.get("summary") or ""),
+            outcome=str(data.get("outcome") or "in_progress"),
+            next_step=str(data.get("next_step") or ""),
+            confidence=min(1.0, max(0.0, float(data.get("confidence") or 0.0))),
+            evidence=evidence,
+            source_version=max(1, int(data.get("source_version") or 1)),
+        )
+
+
+@dataclass
 class WorkTask:
     task_id: str
     label: str

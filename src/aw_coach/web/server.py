@@ -7,6 +7,7 @@ import json
 import logging
 import secrets
 import threading
+import time
 from datetime import date as date_type
 from datetime import datetime
 from http.cookies import SimpleCookie
@@ -29,6 +30,8 @@ from aw_coach.web.helpers import build_slice_timeline
 logger = logging.getLogger(__name__)
 
 MAX_REQUEST_BODY = 64 * 1024
+MAX_REJECT_DRAIN = 1024 * 1024
+REJECT_DRAIN_TIMEOUT = 1.0
 SESSION_COOKIE = "aw_coach_session"
 
 
@@ -160,6 +163,15 @@ class InteractiveReportServer:
                     finally:
                         storage.close()
                     self._send_json({"summary": summary, "sessions": sessions})
+                    return
+                if path == "/api/work-content":
+                    try:
+                        self._send_json(server.get_work_content())
+                    except Exception:
+                        logger.exception("Work content API failed")
+                        self._send_json(
+                            {"error": "Work content unavailable"}, status=500
+                        )
                     return
                 if path == "/api/screenshot-events":
                     try:
@@ -349,6 +361,8 @@ class InteractiveReportServer:
                     self._send_json({"error": "Invalid Content-Length"}, status=400)
                     return None
                 if length > MAX_REQUEST_BODY:
+                    self._drain_rejected_body(length)
+                    self.close_connection = True
                     self._send_json({"error": "Request body too large"}, status=413)
                     return None
                 content_type = self.headers.get("Content-Type", "")
@@ -366,6 +380,25 @@ class InteractiveReportServer:
                     return None
                 return payload
 
+            def _drain_rejected_body(self, length: int) -> None:
+                remaining = min(length, MAX_REJECT_DRAIN)
+                deadline = time.monotonic() + REJECT_DRAIN_TIMEOUT
+                previous_timeout = self.connection.gettimeout()
+                try:
+                    while remaining > 0:
+                        timeout = deadline - time.monotonic()
+                        if timeout <= 0:
+                            break
+                        self.connection.settimeout(timeout)
+                        chunk = self.rfile.read(min(64 * 1024, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                except (OSError, TimeoutError):
+                    pass
+                finally:
+                    self.connection.settimeout(previous_timeout)
+
             def _send_html(self, body: str, status: int = 200) -> None:
                 data = body.encode("utf-8")
                 self.send_response(status)
@@ -379,6 +412,8 @@ class InteractiveReportServer:
                 self.send_response(status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(data)))
+                if self.close_connection:
+                    self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(data)
 
@@ -475,6 +510,19 @@ class InteractiveReportServer:
                 insights = generate_daily_insights(self.target, storage, self._analysis)
                 rows = [item.to_dict() for item in insights]
             return {"items": [self._format_daily_insight(row) for row in rows]}
+        finally:
+            storage.close()
+
+    def get_work_content(self) -> dict:
+        from aw_coach.work_content_pipeline import get_or_generate_work_content
+
+        storage = Storage(self.config.db_path)
+        try:
+            return {
+                "items": get_or_generate_work_content(
+                    storage, self.target, config=self.config, analysis=self._analysis
+                )
+            }
         finally:
             storage.close()
 

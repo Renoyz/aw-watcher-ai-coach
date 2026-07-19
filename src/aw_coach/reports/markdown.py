@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 from datetime import date
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 
 from aw_coach.analyzer import AnalysisResult
 from aw_coach.config import Config
@@ -191,6 +191,32 @@ def _clean_visual_text(value: Any, limit: int) -> str:
     return text[: max(0, limit - 1)].rstrip() + "…"
 
 
+def render_work_content(items: Iterable[Dict[str, Any]]) -> str:
+    rows = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        start = _visual_event_time(item.get("started_at"))
+        end = _visual_event_time(item.get("ended_at"))
+        title = _clean_visual_text(item.get("title") or "Unnamed work block", 120)
+        project = _clean_visual_text(item.get("project"), 80)
+        summary = _clean_visual_text(item.get("summary") or title, 300)
+        outcome = _clean_visual_text(item.get("outcome"), 80)
+        next_step = _clean_visual_text(item.get("next_step"), 240)
+        heading = f"### {start}–{end} · {title}"
+        if project:
+            heading += f" ({project})"
+        details = [heading, "", summary]
+        if outcome:
+            details.append(f"- 结果：{outcome}")
+        if next_step:
+            details.append(f"- 下一步：{next_step}")
+        rows.append("\n".join(details))
+    if not rows:
+        return ""
+    return "## 主要工作内容\n\n" + "\n\n".join(rows)
+
+
 class ReportGenerator:
     def __init__(self, config: Optional[Config] = None):
         self.config = config
@@ -204,6 +230,7 @@ class ReportGenerator:
         inbox_items: Optional[List[dict]] = None,
         daily_insights: Optional[List[dict]] = None,
         visual_events: Optional[List[dict]] = None,
+        work_content_items: Optional[List[dict]] = None,
     ) -> str:
         sections = [
             self._header(report_date),
@@ -213,6 +240,9 @@ class ReportGenerator:
             project_breakdown = analysis.task_breakdown
         if project_breakdown:
             sections.append(self._project_breakdown_section(project_breakdown, analysis))
+        work_content_section = render_work_content(work_content_items or [])
+        if work_content_section:
+            sections.append(work_content_section)
         sections.append(self._breakdown_section(analysis))
         if visual_events is not None:
             min_confidence = float(

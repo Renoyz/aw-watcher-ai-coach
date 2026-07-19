@@ -39,6 +39,27 @@ class TestDailyReport:
         report = generator.generate_daily(date(2026, 5, 30), sample_analysis)
         assert "2026-05-30" in report
 
+    def test_contains_work_content_when_provided(self, generator, sample_analysis):
+        report = generator.generate_daily(
+            date(2026, 5, 30),
+            sample_analysis,
+            work_content_items=[
+                {
+                    "started_at": "2026-05-30T09:00:00+08:00",
+                    "ended_at": "2026-05-30T10:00:00+08:00",
+                    "title": "Authentication flow",
+                    "project": "aw-coach",
+                    "summary": "Implemented token refresh handling",
+                    "outcome": "progressed",
+                    "next_step": "Run authentication tests",
+                }
+            ],
+        )
+
+        assert "主要工作内容" in report
+        assert "Implemented token refresh handling" in report
+        assert "Run authentication tests" in report
+
     def test_contains_overview_table(self, generator, sample_analysis):
         report = generator.generate_daily(date(2026, 5, 30), sample_analysis)
         assert "5.2" in report or "5.20" in report  # effective hours

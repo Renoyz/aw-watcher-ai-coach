@@ -139,6 +139,8 @@ def test_interactive_dashboard_has_workbench_markers_and_privacy_cues():
     assert "/api/screenshot-events" in html
     assert "/api/daily-insights" in html
     assert "/api/visual-timeline" in html
+    assert "/api/work-content" in html
+    assert 'id="work-content"' in html
 
 
 def test_static_dashboard_excludes_interactive_endpoints_and_has_evidence_fallback():
@@ -595,16 +597,52 @@ def test_interactive_server_security_headers_and_body_limit(tmp_path):
                 assert response.headers["X-Frame-Options"] == "DENY"
                 assert "nonce-" in response.headers["Content-Security-Policy"]
 
-            req = request.Request(
-                f"{server.url}api/corrections",
-                data=b"x" * (64 * 1024 + 1),
-                headers={"Content-Type": "application/json", "Origin": origin},
-                method="POST",
-            )
-            with pytest.raises(error.HTTPError) as too_large:
-                opener.open(req, timeout=5)
-            with closing(too_large.value) as response:
-                assert response.code == 413
+            for _ in range(5):
+                req = request.Request(
+                    f"{server.url}api/corrections",
+                    data=b"x" * (64 * 1024 + 1),
+                    headers={"Content-Type": "application/json", "Origin": origin},
+                    method="POST",
+                )
+                with pytest.raises(error.HTTPError) as too_large:
+                    opener.open(req, timeout=5)
+                with closing(too_large.value) as response:
+                    assert response.code == 413
+                    assert response.headers["Connection"] == "close"
+        finally:
+            server.stop()
+
+
+def test_interactive_server_returns_work_content(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path,
+        analysis=AnalysisConfig(),
+        ai=SimpleNamespace(backend="rule_only"),
+    )
+    with Storage(cfg.db_path) as storage:
+        storage.save_screenshot_event(
+            timestamp="2026-05-30T09:00:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.9,
+            trigger_reason="interval",
+            diff_ratio=0.2,
+            content_type="editing",
+            brightness=0.5,
+            ocr_text="pytest",
+            state_snapshot_id=None,
+        )
+    with patch.object(DataCollector, "__init__", lambda self, **kw: None), \
+         patch.object(DataCollector, "fetch_range", return_value=[_slice()]):
+        server = InteractiveReportServer(cfg, date(2026, 5, 30), port=0)
+        server.start()
+        try:
+            opener, _origin = _authenticated_opener(server)
+            with opener.open(f"{server.url}api/work-content", timeout=5) as response:
+                payload = json.loads(response.read())
+            assert payload["items"][0]["summary"] == "main.py"
         finally:
             server.stop()
 
