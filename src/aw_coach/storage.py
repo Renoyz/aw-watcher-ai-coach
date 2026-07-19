@@ -278,6 +278,10 @@ class Storage:
             except Exception:
                 self._conn.rollback()
                 raise
+        # Run unconditionally: _migrate_work_content is idempotent and also
+        # repairs partial tables left by early development builds that had
+        # already advanced user_version.
+        self._migrate_work_content()
         self._conn.commit()
 
     def _migrate_work_content(self) -> None:
@@ -306,6 +310,15 @@ class Storage:
             CREATE INDEX IF NOT EXISTS idx_work_content_date
                 ON work_content_items(date, started_at);
         """)
+        # Early development builds could create work_content_items with a
+        # partial column set while already advancing user_version to 14, which
+        # makes CREATE TABLE IF NOT EXISTS a no-op. Repair in place.
+        self._add_column_if_missing(
+            "work_content_items", "source_event_count", "INTEGER NOT NULL DEFAULT 0"
+        )
+        self._add_column_if_missing(
+            "work_content_items", "source_event_max_id", "INTEGER NOT NULL DEFAULT 0"
+        )
 
     def _backup_before_migration(self, version: int) -> None:
         """Create a consistent SQLite backup before a destructive migration."""
