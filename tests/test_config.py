@@ -19,6 +19,9 @@ def test_default_config_no_file():
     assert config.cost.monthly_budget_usd == 2.86
     assert config.analysis.deep_work_threshold_minutes == 15
     assert config.report.daily_report_time == "21:00"
+    assert config.report.daily_report_finalize_time == "09:00"
+    assert config.analysis.live_activity_freshness_seconds == 120
+    assert config.analysis.heartbeat_gap_tolerance_seconds == 10
     assert config.report.delivery.instant_summary == "notify"
     assert config.report.delivery.daily_report == "notify"
     assert config.report.delivery.medium_signal == "inbox"
@@ -31,6 +34,7 @@ def test_default_config_no_file():
     assert config.vision.enabled is False
     assert config.vision.api_key == ""
     assert config.vision.provider == "openai_compatible"
+    assert config.vision.timeout_seconds == 90
     assert config.vision.interval_minutes == 10
     assert config.vision.max_per_hour == 6
     assert config.vision.max_per_day == 72

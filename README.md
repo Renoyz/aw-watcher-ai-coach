@@ -51,13 +51,14 @@ aw-coach report
 aw-coach report --full
 aw-coach insights today
 aw-coach inbox list
+aw-coach messages list
 aw-coach task list
 aw-coach task timeline today
 aw-coach task explain today
 aw-coach task content today --json
 aw-coach task rebuild yesterday
 aw-coach debug-day yesterday
-aw-coach serve
+aw-coach serve           # Unified visual workbench (http://127.0.0.1:5601)
 ```
 
 If `aw-coach` is not on `PATH`, run with `PYTHONPATH=src`:
@@ -115,6 +116,10 @@ api_key = "${DEEPSEEK_API_KEY}"
 model = "deepseek-v4-flash"
 base_url = "https://api.deepseek.com/v1"
 
+[analysis]
+live_activity_freshness_seconds = 120
+heartbeat_gap_tolerance_seconds = 10
+
 [policy]
 quiet_hours_enabled = true
 quiet_hours_start = "22:00"
@@ -123,6 +128,8 @@ quiet_hours_end = "08:00"
 [report]
 instant_summary_interval_hours = 2
 background_ai_summary = false
+daily_report_time = "21:00"          # provisional report, delivered once
+daily_report_finalize_time = "09:00" # next-morning silent finalization
 morning_brief_time = "09:00"
 notification_budget_exempt_kinds = ["summary", "daily_report", "morning_brief"]
 hourly_backfill_hours = 168
@@ -142,6 +149,11 @@ task_confirm_daily_limit = 3
 enabled = true
 project_roots = ["~/projects", "~/下载/activitywatch"]
 
+# Summaries, morning briefs, and daily reports are always kept in the 30-day
+# message feed when enabled. For those informational kinds, `inbox` means
+# feed-only; `notify` and `both` also send a desktop notification. Actionable
+# signals continue to use the inbox with semantic deduplication.
+
 [context_capture]
 enabled = true
 interval_seconds = 60
@@ -158,11 +170,17 @@ provider = "openai_compatible"
 api_key = "${KIMI_API_KEY}"
 base_url = "https://api.moonshot.cn/v1"
 model = "kimi-k2.7-code"
+timeout_seconds = 90
 interval_minutes = 10
 max_per_hour = 6
 max_per_day = 72
 min_confidence = 0.55
 ```
+
+The interval is enforced against the latest persisted attempt, so daemon restarts
+do not trigger an early request. `aw-coach health` and the visual workbench report
+attempt counts, latency, request IDs, and safe error categories without storing
+the source screenshot.
 
 With the default `hybrid` backend, the classifier stays local-only until
 `ai.openai.api_key` is configured. Without an API key it falls back to rule-only
@@ -172,15 +190,27 @@ classification instead of making external calls.
 
 | Command | Purpose |
 | --- | --- |
-| `aw-coach inbox list/dismiss/accept` | Proactive assistance inbox |
+| `aw-coach inbox list/dismiss/accept/archive-all` | Actionable assistance inbox |
+| `aw-coach messages list/read/read-all` | Informational message feed |
 | `aw-coach insights DATE [--rebuild --json]` | End-of-day background observations |
 | `aw-coach task list/timeline/explain/content/rebuild/confirm/set/clear/review` | Task timeline, concrete work content, replay, and calibration |
 | `aw-coach debug-day DATE` | Replay diagnostics for raw slices, rules, and task sessions |
-| `aw-coach serve` | Interactive web dashboard |
+| `aw-coach repair-history --from DATE [--to DATE] [--apply]` | Dry-run/apply Focus v2 and task-ledger repair |
+| `aw-coach serve` | Unified visual timeline, evidence, corrections, action center, and reports |
 | `aw-coach cost` | LLM cost statistics |
 | `aw-coach health` | Daemon, delivery, and schedule health |
 | `aw-coach config show/set/path` | Configuration management |
 | `aw-coach service install/start/stop/status/logs/uninstall` | Windows service management |
+
+`aw-coach serve` is the canonical interactive entry point and listens on
+`127.0.0.1:5601` by default. It uses fused work stages as its primary timeline,
+lazily paginates raw ActivityWatch events, and includes visual evidence, key markers,
+corrections, undo, the action center, and file reports. `legacy.html` remains
+available in the same authenticated session as a rollback view.
+
+The daemon keeps its background report server for notification details. At startup,
+it writes a mode-`0600` one-time launch URL to
+`~/.local/share/activitywatch/aw-watcher-ai-coach/reports/.dashboard-url`.
 
 ## Privacy Notes
 
@@ -200,13 +230,15 @@ This tool is local-first, but it can still process sensitive local activity meta
   `aw-coach.db.bak-vN-*` backup in the same directory.
 - Legacy processed AI queue rows are removed, unprocessed rows expire after 7 days,
   semantic-state snapshots expire after 30 days, and delivery logs after 90 days.
-  Persisted OCR text is redacted.
+  Standalone OCR fields persisted by older releases are redacted.
 - Context capture stores local cwd, Git repo/branch, and a command summary only;
   it does not read file contents.
 - Screenshot analysis is optional and disabled by default.
 - When both screenshot capture and remote vision are explicitly enabled, the
   screenshot is sent in memory to the configured vision endpoint. Raw images are
-  not written to disk or SQLite; structured event metadata, OCR, and model output are.
+  not written to disk or SQLite. For evidence review, the endpoint's original
+  `message.content` JSON and its normalized fields are stored in local SQLite and
+  may contain screen text recognized by the model.
 - Vision credentials are independent from `ai.openai.api_key` and never fall back to
   the DeepSeek/OpenAI text-model credential.
 - Built-in rules can mark sensitive contexts as `skip_screenshot`.

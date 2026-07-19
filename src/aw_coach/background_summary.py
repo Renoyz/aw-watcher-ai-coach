@@ -52,9 +52,14 @@ def build_period_diagnostic(
 
     task_switches = int(getattr(analysis, "task_switch_count", 0) or 0)
     switch_count = int(getattr(analysis, "switch_count", 0) or 0)
+    primary_switches = (
+        task_switches
+        if getattr(analysis, "focus_switch_source", "activity") == "task"
+        else switch_count
+    )
     effective_hours = float(getattr(analysis, "effective_hours", 0.0) or 0.0)
     if effective_hours > 0:
-        switch_rate = (task_switches or switch_count) / effective_hours
+        switch_rate = primary_switches / effective_hours
         if switch_rate >= 5:
             return (
                 "本时段有效工作不低，但上下文切换偏密。"
@@ -93,7 +98,10 @@ def build_background_summary_prompt(
 
     mode_line = ""
     insight_line = ""
-    if semantic_state:
+    if semantic_state and not (
+        semantic_state.get("activity_status")
+        and not semantic_state["activity_status"].get("active", False)
+    ):
         state = semantic_state.get("state", {})
         chain = semantic_state.get("chain", {})
         if state.get("likely_mode"):
@@ -132,6 +140,8 @@ def build_background_summary_prompt(
 - 总工作时长: {analysis.total_hours:.1f}h
 - 有效工作时长: {analysis.effective_hours:.1f}h
 - 专注得分: {analysis.focus_score}/100
+- 专注分析: Focus v{analysis.analysis_version}
+- 专注置信度: {analysis.focus_confidence}，任务覆盖率 {analysis.task_coverage * 100:.0f}%
 - 生产力得分: {analysis.productivity_score}/100
 - 任务切换次数: {analysis.switch_count}
 - 活动分布: {breakdown_text or '无数据'}
@@ -148,7 +158,8 @@ def build_background_summary_prompt(
 1. 12:30-14:00 与 18:00-19:00 是固定休息时间，不要视为低效问题。
 2. 只给一个主判断：本时段主模式、是否需要调整、下一步动作。
 3. 不要因为切换多就默认建议番茄钟；必须结合证据说明。
-4. 控制在 80-140 字，不要输出 JSON，不要使用 Markdown 标题。"""
+4. 专注置信度为 low 时，不得推断疲劳、能力或心理状态。
+5. 控制在 80-140 字，不要输出 JSON，不要使用 Markdown 标题。"""
 
 
 def generate_background_summary(

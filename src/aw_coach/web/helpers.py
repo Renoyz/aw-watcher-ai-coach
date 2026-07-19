@@ -293,6 +293,12 @@ def build_daily_overview(analysis: AnalysisResult) -> Dict[str, Any]:
         "deep_work_hours": f"{deep_work_hours:.1f}h",
         "deep_ratio": f"{deep_ratio:.1f}%",
         "focus_score": focus_score,
+        "analysis_version": int(getattr(analysis, "analysis_version", 1)),
+        "task_coverage": round(float(getattr(analysis, "task_coverage", 0.0)), 3),
+        "focus_confidence": str(getattr(analysis, "focus_confidence", "low")),
+        "focus_switch_source": str(
+            getattr(analysis, "focus_switch_source", "activity")
+        ),
         "focus_level": focus_level,
         "productivity_score": productivity_score,
         "switch_count": switch_count,

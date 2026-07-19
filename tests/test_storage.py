@@ -129,6 +129,60 @@ class TestCorrections:
         assert decisions[("myapp", "programming")] == "rejected"
 
 
+class TestVisualStageAnnotations:
+    def test_key_correction_and_undo_are_persistent(self, storage):
+        annotation = storage.set_stage_key("stage-1", "2026-07-15", True, 0)
+        assert annotation["is_key"] is True
+        assert annotation["version"] == 1
+
+        action = storage.apply_stage_correction(
+            stage_key="stage-1",
+            day="2026-07-15",
+            original_type="research",
+            corrected_type="programming",
+            scope="event",
+            expected_version=1,
+            affected_stages=[
+                {
+                    "stage_key": "stage-1",
+                    "source_refs": [
+                        {
+                            "kind": "window",
+                            "slice_key": "slice-1",
+                            "timestamp": "2026-07-15T09:00:00+08:00",
+                            "app": "Code",
+                            "title": "main.py",
+                            "original_type": "research",
+                        }
+                    ],
+                }
+            ],
+        )
+
+        current = storage.get_stage_annotations("2026-07-15")["stage-1"]
+        assert current["corrected_type"] == "programming"
+        assert current["is_key"] is True
+        correction = storage._conn.execute(
+            "SELECT corrected_type FROM corrections WHERE slice_key = 'slice-1'"
+        ).fetchone()
+        assert correction["corrected_type"] == "programming"
+
+        assert storage.undo_stage_correction(action["id"])["status"] == "undone"
+        restored = storage.get_stage_annotations("2026-07-15")["stage-1"]
+        assert restored["corrected_type"] is None
+        assert restored["is_key"] is True
+        assert storage._conn.execute(
+            "SELECT 1 FROM corrections WHERE slice_key = 'slice-1'"
+        ).fetchone() is None
+        assert storage.undo_stage_correction(action["id"])["status"] == "unchanged"
+
+    def test_stage_updates_reject_stale_versions(self, storage):
+        storage.set_stage_key("stage-1", "2026-07-15", True, 0)
+
+        with pytest.raises(ValueError, match="version conflict"):
+            storage.set_stage_key("stage-1", "2026-07-15", False, 0)
+
+
 class TestStorageInit:
     def test_creates_tables(self, tmp_path):
         db_path = tmp_path / "new.db"
@@ -217,7 +271,7 @@ class TestStorageInit:
 
         migrated = Storage(db_path)
 
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 14
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 18
         backups = list(tmp_path.glob("legacy-v11.db.bak-v11-*"))
         assert len(backups) == 1
         if os.name != "nt":  # Windows chmod does not apply Unix permission bits
@@ -250,7 +304,7 @@ class TestStorageInit:
     def test_rejects_unknown_newer_schema_without_backup(self, tmp_path):
         db_path = tmp_path / "future.db"
         with closing(sqlite3.connect(db_path)) as conn:
-            conn.execute("PRAGMA user_version = 15")
+            conn.execute("PRAGMA user_version = 19")
 
         with pytest.raises(RuntimeError, match="newer than supported"):
             Storage(db_path)
@@ -266,7 +320,7 @@ class TestStorageInit:
 
         storage = Storage(db_path)
 
-        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 14
+        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 18
         backups = list(tmp_path.glob("version-zero.db.bak-v0-*"))
         assert len(backups) == 1
         with closing(sqlite3.connect(backups[0])) as backup:
@@ -404,6 +458,178 @@ class TestInboxLifecycle:
         assert storage.get_inbox_items() == []
         assert storage.get_inbox_item(item_id)["status"] == "expired"
 
+    def test_semantic_duplicate_updates_open_item_instead_of_adding(self, storage):
+        first = storage.add_inbox_item(
+            "task_confirm",
+            0.4,
+            evidence="first",
+            dedupe_key="event:1",
+            semantic_key="task_confirm:task-1",
+        )
+        second = storage.add_inbox_item(
+            "task_confirm",
+            0.7,
+            evidence="latest",
+            dedupe_key="event:2",
+            semantic_key="task_confirm:task-1",
+        )
+
+        assert second == first
+        item = storage.get_inbox_item(first)
+        assert item["occurrence_count"] == 2
+        assert item["severity"] == pytest.approx(0.7)
+        assert item["evidence"] == "latest"
+        assert item["last_seen_at"]
+        assert len(storage.get_inbox_items()) == 1
+
+    def test_exact_delivery_retry_does_not_increment_occurrences(self, storage):
+        first = storage.add_inbox_item(
+            "stuck",
+            0.6,
+            dedupe_key="event:1",
+            semantic_key="stuck:task-1",
+        )
+        second = storage.add_inbox_item(
+            "stuck",
+            0.6,
+            dedupe_key="event:1",
+            semantic_key="stuck:task-1",
+        )
+
+        assert second == first
+        assert storage.get_inbox_item(first)["occurrence_count"] == 1
+
+    def test_resolved_semantic_item_can_reopen_as_new_item(self, storage):
+        first = storage.add_inbox_item(
+            "stuck", 0.6, semantic_key="stuck:task-1"
+        )
+        storage.resolve_inbox_item(first, "accepted")
+
+        second = storage.add_inbox_item(
+            "stuck", 0.8, semantic_key="stuck:task-1"
+        )
+
+        assert second != first
+        assert storage.get_inbox_item(second)["status"] == "open"
+
+    def test_archive_all_open_items_preserves_audit_rows(self, storage):
+        storage.add_inbox_item("stuck", 0.6)
+        storage.add_inbox_item("task_confirm", 0.4)
+
+        assert storage.archive_open_inbox_items() == 2
+        assert storage.get_inbox_items() == []
+        archived = storage.get_inbox_items(statuses=["expired"], limit=10)
+        assert len(archived) == 2
+
+    def test_bulk_response_reports_each_outcome(self, storage):
+        first = storage.add_inbox_item("stuck", 0.6)
+        second = storage.add_inbox_item("search_loop", 0.5)
+        storage.resolve_inbox_item(second, "dismissed")
+
+        result = storage.resolve_inbox_items(
+            [first, second, 99999], "accepted"
+        )
+
+        assert result == {
+            "updated": 1,
+            "unchanged": 0,
+            "conflict": 1,
+            "not_found": 1,
+        }
+
+
+class TestMessageFeed:
+    def test_message_is_idempotent_and_can_be_marked_read(self, storage):
+        first = storage.add_message(
+            "summary",
+            "AI Coach 摘要",
+            "正文",
+            detail_url="http://127.0.0.1/report",
+            dedupe_key="summary:2026-07-15T14",
+        )
+        second = storage.add_message(
+            "summary",
+            "AI Coach 摘要",
+            "重复正文",
+            dedupe_key="summary:2026-07-15T14",
+        )
+
+        assert second == first
+        assert storage.get_message_health()["counts"]["unread"] == 1
+        assert storage.mark_messages_read([first]) == 1
+        assert storage.mark_messages_read([first]) == 0
+        item = storage.get_messages(statuses=["read"], limit=1)[0]
+        assert item["body"] == "正文"
+        assert item["read_at"]
+
+    def test_mark_all_messages_read(self, storage):
+        storage.add_message("summary", "one", "body one")
+        storage.add_message("daily_report", "two", "body two")
+
+        assert storage.mark_messages_read(all_messages=True) == 2
+        assert storage.get_message_health()["counts"] == {"unread": 0, "read": 2}
+
+    def test_message_retention_deletes_expired_body(self, storage):
+        item_id = storage.add_message("summary", "old", "sensitive body")
+        old = (datetime.now().astimezone() - timedelta(days=31)).isoformat()
+        storage._conn.execute(
+            "UPDATE message_feed SET timestamp = ?, expires_at = ? WHERE id = ?",
+            (old, old, item_id),
+        )
+        storage._conn.commit()
+
+        assert storage.expire_messages() == 1
+        assert storage.get_messages(statuses=["unread", "read"]) == []
+
+
+def test_v14_adds_message_feed_and_inbox_semantic_columns(tmp_path):
+    db_path = tmp_path / "legacy-v13.db"
+    storage = Storage(db_path)
+    item_id = storage.add_inbox_item("stuck", 0.6)
+    storage._conn.execute("DROP INDEX idx_inbox_open_semantic_key")
+    storage._conn.execute("PRAGMA user_version = 13")
+    storage._conn.execute("DROP TABLE IF EXISTS message_feed")
+    for column in ("semantic_key", "occurrence_count", "last_seen_at"):
+        storage._conn.execute(f"ALTER TABLE inbox DROP COLUMN {column}")
+    storage._conn.commit()
+    storage.close()
+
+    migrated = Storage(db_path)
+
+    assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 18
+    assert migrated._table_exists("message_feed")
+    item = migrated.get_inbox_item(item_id)
+    assert item["occurrence_count"] == 1
+    assert item["last_seen_at"] == item["timestamp"]
+    assert len(list(tmp_path.glob("legacy-v13.db.bak-v13-*"))) == 1
+
+
+def test_v16_adds_visual_request_diagnostics(tmp_path):
+    db_path = tmp_path / "legacy-v15.db"
+    storage = Storage(db_path)
+    storage._conn.execute("PRAGMA user_version = 15")
+    for column in (
+        "vision_error_code",
+        "vision_http_status",
+        "vision_latency_ms",
+        "vision_request_id",
+    ):
+        storage._conn.execute(f"ALTER TABLE screenshot_events DROP COLUMN {column}")
+    storage._conn.commit()
+    storage.close()
+
+    with Storage(db_path) as migrated:
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 18
+        columns = migrated._table_columns("screenshot_events")
+
+    assert {
+        "vision_error_code",
+        "vision_http_status",
+        "vision_latency_ms",
+        "vision_request_id",
+    } <= columns
+    assert len(list(tmp_path.glob("legacy-v15.db.bak-v15-*"))) == 1
+
 
 class TestDeliveryLog:
     def test_record_and_read_recent_delivery(self, storage):
@@ -463,7 +689,13 @@ class TestScreenshotEventsStorage:
                 "activity": "editing tests",
                 "category": "开发",
                 "summary": "用户正在编辑测试文件",
+                "task_label": "视觉证据详情",
+                "project_hint": "aw-coach",
+                "visible_text": ["pytest"],
+                "ui_entities": ["test_storage.py"],
                 "confidence": 0.86,
+                "concerns": [],
+                "raw_response": '{"activity":"editing tests"}',
             },
             vision_status="ok",
             state_snapshot_id=None,
@@ -497,6 +729,11 @@ class TestScreenshotEventsStorage:
         assert rows[0]["ocr_text"] == "Traceback failed assertion"
         assert rows[0]["vision_status"] == "ok"
         assert rows[0]["vision"]["summary"] == "用户正在编辑测试文件"
+        assert rows[0]["vision"]["visible_text"] == ["pytest"]
+        assert rows[0]["vision"]["ui_entities"] == ["test_storage.py"]
+        assert rows[0]["vision"]["raw_response"] == (
+            '{"activity":"editing tests"}'
+        )
         assert "raw_image_path" not in rows[0]
 
     def test_update_vision_result_and_persisted_rate_count(self, storage):
@@ -522,10 +759,79 @@ class TestScreenshotEventsStorage:
             event_id,
             {"summary": "implemented", "confidence": 0.9},
             "ok",
+            error_code="",
+            http_status=200,
+            latency_ms=1234,
+            request_id="request-123",
         )
         row = storage.get_screenshot_events("2026-07-05")[0]
         assert row["vision_status"] == "ok"
         assert row["vision"]["summary"] == "implemented"
+        assert row["vision_http_status"] == 200
+        assert row["vision_latency_ms"] == 1234
+        assert row["vision_request_id"] == "request-123"
+        assert storage.get_latest_screenshot_event()["id"] == event_id
+
+    def test_stale_pending_vision_attempts_are_interrupted(self, storage):
+        event_id = storage.save_screenshot_event(
+            timestamp="2026-07-05T09:58:00+08:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.8,
+            trigger_reason="periodic_5min",
+            diff_ratio=0.2,
+            content_type="scrolling",
+            brightness=0.5,
+            ocr_text=None,
+            vision_status="pending",
+            state_snapshot_id=None,
+        )
+
+        assert storage.mark_stale_vision_pending(
+            "2026-07-05T10:00:00+08:00"
+        ) == 1
+        row = storage.get_screenshot_events("2026-07-05")[0]
+        assert row["id"] == event_id
+        assert row["vision_status"] == "failed"
+        assert row["vision_error_code"] == "interrupted"
+
+    def test_model_response_survives_scrub_but_legacy_raw_text_does_not(self, tmp_path):
+        db_path = tmp_path / "vision.db"
+        with Storage(db_path) as storage:
+            storage.save_screenshot_event(
+                timestamp="2026-07-05T09:58:00+08:00",
+                app="Code",
+                title="main.py",
+                activity_type="programming",
+                confidence=0.82,
+                trigger_reason="periodic_10min",
+                diff_ratio=0.2,
+                content_type="code",
+                brightness=0.5,
+                ocr_text="secret source text",
+                vision_json={
+                    "category": "开发",
+                    "summary": "正在修改时间线",
+                    "confidence": 0.9,
+                    "visible_text": ["时间线"],
+                    "raw_response": '{"summary":"正在修改时间线"}',
+                    "raw_text": "secret source text",
+                },
+                vision_status="ok",
+                state_snapshot_id=None,
+            )
+            storage.set_scheduler_state("storage_maintenance_date", "2000-01-01")
+
+        with Storage(db_path) as reopened:
+            row = reopened.get_screenshot_events("2026-07-05")[0]
+            assert row["ocr_text"] is None
+            assert row["vision"]["summary"] == "正在修改时间线"
+            assert row["vision"]["visible_text"] == ["时间线"]
+            assert row["vision"]["raw_response"] == (
+                '{"summary":"正在修改时间线"}'
+            )
+            assert "raw_text" not in row["vision"]
 
 
 class TestTaskSessionLedger:
@@ -834,6 +1140,20 @@ class TestDailyInsightsStorage:
         assert len(rows) == 1
         assert rows[0]["kind"] == "fragmented_main_task"
         assert rows[0]["evidence"] == [{"segments": 4}]
+        assert rows[0]["source_fingerprint"] == ""
+
+    def test_daily_insight_source_fingerprint_round_trips(self, storage):
+        insight = DailyInsight(
+            "2026-06-23",
+            "x",
+            "title",
+            "body",
+            source_fingerprint="snapshot-1",
+        )
+        storage.save_daily_insights("2026-06-23", [insight])
+        assert storage.get_daily_insights("2026-06-23")[0][
+            "source_fingerprint"
+        ] == "snapshot-1"
 
     def test_daily_insight_corrupt_evidence_falls_back_to_empty(self, storage):
         storage._conn.execute(

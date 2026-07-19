@@ -1,9 +1,10 @@
 """Tests for CLI entry point."""
 
+import json
 import os
 import sqlite3
 from contextlib import closing
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -44,6 +45,101 @@ def test_no_subcommand_shows_help():
     assert "report" in result.output
     assert "doctor" in result.output
     assert "rule-test" in result.output
+
+
+def _repair_snapshot(day: date):
+    analysis = AnalysisResult(
+        total_hours=1.0,
+        effective_hours=1.0,
+        deep_work_hours=0.5,
+        focus_score=70,
+        switch_count=2,
+        task_switch_count=1,
+        activity_breakdown={"programming": 1.0},
+        hourly_scores=[],
+    )
+    session = TaskSession(
+        task_id="task:one",
+        label="one",
+        project="project",
+        intent="programming",
+        started_at=datetime.combine(day, datetime.min.time()) + timedelta(hours=9),
+        ended_at=datetime.combine(day, datetime.min.time()) + timedelta(hours=10),
+        accumulated_sec=3600,
+        outcome="progressed",
+    )
+    return SimpleNamespace(
+        target=day,
+        slices=[SimpleNamespace()],
+        rules=[],
+        analysis=analysis,
+        task_sessions=[session],
+        task_breakdown={"one": 1.0},
+        visual_events=[],
+        inbox_items=[],
+        source_fingerprint="fingerprint-1",
+    )
+
+
+def test_repair_history_defaults_to_dry_run_without_replacing_sessions(tmp_path):
+    day = date(2020, 1, 2)
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        tasks=TasksConfig(enabled=True),
+        vision=SimpleNamespace(min_confidence=0.55),
+    )
+    with Storage(cfg.db_path):
+        pass
+    before_mtime = cfg.db_path.stat().st_mtime_ns
+    with patch("aw_coach.cli.load_config", return_value=cfg), patch.object(
+        DataCollector, "__init__", lambda self, **_kwargs: None
+    ), patch(
+        "aw_coach.day_snapshot.build_day_snapshot",
+        return_value=_repair_snapshot(day),
+    ):
+        result = CliRunner().invoke(
+            main, ["repair-history", "--from", day.isoformat()]
+        )
+
+    assert result.exit_code == 0
+    assert "Dry run complete" in result.output
+    with Storage(cfg.db_path) as storage:
+        assert storage.get_task_sessions_for_day(day.isoformat()) == []
+    assert cfg.db_path.stat().st_mtime_ns == before_mtime
+    assert not list(tmp_path.glob("coach.db.bak-repair-history-*"))
+
+
+def test_repair_history_apply_creates_backup_and_replaces_ledger(tmp_path):
+    day = date(2020, 1, 2)
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        tasks=TasksConfig(enabled=True),
+        vision=SimpleNamespace(min_confidence=0.55),
+    )
+    with patch("aw_coach.cli.load_config", return_value=cfg), patch.object(
+        DataCollector, "__init__", lambda self, **_kwargs: None
+    ), patch(
+        "aw_coach.day_snapshot.build_day_snapshot",
+        return_value=_repair_snapshot(day),
+    ), patch("aw_coach.cli.generate_html_dashboard", create=True), patch(
+        "aw_coach.cli._upsert_repair_daily_event"
+    ):
+        result = CliRunner().invoke(
+            main,
+            ["repair-history", "--from", day.isoformat(), "--apply"],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert list(tmp_path.glob("coach.db.bak-repair-history-*"))
+    with Storage(cfg.db_path) as storage:
+        rows = storage.get_task_sessions_for_day(day.isoformat())
+        assert [row["task_id"] for row in rows] == ["task:one"]
+        state = json.loads(
+            storage.get_scheduler_state(f"daily_report_state:{day.isoformat()}")
+        )
+        assert state["status"] == "final"
 
 
 def test_dedupe_hourly_analysis_events_prefers_full_hour():
@@ -564,11 +660,35 @@ def test_health_command_reads_local_state(tmp_path):
         data_dir=tmp_path,
         report=ReportConfig(),
         cost=CostConfig(monthly_budget_usd=5.0),
+        screenshot=SimpleNamespace(enabled=True),
+        vision=SimpleNamespace(
+            enabled=True,
+            interval_minutes=5,
+            timeout_seconds=90,
+            max_per_hour=12,
+            max_per_day=144,
+        ),
     )
     with Storage(cfg.db_path) as storage:
         storage.set_scheduler_state("last_hourly", "2026-06-17T09:00:00")
         storage.set_scheduler_state("last_summary", "2026-06-17T09:30:00")
         storage.record_delivery("summary", "notify", "sent", "ok", "AI Coach 摘要")
+        storage.save_screenshot_event(
+            timestamp="2026-06-17T10:00:00+08:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.8,
+            trigger_reason="periodic_5min",
+            diff_ratio=0.2,
+            content_type="code",
+            brightness=0.5,
+            ocr_text=None,
+            vision_status="failed",
+            vision_error_code="timeout",
+            vision_latency_ms=90000,
+            state_snapshot_id=None,
+        )
 
     with patch("aw_coach.cli.load_config", return_value=cfg), \
          patch("aw_coach.cli.shutil.which", return_value=None):
@@ -581,7 +701,11 @@ def test_health_command_reads_local_state(tmp_path):
     assert "last_delivery:" in result.output
     assert "summary=notify" in result.output
     assert "inbox:" in result.output
+    assert "messages:" in result.output
     assert "scheduler_error: none" in result.output
+    assert "vision:         enabled cadence=5m timeout=90s limit=12/h,144/24h" in result.output
+    assert "vision_today:" in result.output
+    assert "timeout" in result.output
 
 
 def test_inbox_accept_records_distinct_terminal_state(tmp_path):
@@ -600,6 +724,45 @@ def test_inbox_accept_records_distinct_terminal_state(tmp_path):
     assert conflict.exit_code != 0
     with Storage(cfg.db_path) as storage:
         assert storage.get_inbox_item(item_id)["status"] == "accepted"
+
+
+def test_inbox_archive_all_requires_confirmation_and_archives(tmp_path):
+    cfg = SimpleNamespace(db_path=tmp_path / "coach.db")
+    with Storage(cfg.db_path) as storage:
+        storage.add_inbox_item("task_confirm", 0.5)
+        storage.add_inbox_item("stuck", 0.7)
+
+    with patch("aw_coach.cli.load_config", return_value=cfg):
+        runner = CliRunner()
+        aborted = runner.invoke(main, ["inbox", "archive-all"], input="n\n")
+        archived = runner.invoke(main, ["inbox", "archive-all", "--yes"])
+
+    assert aborted.exit_code != 0
+    assert archived.exit_code == 0
+    assert "2" in archived.output
+    with Storage(cfg.db_path) as storage:
+        assert storage.get_inbox_items() == []
+
+
+def test_messages_cli_list_read_and_read_all(tmp_path):
+    cfg = SimpleNamespace(db_path=tmp_path / "coach.db")
+    with Storage(cfg.db_path) as storage:
+        first = storage.add_message("summary", "First", "body one")
+        storage.add_message("daily_report", "Second", "body two")
+
+    with patch("aw_coach.cli.load_config", return_value=cfg):
+        runner = CliRunner()
+        listed = runner.invoke(main, ["messages", "list"])
+        read = runner.invoke(main, ["messages", "read", str(first)])
+        read_all = runner.invoke(main, ["messages", "read-all"])
+
+    assert listed.exit_code == 0
+    assert "First" in listed.output
+    assert "Second" in listed.output
+    assert read.exit_code == 0
+    assert read_all.exit_code == 0
+    with Storage(cfg.db_path) as storage:
+        assert storage.get_message_health()["counts"]["unread"] == 0
 
 
 def test_config_path_command(monkeypatch, tmp_path):

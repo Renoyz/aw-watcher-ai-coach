@@ -11,7 +11,9 @@ from aw_coach.collector import ActivitySlice
 from aw_coach.config import AnalysisConfig
 from aw_coach.rules.engine import RuleResult
 
-ANALYSIS_SCHEMA_VERSION = 5
+ANALYSIS_SCHEMA_VERSION = 6
+FOCUS_ANALYSIS_VERSION = 2
+TASK_COVERAGE_THRESHOLD = 0.60
 DEEP_WORK_TYPES = {"programming", "writing", "design", "research", "terminal"}
 CORE_DEEP_WORK_TYPES = {"programming", "writing", "design", "terminal"}
 SUPPORT_DEEP_WORK_TYPES = {"ai_assisted"}
@@ -46,6 +48,10 @@ class AnalysisResult:
     task_breakdown: Dict[str, float] = field(default_factory=dict)
     task_deep_work_breakdown: Dict[str, float] = field(default_factory=dict)
     continuous_focus_hours: Optional[float] = None
+    analysis_version: int = FOCUS_ANALYSIS_VERSION
+    task_coverage: float = 0.0
+    focus_confidence: str = "low"
+    focus_switch_source: str = "activity"
 
     def __post_init__(self) -> None:
         if self.continuous_focus_hours is None:
@@ -64,6 +70,7 @@ class PatternAnalyzer:
         self.distraction_apps = {app.lower() for app in config.distraction_apps}
         self.social_apps = {app.lower() for app in config.social_apps}
         self.restrict_to_work_schedule = config.restrict_to_work_schedule
+        self.heartbeat_gap_tolerance = config.heartbeat_gap_tolerance_seconds
 
     def analyze(self, slices: List[ActivitySlice], rules: List[RuleResult]) -> AnalysisResult:
         if len(slices) != len(rules):
@@ -88,7 +95,9 @@ class PatternAnalyzer:
         task_switches = self._count_task_switches(slices, rules)
         breakdown = self._activity_breakdown(slices, rules)
         hourly = self._hourly_scores(slices, rules)
-        focus_switches = task_switches if self._has_task_data(slices) else switches
+        task_coverage = self._task_coverage(slices, rules, effective)
+        use_tasks = task_coverage >= TASK_COVERAGE_THRESHOLD
+        focus_switches = task_switches if use_tasks else switches
         focus = self._focus_score(deep_work, focus_switches, breakdown, total, effective)
         productivity = self._productivity_score(slices, rules)
         loops = self._detect_death_loops(slices, rules)
@@ -108,6 +117,9 @@ class PatternAnalyzer:
             task_breakdown=task_breakdown,
             task_deep_work_breakdown=task_deep,
             continuous_focus_hours=deep_work,
+            task_coverage=task_coverage,
+            focus_confidence=self._focus_confidence(task_coverage, effective),
+            focus_switch_source="task" if use_tasks else "activity",
         )
 
     @staticmethod
@@ -230,15 +242,12 @@ class PatternAnalyzer:
         if not slices:
             return 0.0, {}
 
-        AFK_GAP_TOLERANCE = 300  # seconds - 5min breaks don't interrupt
-
         deep_seconds = 0.0
         current_streak_sec = 0.0
         current_core_sec = 0.0
         current_task_key: Optional[str] = None
         current_task_label: Optional[str] = None
         penetration_sec = 0.0  # Time in tolerated non-deep-work gaps
-        afk_gap_sec = 0.0
         low_conf_research_sec = 0.0
         task_deep_seconds: Dict[str, float] = defaultdict(float)
 
@@ -269,18 +278,16 @@ class PatternAnalyzer:
         previous_end: Optional[datetime] = None
         ordered = sorted(zip(slices, rules), key=lambda item: item[0].start)
         for s, r in ordered:
-            if previous_end is not None and s.start > previous_end:
+            if previous_end is not None and not self._is_continuous(
+                previous_end, s.start
+            ):
                 flush_streak()
             previous_end = max(previous_end, s.end) if previous_end is not None else s.end
 
             if s.is_afk:
-                afk_gap_sec += max(0.0, s.duration)
-                if afk_gap_sec <= AFK_GAP_TOLERANCE:
-                    continue  # Short break, streak continues
                 flush_streak()
                 continue
 
-            afk_gap_sec = 0.0
             if getattr(r, "skip_analysis", False):
                 flush_streak()
                 continue
@@ -392,10 +399,35 @@ class PatternAnalyzer:
             or getattr(s, "task_id", None)
         )
 
-    @classmethod
-    def _has_task_data(cls, slices: List[ActivitySlice]) -> bool:
-        active = [s for s in slices if not s.is_afk and s.duration > 0]
-        return bool(active) and all(cls._task_key(s) for s in active)
+    def _is_continuous(self, previous_end: datetime, current_start: datetime) -> bool:
+        return (current_start - previous_end).total_seconds() <= self.heartbeat_gap_tolerance
+
+    def _task_coverage(
+        self,
+        slices: List[ActivitySlice],
+        rules: List[RuleResult],
+        effective_hours: float,
+    ) -> float:
+        if effective_hours <= 0:
+            return 0.0
+        known_seconds = 0.0
+        for s, r in zip(slices, rules):
+            if not self._task_key(s) or self._activity_type(s, r) in DISTRACTION_TYPES:
+                continue
+            known_seconds += sum(
+                segment.duration for segment in self._analysis_segments(s, r)
+            )
+        return max(0.0, min(1.0, known_seconds / (effective_hours * 3600)))
+
+    @staticmethod
+    def _focus_confidence(task_coverage: float, effective_hours: float) -> str:
+        if effective_hours < 1.0:
+            return "low"
+        if task_coverage >= 0.80:
+            return "high"
+        if task_coverage >= TASK_COVERAGE_THRESHOLD:
+            return "medium"
+        return "low"
 
     @staticmethod
     def _activity_cluster(activity_type: str) -> str:
@@ -421,7 +453,9 @@ class PatternAnalyzer:
                 previous_end = None
                 continue
             for segment in analysis_segments:
-                if previous_end is None or segment.start > previous_end:
+                if previous_end is None or not self._is_continuous(
+                    previous_end, segment.start
+                ):
                     chain += 1
                 if (
                     segments
@@ -468,22 +502,29 @@ class PatternAnalyzer:
         chain = -1
         previous_end: Optional[datetime] = None
         for s, r in sorted(zip(slices, rules), key=lambda item: item[0].start):
-            key = self._task_key(s)
             analysis_segments = self._analysis_segments(s, r)
-            if not key or not analysis_segments:
+            if not analysis_segments:
                 previous_end = None
                 continue
             for segment in analysis_segments:
-                if previous_end is None or segment.start > previous_end:
-                    chain += 1
-                if (
-                    segments
-                    and segments[-1][0] == chain
-                    and segments[-1][1] == key
+                if previous_end is None or not self._is_continuous(
+                    previous_end, segment.start
                 ):
-                    segments[-1] = (chain, key, segments[-1][2] + segment.duration)
-                else:
-                    segments.append((chain, key, segment.duration))
+                    chain += 1
+                key = self._task_key(segment)
+                if key:
+                    if (
+                        segments
+                        and segments[-1][0] == chain
+                        and segments[-1][1] == key
+                    ):
+                        segments[-1] = (
+                            chain,
+                            key,
+                            segments[-1][2] + segment.duration,
+                        )
+                    else:
+                        segments.append((chain, key, segment.duration))
                 previous_end = (
                     max(previous_end, segment.end)
                     if previous_end is not None
@@ -551,7 +592,12 @@ class PatternAnalyzer:
             breakdown = self._activity_breakdown(h_slices, h_rules)
             total = self._total_hours(h_slices, h_rules)
             effective = self._effective_hours(h_slices, h_rules)
-            focus_switches = task_switches if self._has_task_data(h_slices) else switches
+            task_coverage = self._task_coverage(h_slices, h_rules, effective)
+            focus_switches = (
+                task_switches
+                if task_coverage >= TASK_COVERAGE_THRESHOLD
+                else switches
+            )
             score = self._focus_score(deep, focus_switches, breakdown, total, effective)
             scores.append((hour, score))
 
@@ -667,7 +713,9 @@ class PatternAnalyzer:
                 previous_end = None
                 continue
             for segment in segments:
-                if previous_end is None or segment.start > previous_end:
+                if previous_end is None or not self._is_continuous(
+                    previous_end, segment.start
+                ):
                     if current:
                         chains.append(current)
                     current = []

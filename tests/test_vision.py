@@ -1,9 +1,15 @@
-from __future__ import annotations
+from io import BytesIO
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+import pytest
 
 from aw_coach.vision import (
     OpenAICompatibleVisionClient,
     VisionActivityResult,
+    VisionRequestError,
     build_payload,
+    call_chat_completions,
     normalize_vision_result,
     parse_vision_json,
     resolve_api_key,
@@ -56,3 +62,91 @@ def test_vision_key_never_falls_back_to_text_model_environment(monkeypatch):
     assert resolve_api_key() is None
     assert OpenAICompatibleVisionClient().api_key == ""
     assert resolve_api_key("vision-secret") == "vision-secret"
+
+
+def test_vision_client_preserves_original_message_content():
+    raw = (
+        '{"activity":"coding","category":"开发","summary":"编写测试",'
+        '"task_label":"视觉证据","project_hint":"aw-coach",'
+        '"visible_text":["pytest"],"ui_entities":["test_vision.py"],'
+        '"confidence":0.91,"concerns":[]}'
+    )
+
+    class FakeImage:
+        def save(self, buffer, format):
+            assert format == "PNG"
+            buffer.write(b"png")
+
+    with patch(
+        "aw_coach.vision.call_chat_completions",
+        return_value={"choices": [{"message": {"content": raw}}]},
+    ):
+        result = OpenAICompatibleVisionClient(api_key="vision-key").analyze_image(
+            FakeImage()
+        )
+
+    assert result.raw_response == raw
+    assert result.to_dict()["raw_response"] == raw
+    assert result.visible_text == ["pytest"]
+
+
+def test_chat_completion_classifies_client_timeout():
+    with patch(
+        "aw_coach.vision.urllib.request.urlopen", side_effect=TimeoutError()
+    ) as urlopen:
+        with pytest.raises(VisionRequestError) as caught:
+            call_chat_completions(
+                base_url="https://example.test/v1",
+                api_key="vision-key",
+                payload={"model": "test"},
+                timeout=90,
+            )
+
+    assert caught.value.code == "timeout"
+    assert caught.value.http_status is None
+    assert caught.value.latency_ms >= 0
+    assert urlopen.call_count == 1
+
+
+def test_chat_completion_preserves_http_error_diagnostics():
+    response = HTTPError(
+        "https://example.test/v1/chat/completions",
+        499,
+        "Client Closed Request",
+        {"x-request-id": "request-499"},
+        BytesIO(b'{"error":"cancelled"}'),
+    )
+
+    with patch("aw_coach.vision.urllib.request.urlopen", side_effect=response):
+        with pytest.raises(VisionRequestError) as caught:
+            call_chat_completions(
+                base_url="https://example.test/v1",
+                api_key="vision-key",
+                payload={"model": "test"},
+                timeout=90,
+            )
+
+    assert caught.value.code == "http_error"
+    assert caught.value.http_status == 499
+    assert caught.value.request_id == "request-499"
+    assert caught.value.raw_response == '{"error":"cancelled"}'
+
+
+def test_vision_client_preserves_invalid_model_json_on_error():
+    raw = "not valid json"
+
+    class FakeImage:
+        def save(self, buffer, format):
+            assert format == "PNG"
+            buffer.write(b"png")
+
+    with patch(
+        "aw_coach.vision.call_chat_completions",
+        return_value={"id": "request-123", "choices": [{"message": {"content": raw}}]},
+    ):
+        with pytest.raises(VisionRequestError) as caught:
+            OpenAICompatibleVisionClient(api_key="vision-key").analyze_image(FakeImage())
+
+    assert caught.value.code == "invalid_model_json"
+    assert caught.value.request_id == "request-123"
+    assert caught.value.raw_response == raw

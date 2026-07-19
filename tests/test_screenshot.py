@@ -16,6 +16,7 @@ from aw_coach.screenshot import (
     compute_brightness,
     compute_diff_ratio,
 )
+from aw_coach.vision import VisionRequestError
 
 
 class TestClassifyContentType:
@@ -296,6 +297,49 @@ class TestCaptureAndAnalyze:
         assert result.vision is not None
         assert result.vision.summary == "用户正在编辑测试文件"
         assert result.vision_status == "ok"
+
+    @patch("aw_coach.screenshot.capture_screen")
+    @patch("aw_coach.screenshot._is_tesseract_available")
+    def test_capture_persists_structured_vision_failure(
+        self, mock_tesseract, mock_capture
+    ):
+        from PIL import Image
+
+        from aw_coach.enriched_state import SemanticWorkState
+
+        class FailingVisionAnalyzer:
+            def analyze_image(self, _image):
+                raise VisionRequestError(
+                    "timeout",
+                    latency_ms=90012,
+                    request_id="request-timeout",
+                )
+
+        mock_tesseract.return_value = False
+        mock_capture.return_value = Image.new(
+            "RGB", (100, 100), color=(128, 128, 128)
+        )
+        state = SemanticWorkState(
+            updated_at=datetime.now(timezone.utc).astimezone(),
+            current_app="Code",
+            current_title="test",
+            likely_mode="coding",
+            risk_level="normal",
+            active_block_minutes=1,
+        )
+
+        result, _image = capture_and_analyze(
+            state,
+            ScreenshotTrigger(),
+            scheduled=True,
+            vision_analyzer=FailingVisionAnalyzer(),
+        )
+
+        assert result is not None
+        assert result.vision_status == "failed"
+        assert result.vision_error_code == "timeout"
+        assert result.vision_latency_ms == 90012
+        assert result.vision_request_id == "request-timeout"
 
 
 class TestScreenshotConfig:

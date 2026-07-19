@@ -86,6 +86,8 @@ def _build_summary_prompt(
 - 总工作时长: {analysis.total_hours:.1f}h
 - 有效工作时长: {analysis.effective_hours:.1f}h
 - 专注得分: {analysis.focus_score}/100
+- 专注分析: Focus v{analysis.analysis_version}
+- 专注置信度: {analysis.focus_confidence}，任务覆盖率 {analysis.task_coverage * 100:.0f}%
 - 生产力得分: {analysis.productivity_score}/100
 - 任务切换次数: {analysis.switch_count}
 - 活动分布: {breakdown_text or '无数据'}
@@ -98,7 +100,8 @@ def _build_summary_prompt(
 注意：
 1. 12:30-14:00 与 18:00-19:00 是固定休息时间，不要视为低效问题。
 2. 先总结今天的主模式，再指出一个最值得改进的点，最后给出下一步动作。
-3. 控制在 120-180 字，不要输出 JSON，不要使用 Markdown 标题。"""
+3. 专注置信度为 low 时，不得推断疲劳、能力或心理状态。
+4. 控制在 120-180 字，不要输出 JSON，不要使用 Markdown 标题。"""
 
 
 def _track_summary_cost(

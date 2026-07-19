@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from datetime import date, datetime, time, timedelta, timezone
 from os import PathLike
@@ -18,9 +19,10 @@ from aw_coach.private_permissions import (
 from aw_coach.task_models import TaskSession, WorkContent, stable_session_uid, task_local_date
 from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
 
-SCHEMA_VERSION = 14
+SCHEMA_VERSION = 18
 
 INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
+MESSAGE_STATUSES = frozenset({"unread", "read"})
 INBOX_EXPIRY_DAYS = {
     "task_confirm": 7,
     "summary": 30,
@@ -30,19 +32,29 @@ INBOX_EXPIRY_DAYS = {
 
 
 class Storage:
-    def __init__(self, db_path: Path):
+    def __init__(self, db_path: Path, *, readonly: bool = False):
         if not isinstance(db_path, (str, PathLike)):
             raise TypeError(
                 f"db_path must be a filesystem path, got {type(db_path).__name__}"
             )
         db_path = Path(db_path)
+        self.db_path = db_path
+        self._closed = False
+        self._readonly = readonly
+        if readonly:
+            if not db_path.exists():
+                raise FileNotFoundError(f"Database does not exist: {db_path}")
+            uri = db_path.resolve().as_uri() + "?mode=ro"
+            self._conn = sqlite3.connect(uri, uri=True)
+            self._conn.row_factory = sqlite3.Row
+            self._conn.execute("PRAGMA busy_timeout=5000")
+            return
+
         db_path.parent.mkdir(parents=True, exist_ok=True)
         self.permission_statuses: List[Tuple[Path, PermissionStatus]] = [
             (db_path.parent, ensure_private_data_directory(db_path.parent))
         ]
         existed = db_path.exists() and db_path.stat().st_size > 0
-        self.db_path = db_path
-        self._closed = False
         self._conn = sqlite3.connect(str(db_path))
         self.permission_statuses.append((db_path, ensure_private_path(db_path)))
         self._conn.row_factory = sqlite3.Row
@@ -265,7 +277,9 @@ class Storage:
         if version < 14:
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
-                locked_version = self._conn.execute("PRAGMA user_version").fetchone()[0]
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
                 if locked_version > SCHEMA_VERSION:
                     raise RuntimeError(
                         f"Database schema {locked_version} is newer than supported "
@@ -282,6 +296,86 @@ class Storage:
         # repairs partial tables left by early development builds that had
         # already advanced user_version.
         self._migrate_work_content()
+
+        if version < 15:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 15:
+                    self._migrate_action_center()
+                    self._conn.execute("PRAGMA user_version = 15")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+        if version < 16:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 16:
+                    self._migrate_visual_timeline()
+                    self._conn.execute("PRAGMA user_version = 16")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+        if version < 17:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 17:
+                    self._migrate_visual_request_diagnostics()
+                    self._conn.execute("PRAGMA user_version = 17")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+
+        if version < 18:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 18:
+                    self._add_column_if_missing(
+                        "daily_insights",
+                        "source_fingerprint",
+                        "TEXT NOT NULL DEFAULT ''",
+                    )
+                    self._conn.execute("PRAGMA user_version = 18")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         self._conn.commit()
 
     def _migrate_work_content(self) -> None:
@@ -348,6 +442,34 @@ class Storage:
                 pass
         self.permission_statuses.append((backup_path, ensure_private_path(backup_path)))
 
+    def create_backup(self, label: str = "manual") -> Path:
+        """Create and verify an online SQLite backup, returning its path."""
+        safe_label = "".join(
+            char if char.isalnum() or char in {"-", "_"} else "-"
+            for char in label
+        ).strip("-") or "manual"
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        backup_path = self.db_path.with_name(
+            f"{self.db_path.name}.bak-{safe_label}-{stamp}"
+        )
+        backup = sqlite3.connect(str(backup_path))
+        try:
+            self._conn.backup(backup)
+            backup.execute("PRAGMA journal_mode=DELETE")
+            backup.commit()
+            self._assert_database_integrity(backup, "manual backup")
+        except Exception:
+            backup.close()
+            backup_path.unlink(missing_ok=True)
+            raise
+        finally:
+            try:
+                backup.close()
+            except Exception:
+                pass
+        os.chmod(backup_path, 0o600)
+        return backup_path
+
     @staticmethod
     def _assert_database_integrity(connection: sqlite3.Connection, label: str) -> None:
         rows = connection.execute("PRAGMA quick_check").fetchall()
@@ -380,6 +502,47 @@ class Storage:
     def _add_column_if_missing(self, table: str, name: str, definition: str) -> None:
         if name not in self._table_columns(table):
             self._conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+
+    def _migrate_visual_timeline(self) -> None:
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS stage_annotations (
+                stage_key TEXT PRIMARY KEY,
+                local_date TEXT NOT NULL,
+                is_key INTEGER NOT NULL DEFAULT 0,
+                corrected_type TEXT,
+                version INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_stage_annotations_date
+                ON stage_annotations(local_date);
+            CREATE TABLE IF NOT EXISTS stage_correction_actions (
+                id INTEGER PRIMARY KEY,
+                stage_key TEXT NOT NULL,
+                local_date TEXT NOT NULL,
+                scope TEXT NOT NULL,
+                original_type TEXT NOT NULL,
+                corrected_type TEXT NOT NULL,
+                affected_keys_json TEXT NOT NULL DEFAULT '[]',
+                previous_json TEXT NOT NULL DEFAULT '{}',
+                linked_inbox_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'active',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                undone_at TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_stage_correction_actions_stage
+                ON stage_correction_actions(stage_key, status);
+        """)
+
+    def _migrate_visual_request_diagnostics(self) -> None:
+        if not self._table_exists("screenshot_events"):
+            return
+        for name, definition in (
+            ("vision_error_code", "TEXT NOT NULL DEFAULT ''"),
+            ("vision_http_status", "INTEGER"),
+            ("vision_latency_ms", "INTEGER"),
+            ("vision_request_id", "TEXT NOT NULL DEFAULT ''"),
+        ):
+            self._add_column_if_missing("screenshot_events", name, definition)
 
     def _migrate_task_session_ledger(self) -> None:
         self._add_column_if_missing("task_sessions", "session_uid", "TEXT")
@@ -507,6 +670,48 @@ class Storage:
         self._rebuild_all_task_summaries_no_commit()
 
         self._conn.execute("DROP TABLE IF EXISTS batch_queue")
+
+    def _migrate_action_center(self) -> None:
+        self._add_column_if_missing("inbox", "semantic_key", "TEXT")
+        self._add_column_if_missing(
+            "inbox", "occurrence_count", "INTEGER NOT NULL DEFAULT 1"
+        )
+        self._add_column_if_missing(
+            "inbox", "last_seen_at", "TEXT NOT NULL DEFAULT ''"
+        )
+        self._conn.execute(
+            "UPDATE inbox SET occurrence_count = 1 "
+            "WHERE occurrence_count IS NULL OR occurrence_count < 1"
+        )
+        self._conn.execute(
+            "UPDATE inbox SET last_seen_at = timestamp WHERE last_seen_at = ''"
+        )
+        statements = (
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_open_semantic_key
+                ON inbox(semantic_key)
+                WHERE semantic_key IS NOT NULL AND status = 'open'""",
+            """CREATE TABLE IF NOT EXISTS message_feed (
+                id INTEGER PRIMARY KEY,
+                timestamp TEXT NOT NULL,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                severity REAL NOT NULL DEFAULT 0,
+                detail_url TEXT,
+                dedupe_key TEXT,
+                status TEXT NOT NULL DEFAULT 'unread',
+                read_at TEXT,
+                expires_at TEXT NOT NULL
+            )""",
+            """CREATE INDEX IF NOT EXISTS idx_message_feed_status_time
+                ON message_feed(status, timestamp)""",
+            """CREATE INDEX IF NOT EXISTS idx_message_feed_expiry
+                ON message_feed(expires_at)""",
+            """CREATE UNIQUE INDEX IF NOT EXISTS idx_message_feed_dedupe_key
+                ON message_feed(dedupe_key) WHERE dedupe_key IS NOT NULL""",
+        )
+        for statement in statements:
+            self._conn.execute(statement)
 
     def _deduplicate_task_sessions(self) -> None:
         """Collapse replayed legacy rows without double-counting their duration."""
@@ -704,6 +909,10 @@ class Storage:
                 state_snapshot_id INTEGER,
                 vision_json TEXT NOT NULL DEFAULT '{}',
                 vision_status TEXT NOT NULL DEFAULT '',
+                vision_error_code TEXT NOT NULL DEFAULT '',
+                vision_http_status INTEGER,
+                vision_latency_ms INTEGER,
+                vision_request_id TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now'))
             )""",
         )
@@ -737,6 +946,7 @@ class Storage:
         self._add_column_if_missing(
             "screenshot_events", "vision_status", "TEXT NOT NULL DEFAULT ''"
         )
+        self._migrate_visual_request_diagnostics()
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_screenshot_events_time "
             "ON screenshot_events(timestamp)"
@@ -1052,12 +1262,19 @@ class Storage:
             "WHERE datetime(timestamp) < datetime('now', ?)",
             (f"-{delivery_log_days} days",),
         ).rowcount
+        stale_messages = 0
+        if self._table_exists("message_feed"):
+            stale_messages = self._conn.execute(
+                "DELETE FROM message_feed "
+                "WHERE datetime(expires_at) <= datetime('now')"
+            ).rowcount
         return {
             "processed_batch_items": processed,
             "stale_pending_batch_items": stale_pending,
             "stale_state_snapshots": stale_snapshots,
             "stale_delivery_logs": stale_delivery_logs,
             "stale_inbox_items": stale_inbox,
+            "stale_messages": stale_messages,
         }
 
     def _run_startup_maintenance(self) -> None:
@@ -1111,15 +1328,24 @@ class Storage:
         # Preserve its metadata for compatibility while removing captured text.
         if self._table_exists("screenshot_events"):
             columns = self._table_columns("screenshot_events")
-            assignments = []
             if "ocr_text" in columns:
-                assignments.append("ocr_text = NULL")
+                self._conn.execute("UPDATE screenshot_events SET ocr_text = NULL")
             if "vision_json" in columns:
-                assignments.append("vision_json = '{}'")
-            if assignments:
-                self._conn.execute(
-                    f"UPDATE screenshot_events SET {', '.join(assignments)}"
-                )
+                rows = self._conn.execute(
+                    "SELECT id, vision_json FROM screenshot_events"
+                ).fetchall()
+                for row in rows:
+                    redacted = json.dumps(
+                        self._safe_vision_payload(
+                            self._safe_json_dict(row["vision_json"])
+                        ),
+                        ensure_ascii=False,
+                    )
+                    if redacted != row["vision_json"]:
+                        self._conn.execute(
+                            "UPDATE screenshot_events SET vision_json = ? WHERE id = ?",
+                            (redacted, row["id"]),
+                        )
 
     @staticmethod
     def _redact_sensitive_state_json(raw: str) -> str:
@@ -1253,6 +1479,298 @@ class Storage:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    # === Visual work-stage annotations ===
+
+    def get_stage_annotations(self, day: str) -> Dict[str, Dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT stage_key, local_date, is_key, corrected_type, version, updated_at "
+            "FROM stage_annotations WHERE local_date = ?",
+            (day,),
+        ).fetchall()
+        return {
+            str(row["stage_key"]): {
+                **dict(row),
+                "is_key": bool(row["is_key"]),
+            }
+            for row in rows
+        }
+
+    def set_stage_key(
+        self,
+        stage_key: str,
+        day: str,
+        is_key: bool,
+        expected_version: int,
+    ) -> Dict[str, Any]:
+        current = self._conn.execute(
+            "SELECT version FROM stage_annotations WHERE stage_key = ?",
+            (stage_key,),
+        ).fetchone()
+        version = int(current["version"] if current else 0)
+        if version != int(expected_version):
+            raise ValueError("Stage version conflict")
+        self._conn.execute(
+            "INSERT INTO stage_annotations "
+            "(stage_key, local_date, is_key, version, updated_at) "
+            "VALUES (?, ?, ?, 1, ?) "
+            "ON CONFLICT(stage_key) DO UPDATE SET "
+            "local_date = excluded.local_date, is_key = excluded.is_key, "
+            "version = stage_annotations.version + 1, updated_at = excluded.updated_at",
+            (stage_key, day, int(is_key), now_local_iso()),
+        )
+        self._conn.commit()
+        return self._get_stage_annotation(stage_key)
+
+    def apply_stage_correction(
+        self,
+        *,
+        stage_key: str,
+        day: str,
+        original_type: str,
+        corrected_type: str,
+        scope: str,
+        expected_version: int,
+        affected_stages: List[Dict[str, Any]],
+    ) -> Dict[str, Any]:
+        if scope not in {"event", "continuous", "similar"}:
+            raise ValueError("Invalid correction scope")
+        if not affected_stages:
+            raise ValueError("No work stages selected")
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self._conn.execute(
+                "SELECT version FROM stage_annotations WHERE stage_key = ?",
+                (stage_key,),
+            ).fetchone()
+            version = int(current["version"] if current else 0)
+            if version != int(expected_version):
+                raise ValueError("Stage version conflict")
+
+            affected_keys = [str(item["stage_key"]) for item in affected_stages]
+            annotation_rows = self._select_stage_annotations(affected_keys)
+            source_refs = [
+                ref
+                for item in affected_stages
+                for ref in item.get("source_refs", [])
+                if ref.get("kind") == "window" and ref.get("slice_key")
+            ]
+            slice_keys = [str(ref["slice_key"]) for ref in source_refs]
+            correction_rows = self._select_corrections(slice_keys)
+            previous = {
+                "annotations": annotation_rows,
+                "corrections": correction_rows,
+                "applied_slice_keys": slice_keys,
+            }
+            now = now_local_iso()
+            for affected in affected_stages:
+                key = str(affected["stage_key"])
+                self._conn.execute(
+                    "INSERT INTO stage_annotations "
+                    "(stage_key, local_date, is_key, corrected_type, version, updated_at) "
+                    "VALUES (?, ?, 0, ?, 1, ?) "
+                    "ON CONFLICT(stage_key) DO UPDATE SET "
+                    "local_date = excluded.local_date, "
+                    "corrected_type = excluded.corrected_type, "
+                    "version = stage_annotations.version + 1, "
+                    "updated_at = excluded.updated_at",
+                    (key, day, corrected_type, now),
+                )
+            for ref in source_refs:
+                self._upsert_correction_no_commit(
+                    timestamp=str(ref.get("timestamp") or ""),
+                    app=str(ref.get("app") or ""),
+                    title=str(ref.get("title") or ""),
+                    original_type=str(ref.get("original_type") or original_type),
+                    corrected_type=corrected_type,
+                    slice_key=str(ref["slice_key"]),
+                )
+            cursor = self._conn.execute(
+                "INSERT INTO stage_correction_actions "
+                "(stage_key, local_date, scope, original_type, corrected_type, "
+                "affected_keys_json, previous_json, status, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, 'active', ?)",
+                (
+                    stage_key,
+                    day,
+                    scope,
+                    original_type,
+                    corrected_type,
+                    json.dumps(affected_keys, ensure_ascii=False),
+                    json.dumps(previous, ensure_ascii=False),
+                    now,
+                ),
+            )
+            action_id = int(cursor.lastrowid or 0)
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return {
+            "id": action_id,
+            "stage_key": stage_key,
+            "scope": scope,
+            "corrected_type": corrected_type,
+            "affected_keys": affected_keys,
+            "status": "active",
+            "annotations": {
+                key: self._get_stage_annotation(key) for key in affected_keys
+            },
+        }
+
+    def link_stage_correction_inbox(self, action_id: int, inbox_id: int) -> None:
+        self._conn.execute(
+            "UPDATE stage_correction_actions SET linked_inbox_id = ? WHERE id = ?",
+            (inbox_id, action_id),
+        )
+        self._conn.commit()
+
+    def undo_stage_correction(self, action_id: int) -> Dict[str, Any]:
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT * FROM stage_correction_actions WHERE id = ?",
+                (action_id,),
+            ).fetchone()
+            if row is None:
+                self._conn.commit()
+                return {"status": "not_found", "id": action_id}
+            if row["status"] == "undone":
+                self._conn.commit()
+                return {"status": "unchanged", "id": action_id}
+            affected_keys = self._safe_json_list(row["affected_keys_json"])
+            previous = self._safe_json_dict(row["previous_json"])
+            for key in affected_keys:
+                self._conn.execute(
+                    "DELETE FROM stage_annotations WHERE stage_key = ?", (str(key),)
+                )
+            for annotation in previous.get("annotations", []):
+                self._conn.execute(
+                    "INSERT INTO stage_annotations "
+                    "(stage_key, local_date, is_key, corrected_type, version, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        annotation["stage_key"],
+                        annotation["local_date"],
+                        int(annotation.get("is_key") or 0),
+                        annotation.get("corrected_type"),
+                        int(annotation.get("version") or 1),
+                        annotation.get("updated_at") or now_local_iso(),
+                    ),
+                )
+            current_slice_keys = [
+                str(item["slice_key"])
+                for item in self._select_corrections_for_action(row)
+            ]
+            for slice_key in current_slice_keys:
+                self._conn.execute(
+                    "DELETE FROM corrections WHERE slice_key = ?", (slice_key,)
+                )
+            for correction in previous.get("corrections", []):
+                self._conn.execute(
+                    "INSERT INTO corrections "
+                    "(timestamp, app, title, original_type, corrected_type, "
+                    "created_at, slice_key) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        correction["timestamp"],
+                        correction["app"],
+                        correction["title"],
+                        correction["original_type"],
+                        correction["corrected_type"],
+                        correction.get("created_at") or now_local_iso(),
+                        correction["slice_key"],
+                    ),
+                )
+            linked_inbox_id = row["linked_inbox_id"]
+            if linked_inbox_id:
+                self._conn.execute(
+                    "UPDATE inbox SET status = 'dismissed', dismissed = 1, "
+                    "resolved_at = ? WHERE id = ? AND status = 'open'",
+                    (now_local_iso(), linked_inbox_id),
+                )
+            self._conn.execute(
+                "UPDATE stage_correction_actions SET status = 'undone', undone_at = ? "
+                "WHERE id = ?",
+                (now_local_iso(), action_id),
+            )
+            self._conn.commit()
+            return {"status": "undone", "id": action_id}
+        except Exception:
+            self._conn.rollback()
+            raise
+
+    def _get_stage_annotation(self, stage_key: str) -> Dict[str, Any]:
+        row = self._conn.execute(
+            "SELECT stage_key, local_date, is_key, corrected_type, version, updated_at "
+            "FROM stage_annotations WHERE stage_key = ?",
+            (stage_key,),
+        ).fetchone()
+        if row is None:
+            return {}
+        result = dict(row)
+        result["is_key"] = bool(result["is_key"])
+        return result
+
+    def _select_stage_annotations(self, stage_keys: List[str]) -> List[Dict[str, Any]]:
+        if not stage_keys:
+            return []
+        placeholders = ",".join("?" for _ in stage_keys)
+        rows = self._conn.execute(
+            "SELECT stage_key, local_date, is_key, corrected_type, version, updated_at "
+            f"FROM stage_annotations WHERE stage_key IN ({placeholders})",
+            tuple(stage_keys),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _select_corrections(self, slice_keys: List[str]) -> List[Dict[str, Any]]:
+        if not slice_keys:
+            return []
+        placeholders = ",".join("?" for _ in slice_keys)
+        rows = self._conn.execute(
+            "SELECT timestamp, app, title, original_type, corrected_type, "
+            "created_at, slice_key FROM corrections "
+            f"WHERE slice_key IN ({placeholders})",
+            tuple(slice_keys),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def _select_corrections_for_action(self, action: sqlite3.Row) -> List[Dict[str, Any]]:
+        previous = self._safe_json_dict(action["previous_json"])
+        keys = {
+            str(value)
+            for value in previous.get("applied_slice_keys", [])
+            if value
+        }
+        return [{"slice_key": key} for key in keys]
+
+    def _upsert_correction_no_commit(
+        self,
+        *,
+        timestamp: str,
+        app: str,
+        title: str,
+        original_type: str,
+        corrected_type: str,
+        slice_key: str,
+    ) -> None:
+        self._conn.execute(
+            "INSERT INTO corrections "
+            "(timestamp, app, title, original_type, corrected_type, slice_key, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(slice_key) WHERE slice_key IS NOT NULL DO UPDATE SET "
+            "timestamp = excluded.timestamp, app = excluded.app, title = excluded.title, "
+            "original_type = excluded.original_type, "
+            "corrected_type = excluded.corrected_type, created_at = excluded.created_at",
+            (
+                timestamp,
+                app,
+                title,
+                original_type,
+                corrected_type,
+                slice_key,
+                now_local_iso(),
+            ),
+        )
+
     def get_rule_suggestion_decisions(self) -> Dict[Tuple[str, str], str]:
         rows = self._conn.execute(
             "SELECT app, corrected_type, status FROM rule_suggestion_decisions"
@@ -1306,17 +1824,58 @@ class Storage:
         evidence: str = "",
         reason: str = "",
         dedupe_key: Optional[str] = None,
+        semantic_key: Optional[str] = None,
     ) -> int:
         timestamp = now_local_iso()
         expires_at = (
             parse_stored_timestamp(timestamp)
             + timedelta(days=self._inbox_expiry_days(signal_type))
         ).isoformat()
+        if dedupe_key is not None:
+            existing = self._conn.execute(
+                "SELECT id FROM inbox WHERE dedupe_key = ?", (dedupe_key,)
+            ).fetchone()
+            if existing is not None:
+                return int(existing["id"])
+
+        if semantic_key is not None:
+            self._conn.execute(
+                "INSERT INTO inbox "
+                "(timestamp, signal_type, severity, evidence, reason, dedupe_key, "
+                "semantic_key, occurrence_count, last_seen_at, status, expires_at, "
+                "dismissed) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, 'open', ?, 0) "
+                "ON CONFLICT(semantic_key) WHERE semantic_key IS NOT NULL "
+                "AND status = 'open' DO UPDATE SET "
+                "severity = MAX(inbox.severity, excluded.severity), "
+                "evidence = excluded.evidence, reason = excluded.reason, "
+                "dedupe_key = excluded.dedupe_key, "
+                "occurrence_count = inbox.occurrence_count + 1, "
+                "last_seen_at = excluded.last_seen_at, "
+                "expires_at = excluded.expires_at",
+                (
+                    timestamp,
+                    signal_type,
+                    severity,
+                    evidence,
+                    reason,
+                    dedupe_key,
+                    semantic_key,
+                    timestamp,
+                    expires_at,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT id FROM inbox WHERE semantic_key = ? AND status = 'open'",
+                (semantic_key,),
+            ).fetchone()
+            return int(row["id"]) if row else 0
+
         cursor = self._conn.execute(
             "INSERT OR IGNORE INTO inbox "
             "(timestamp, signal_type, severity, evidence, reason, dedupe_key, "
-            "status, expires_at, dismissed) "
-            "VALUES (?, ?, ?, ?, ?, ?, 'open', ?, 0)",
+            "semantic_key, occurrence_count, last_seen_at, status, expires_at, "
+            "dismissed) VALUES (?, ?, ?, ?, ?, ?, NULL, 1, ?, 'open', ?, 0)",
             (
                 timestamp,
                 signal_type,
@@ -1324,6 +1883,7 @@ class Storage:
                 evidence,
                 reason,
                 dedupe_key,
+                timestamp,
                 expires_at,
             ),
         )
@@ -1372,7 +1932,8 @@ class Storage:
         placeholders = ",".join("?" for _ in statuses)
         rows = self._conn.execute(
             "SELECT id, timestamp, signal_type, severity, evidence, reason, dismissed, "
-            "dedupe_key, status, resolved_at, expires_at "
+            "dedupe_key, semantic_key, occurrence_count, last_seen_at, status, "
+            "resolved_at, expires_at "
             f"FROM inbox WHERE status IN ({placeholders}) ORDER BY id DESC LIMIT ?",
             (*statuses, limit),
         ).fetchall()
@@ -1402,16 +1963,57 @@ class Storage:
         self._conn.commit()
         return "updated"
 
+    def resolve_inbox_items(self, item_ids: List[int], status: str) -> Dict[str, int]:
+        if status not in {"accepted", "dismissed"}:
+            raise ValueError("Inbox response must be accepted or dismissed")
+        ids = sorted({int(item_id) for item_id in item_ids if int(item_id) > 0})
+        outcomes = {name: 0 for name in ("updated", "unchanged", "conflict", "not_found")}
+        self._expire_inbox_items_no_commit(datetime.now().astimezone())
+        now = now_local_iso()
+        for item_id in ids:
+            row = self._conn.execute(
+                "SELECT status FROM inbox WHERE id = ?", (item_id,)
+            ).fetchone()
+            if row is None:
+                outcomes["not_found"] += 1
+                continue
+            current = str(row["status"])
+            if current == status:
+                outcomes["unchanged"] += 1
+                continue
+            if current != "open":
+                outcomes["conflict"] += 1
+                continue
+            self._conn.execute(
+                "UPDATE inbox SET status = ?, dismissed = 1, resolved_at = ? "
+                "WHERE id = ?",
+                (status, now, item_id),
+            )
+            outcomes["updated"] += 1
+        self._conn.commit()
+        return outcomes
+
     def dismiss_inbox_item(self, item_id: int) -> bool:
         return self.resolve_inbox_item(item_id, "dismissed") in {
             "updated",
             "unchanged",
         }
 
+    def archive_open_inbox_items(self) -> int:
+        now = now_local_iso()
+        cursor = self._conn.execute(
+            "UPDATE inbox SET status = 'expired', dismissed = 1, resolved_at = ? "
+            "WHERE status = 'open'",
+            (now,),
+        )
+        self._conn.commit()
+        return cursor.rowcount
+
     def get_inbox_item(self, item_id: int) -> Optional[Dict]:
         row = self._conn.execute(
             "SELECT id, timestamp, signal_type, severity, evidence, reason, dismissed, "
-            "dedupe_key, status, resolved_at, expires_at "
+            "dedupe_key, semantic_key, occurrence_count, last_seen_at, status, "
+            "resolved_at, expires_at "
             "FROM inbox WHERE id = ?",
             (item_id,),
         ).fetchone()
@@ -1430,6 +2032,114 @@ class Storage:
             "ORDER BY datetime(timestamp) LIMIT 1"
         ).fetchone()
         return {"counts": counts, "oldest_open": oldest["timestamp"] if oldest else None}
+
+    # === Message feed ===
+
+    def add_message(
+        self,
+        kind: str,
+        title: str,
+        body: str,
+        *,
+        severity: float = 0.0,
+        detail_url: Optional[str] = None,
+        dedupe_key: Optional[str] = None,
+    ) -> int:
+        timestamp = now_local_iso()
+        expires_at = (
+            parse_stored_timestamp(timestamp) + timedelta(days=30)
+        ).isoformat()
+        cursor = self._conn.execute(
+            "INSERT OR IGNORE INTO message_feed "
+            "(timestamp, kind, title, body, severity, detail_url, dedupe_key, "
+            "status, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, 'unread', ?)",
+            (
+                timestamp,
+                kind,
+                title,
+                body,
+                severity,
+                detail_url,
+                dedupe_key,
+                expires_at,
+            ),
+        )
+        self._conn.commit()
+        if cursor.rowcount:
+            return int(cursor.lastrowid or 0)
+        row = self._conn.execute(
+            "SELECT id FROM message_feed WHERE dedupe_key = ?", (dedupe_key,)
+        ).fetchone()
+        return int(row["id"]) if row else 0
+
+    def expire_messages(self, now: Optional[datetime] = None) -> int:
+        value = (now or datetime.now().astimezone()).isoformat()
+        cursor = self._conn.execute(
+            "DELETE FROM message_feed WHERE datetime(expires_at) <= datetime(?)",
+            (value,),
+        )
+        self._conn.commit()
+        return cursor.rowcount
+
+    def get_messages(
+        self,
+        limit: int = 50,
+        *,
+        statuses: Optional[List[str]] = None,
+    ) -> List[Dict]:
+        self.expire_messages()
+        selected = statuses or ["unread", "read"]
+        invalid = set(selected) - MESSAGE_STATUSES
+        if invalid:
+            raise ValueError(f"Invalid message status: {sorted(invalid)[0]}")
+        if not selected:
+            return []
+        placeholders = ",".join("?" for _ in selected)
+        rows = self._conn.execute(
+            "SELECT id, timestamp, kind, title, body, severity, detail_url, "
+            "dedupe_key, status, read_at, expires_at FROM message_feed "
+            f"WHERE status IN ({placeholders}) ORDER BY id DESC LIMIT ?",
+            (*selected, limit),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
+    def mark_messages_read(
+        self,
+        ids: Optional[List[int]] = None,
+        *,
+        all_messages: bool = False,
+    ) -> int:
+        if not all_messages and not ids:
+            return 0
+        now = now_local_iso()
+        if all_messages:
+            cursor = self._conn.execute(
+                "UPDATE message_feed SET status = 'read', read_at = ? "
+                "WHERE status = 'unread'",
+                (now,),
+            )
+        else:
+            unique_ids = sorted({int(item_id) for item_id in ids or [] if int(item_id) > 0})
+            if not unique_ids:
+                return 0
+            placeholders = ",".join("?" for _ in unique_ids)
+            cursor = self._conn.execute(
+                "UPDATE message_feed SET status = 'read', read_at = ? "
+                f"WHERE status = 'unread' AND id IN ({placeholders})",
+                (now, *unique_ids),
+            )
+        self._conn.commit()
+        return cursor.rowcount
+
+    def get_message_health(self) -> Dict[str, Any]:
+        self.expire_messages()
+        counts = {status: 0 for status in MESSAGE_STATUSES}
+        rows = self._conn.execute(
+            "SELECT status, COUNT(*) AS count FROM message_feed GROUP BY status"
+        ).fetchall()
+        for row in rows:
+            counts[str(row["status"])] = int(row["count"])
+        return {"counts": counts}
 
     # === Delivery Log ===
 
@@ -1489,13 +2199,18 @@ class Storage:
         state_snapshot_id: Optional[int],
         vision_json: Optional[Dict[str, Any]] = None,
         vision_status: str = "",
+        vision_error_code: str = "",
+        vision_http_status: Optional[int] = None,
+        vision_latency_ms: Optional[int] = None,
+        vision_request_id: str = "",
     ) -> int:
         cursor = self._conn.execute(
             "INSERT INTO screenshot_events "
             "(timestamp, app, title, activity_type, confidence, trigger_reason, "
             "diff_ratio, content_type, brightness, ocr_text, state_snapshot_id, "
-            "vision_json, vision_status) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "vision_json, vision_status, vision_error_code, vision_http_status, "
+            "vision_latency_ms, vision_request_id) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 timestamp,
                 app or "",
@@ -1508,8 +2223,15 @@ class Storage:
                 brightness,
                 ocr_text,
                 state_snapshot_id,
-                json.dumps(vision_json or {}, ensure_ascii=False),
+                json.dumps(
+                    self._safe_vision_payload(vision_json or {}),
+                    ensure_ascii=False,
+                ),
                 vision_status or "",
+                vision_error_code or "",
+                vision_http_status,
+                vision_latency_ms,
+                vision_request_id or "",
             ),
         )
         self._conn.commit()
@@ -1520,7 +2242,8 @@ class Storage:
         rows = self._conn.execute(
             "SELECT id, timestamp, app, title, activity_type, confidence, "
             "trigger_reason, diff_ratio, content_type, brightness, ocr_text, "
-            "state_snapshot_id, vision_json, vision_status, created_at "
+            "state_snapshot_id, vision_json, vision_status, vision_error_code, "
+            "vision_http_status, vision_latency_ms, vision_request_id, created_at "
             "FROM screenshot_events WHERE substr(timestamp, 1, 10) = ? "
             "ORDER BY timestamp ASC, id ASC LIMIT ?",
             (day, limit),
@@ -1549,18 +2272,56 @@ class Storage:
         event_id: int,
         vision_json: Optional[Dict[str, Any]],
         vision_status: str,
+        *,
+        error_code: str = "",
+        http_status: Optional[int] = None,
+        latency_ms: Optional[int] = None,
+        request_id: str = "",
     ) -> bool:
         cursor = self._conn.execute(
-            "UPDATE screenshot_events SET vision_json = ?, vision_status = ? "
+            "UPDATE screenshot_events SET vision_json = ?, vision_status = ?, "
+            "vision_error_code = ?, vision_http_status = ?, vision_latency_ms = ?, "
+            "vision_request_id = ? "
             "WHERE id = ?",
             (
-                json.dumps(vision_json or {}, ensure_ascii=False),
+                json.dumps(
+                    self._safe_vision_payload(vision_json or {}),
+                    ensure_ascii=False,
+                ),
                 vision_status,
+                error_code or "",
+                http_status,
+                latency_ms,
+                request_id or "",
                 event_id,
             ),
         )
         self._conn.commit()
         return cursor.rowcount == 1
+
+    def get_latest_screenshot_event(self) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT id, timestamp, app, title, vision_json, vision_status, "
+            "vision_error_code, vision_http_status, vision_latency_ms, "
+            "vision_request_id, created_at FROM screenshot_events "
+            "ORDER BY timestamp DESC, id DESC LIMIT 1"
+        ).fetchone()
+        if row is None:
+            return None
+        item = dict(row)
+        item["vision"] = self._safe_json_dict(item.get("vision_json"))
+        return item
+
+    def mark_stale_vision_pending(self, cutoff: str) -> int:
+        cursor = self._conn.execute(
+            "UPDATE screenshot_events SET vision_status = 'failed', "
+            "vision_error_code = 'interrupted' "
+            "WHERE vision_status = 'pending' "
+            "AND julianday(timestamp) < julianday(?)",
+            (cutoff,),
+        )
+        self._conn.commit()
+        return cursor.rowcount
 
     def count_screenshot_events_since(self, timestamp: str) -> int:
         row = self._conn.execute(
@@ -1651,12 +2412,13 @@ class Storage:
         self._conn.executemany(
             "INSERT INTO daily_insights "
             "(date, kind, title, body, evidence_json, suggestion, severity, "
-            "confidence, source_version, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) "
+            "confidence, source_version, source_fingerprint, created_at) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now')) "
             "ON CONFLICT(date, kind, title) DO UPDATE SET "
             "body=excluded.body, evidence_json=excluded.evidence_json, "
             "suggestion=excluded.suggestion, severity=excluded.severity, "
             "confidence=excluded.confidence, source_version=excluded.source_version, "
+            "source_fingerprint=excluded.source_fingerprint, "
             "created_at=datetime('now')",
             [
                 (
@@ -1672,6 +2434,7 @@ class Storage:
                     self._insight_value(insight, "severity", 0.0),
                     self._insight_value(insight, "confidence", 0.0),
                     self._insight_value(insight, "source_version", 1),
+                    self._insight_value(insight, "source_fingerprint", ""),
                 )
                 for insight in insights
             ],
@@ -1687,7 +2450,7 @@ class Storage:
     def get_daily_insights(self, day: str) -> List[Dict]:
         rows = self._conn.execute(
             "SELECT date, kind, title, body, evidence_json, suggestion, severity, "
-            "confidence, source_version, created_at "
+            "confidence, source_version, source_fingerprint, created_at "
             "FROM daily_insights WHERE date = ? "
             "ORDER BY severity DESC, confidence DESC, id ASC",
             (day,),
@@ -1923,6 +2686,23 @@ class Storage:
         except (TypeError, json.JSONDecodeError):
             return {}
         return value if isinstance(value, dict) else {}
+
+    @staticmethod
+    def _safe_vision_payload(value: Dict[str, Any]) -> Dict[str, Any]:
+        """Keep model output for local evidence review, but drop legacy OCR fields."""
+        allowed = (
+            "activity",
+            "category",
+            "confidence",
+            "summary",
+            "task_label",
+            "project_hint",
+            "visible_text",
+            "ui_entities",
+            "concerns",
+            "raw_response",
+        )
+        return {key: value[key] for key in allowed if key in value}
 
     # === State Snapshots (change-only) ===
 

@@ -14,7 +14,7 @@ import tempfile
 from datetime import date as date_type
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, cast
 
 if sys.version_info >= (3, 11):
     import tomllib
@@ -372,6 +372,15 @@ def _try_read_from_bucket(target_date: date_type, config: Config):
         hourly_events = _dedupe_hourly_analysis_events(events)
         if not hourly_events:
             return None
+        newest_analysis_version = max(
+            int(e.data.get("analysis_version", 1) or 1) for e in hourly_events
+        )
+        hourly_events = [
+            e
+            for e in hourly_events
+            if int(e.data.get("analysis_version", 1) or 1)
+            == newest_analysis_version
+        ]
 
         total_effective = sum(e.data.get("effective_hours", 0) for e in hourly_events)
         total_deep = sum(e.data.get("deep_work_hours", 0) for e in hourly_events)
@@ -428,6 +437,23 @@ def _try_read_from_bucket(target_date: date_type, config: Config):
             task_switch_count=total_task_switches,
             task_breakdown=dict(task_breakdown),
             task_deep_work_breakdown=dict(task_deep_breakdown),
+            analysis_version=newest_analysis_version,
+            task_coverage=(
+                sum(float(e.data.get("task_coverage", 0.0) or 0.0) for e in hourly_events)
+                / len(hourly_events)
+            ),
+            focus_confidence=(
+                "low"
+                if any(e.data.get("focus_confidence", "low") == "low" for e in hourly_events)
+                else "medium"
+                if any(e.data.get("focus_confidence") == "medium" for e in hourly_events)
+                else "high"
+            ),
+            focus_switch_source=(
+                "task"
+                if all(e.data.get("focus_switch_source") == "task" for e in hourly_events)
+                else "activity"
+            ),
         )
     except Exception:
         logger.debug(
@@ -559,6 +585,7 @@ def _format_task_hours(seconds: float) -> str:
 
 def _collect_task_replay(target: date_type, config: Config):
     from aw_coach.collector import DataCollector
+    from aw_coach.day_snapshot import build_task_sessions_from_slices
     from aw_coach.rules.engine import RuleEngine
     from aw_coach.task_signals import annotate_task_slices
 
@@ -576,7 +603,15 @@ def _collect_task_replay(target: date_type, config: Config):
     ]
     if config.tasks.enabled:
         annotate_task_slices(slices, rules, config.tasks)
-    sessions = _build_task_sessions_from_slices(slices, rules)
+    analysis_config = getattr(config, "analysis", None)
+    gap_tolerance = int(
+        getattr(analysis_config, "heartbeat_gap_tolerance_seconds", 10)
+    )
+    sessions = build_task_sessions_from_slices(
+        slices,
+        rules,
+        heartbeat_gap_tolerance_seconds=gap_tolerance,
+    )
     return slices, rules, sessions
 
 
@@ -1015,6 +1050,20 @@ def state() -> None:
             import json
 
             data = json.loads(raw)
+            activity_status = data.get("activity_status", {})
+            if activity_status and not activity_status.get("active", False):
+                reason_labels = {
+                    "afk": "AFK",
+                    "stale": "活动数据已停止更新",
+                    "no_data": "暂无活动数据",
+                }
+                reason = str(activity_status.get("reason") or "idle")
+                click.echo("💤 当前状态：空闲")
+                click.echo(f"原因：{reason_labels.get(reason, reason)}")
+                if activity_status.get("last_event_at"):
+                    click.echo(f"最后活动：{activity_status['last_event_at']}")
+                click.echo("\n(数据来自 scheduler 缓存)")
+                return
             state_dict = data.get("state", {})
             chain_dict = data.get("chain", {})
             cs_dict = data.get("context_stack", {})
@@ -1575,7 +1624,9 @@ def notify_test() -> None:
         html_path = generate_html_dashboard(config, target, analysis)
         # Start a temporary webserver for Snap Firefox compatibility
         from aw_coach.webserver import ReportServer
-        server = ReportServer(html_path.parent)
+        server = ReportServer(
+            html_path.parent, db_path=config.db_path, config=config
+        )
         server.start()
         detail_url = server.dashboard_url
         click.echo(f"📊 Dashboard generated: {html_path}")
@@ -1628,8 +1679,14 @@ def health() -> None:
             "diagnostic:hourly_classification"
         )
         scheduler_error = storage.get_scheduler_state("diagnostic:last_error")
+        semantic_state = storage.get_scheduler_state("semantic_state")
         inbox_health = storage.get_inbox_health()
+        message_health = storage.get_message_health()
         insight_count = len(storage.get_daily_insights(date_type.today().isoformat()))
+        visual_today = storage.get_screenshot_events(
+            date_type.today().isoformat(), limit=1000
+        )
+        visual_latest = storage.get_latest_screenshot_event()
 
     def _diagnostic(raw: Optional[str]) -> dict:
         try:
@@ -1641,6 +1698,8 @@ def health() -> None:
     summary_diag = _diagnostic(summary_diagnostic)
     hourly_diag = _diagnostic(hourly_diagnostic)
     error_diag = _diagnostic(scheduler_error)
+    semantic_diag = _diagnostic(semantic_state)
+    activity_status = semantic_diag.get("activity_status", {})
     next_summary = "unknown"
     if last_summary and last_summary != "unknown":
         try:
@@ -1657,10 +1716,81 @@ def health() -> None:
     click.echo(f"last_summary:   {_format_health_time(last_summary)}")
     click.echo(f"next_summary:   {next_summary}")
     click.echo(f"daily_report:   {'done' if daily_done == '1' else 'pending'}")
+    if activity_status:
+        click.echo(
+            "activity:       "
+            + (
+                "active"
+                if activity_status.get("active")
+                else f"idle ({activity_status.get('reason', 'unknown')})"
+            )
+        )
     click.echo(f"delivery_mode:  summary={config.report.delivery.instant_summary}, "
                f"daily={config.report.delivery.daily_report}, "
                f"medium={config.report.delivery.medium_signal}")
     click.echo(f"llm_timeout:    {config.report.llm_timeout_seconds}s")
+    vision = getattr(config, "vision", None)
+    screenshot = getattr(config, "screenshot", None)
+    vision_enabled = bool(
+        getattr(vision, "enabled", False) and getattr(screenshot, "enabled", False)
+    )
+    vision_interval = int(getattr(vision, "interval_minutes", 10))
+    vision_timeout = int(getattr(vision, "timeout_seconds", 90))
+    vision_hour_limit = int(getattr(vision, "max_per_hour", 6))
+    vision_day_limit = int(getattr(vision, "max_per_day", 72))
+    click.echo(
+        "vision:         "
+        f"{'enabled' if vision_enabled else 'disabled'} "
+        f"cadence={vision_interval}m timeout={vision_timeout}s "
+        f"limit={vision_hour_limit}/h,{vision_day_limit}/24h"
+    )
+    remote_visual = [
+        item
+        for item in visual_today
+        if item.get("vision_status") in {"pending", "ok", "failed"}
+    ]
+    visual_ok = sum(item.get("vision_status") == "ok" for item in remote_visual)
+    visual_failed = sum(
+        item.get("vision_status") == "failed" for item in remote_visual
+    )
+    visual_pending = sum(
+        item.get("vision_status") == "pending" for item in remote_visual
+    )
+    click.echo(
+        "vision_today:   "
+        f"attempts={len(remote_visual)} ok={visual_ok} "
+        f"failed={visual_failed} pending={visual_pending}"
+    )
+    if visual_latest:
+        latency = visual_latest.get("vision_latency_ms")
+        latency_text = (
+            f"{float(latency) / 1000:.1f}s"
+            if isinstance(latency, (int, float))
+            else "unknown"
+        )
+        click.echo(
+            "vision_last:    "
+            f"{_format_health_time(str(visual_latest.get('timestamp') or ''))} "
+            f"status={visual_latest.get('vision_status') or 'unknown'} "
+            f"error={visual_latest.get('vision_error_code') or 'none'} "
+            f"latency={latency_text} "
+            f"request={visual_latest.get('vision_request_id') or 'none'}"
+        )
+        try:
+            deadline = parse_stored_timestamp(
+                str(visual_latest.get("timestamp") or "")
+            ) + timedelta(minutes=vision_interval)
+            next_visual = (
+                deadline.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+                if deadline > datetime.now().astimezone()
+                else "eligible"
+            )
+        except (TypeError, ValueError):
+            next_visual = "unknown"
+    else:
+        click.echo("vision_last:    none")
+        next_visual = "eligible" if vision_enabled else "disabled"
+    click.echo(f"vision_next:    {next_visual}")
     click.echo(
         f"cost:           ${total_cost:.2f}/${config.cost.monthly_budget_usd:.2f}"
     )
@@ -1690,6 +1820,11 @@ def health() -> None:
             if inbox_health["oldest_open"]
             else "none"
         )
+    )
+    message_counts = message_health["counts"]
+    click.echo(
+        "messages:       "
+        f"unread={message_counts['unread']} read={message_counts['read']}"
     )
     click.echo(f"daily_insights: {insight_count}")
     if error_diag:
@@ -2131,7 +2266,7 @@ def _correct_review(
 @click.option("--open/--no-open", "open_browser", default=True, help="Open browser automatically")
 @click.argument("date", default="today")
 def serve(port: int, open_browser: bool, date: str) -> None:
-    """Start an interactive local dashboard with correction API."""
+    """Start the unified visual timeline dashboard and correction API."""
     import time
     import webbrowser
 
@@ -2146,10 +2281,11 @@ def serve(port: int, open_browser: bool, date: str) -> None:
     except Exception as e:
         raise click.ClickException(f"Could not start dashboard server: {e}") from e
 
-    click.echo("AI Coach Web 已启动")
-    click.echo(f"访问地址: {server.bootstrap_url}")
+    click.echo("AI Coach 视觉工作台已启动")
+    click.echo(f"统一入口: {server.bootstrap_url}")
+    click.echo(f"旧版回退: {server.url}legacy.html（需使用同一浏览器会话）")
     click.echo("纠错接口仅接受已认证页面发起的同源请求。")
-    click.echo("提示: 点击时间线条目可修改分类，纠错会写入本地 SQLite。")
+    click.echo("提示: 工作阶段、视觉证据、纠错、行动中心和日报均在此入口中。")
     click.echo("停止服务: Ctrl+C")
     if open_browser:
         webbrowser.open(server.bootstrap_url)
@@ -2329,6 +2465,221 @@ def reclassify(from_date: str, to_date: Optional[str]) -> None:
     click.echo("Reports updated in ~/.local/share/activitywatch/aw-watcher-ai-coach/reports/daily/")
 
 
+@main.command("repair-history")
+@click.option("--from", "from_date", required=True, help="Start date (YYYY-MM-DD)")
+@click.option("--to", "to_date", default=None, help="End date (default: --from)")
+@click.option(
+    "--apply",
+    "apply_changes",
+    is_flag=True,
+    help="Apply the repair (default is a read-only dry run)",
+)
+def repair_history(
+    from_date: str,
+    to_date: Optional[str],
+    apply_changes: bool,
+) -> None:
+    """Rebuild past task ledgers and reports from raw ActivityWatch data."""
+    from aw_coach.collector import DataCollector, _local_to_utc
+    from aw_coach.daily_insights import generate_daily_insights
+    from aw_coach.day_snapshot import build_day_snapshot
+    from aw_coach.report import ReportGenerator, generate_html_dashboard
+    from aw_coach.storage import Storage
+
+    start = _parse_date(from_date)
+    end = _parse_date(to_date) if to_date else start
+    if end < start:
+        raise click.BadParameter("must not be earlier than --from", param_hint="--to")
+    if end >= date_type.today():
+        raise click.BadParameter(
+            "today and future dates cannot be repaired",
+            param_hint="--to" if to_date else "--from",
+        )
+
+    config = load_config()
+    try:
+        collector = DataCollector()
+    except Exception as error:
+        raise click.ClickException(
+            f"Could not connect to ActivityWatch: {error}"
+        ) from error
+
+    snapshots = []
+    try:
+        storage_context = Storage(config.db_path, readonly=not apply_changes)
+    except FileNotFoundError as error:
+        raise click.ClickException(str(error)) from error
+
+    with storage_context as storage:
+        current = start
+        while current <= end:
+            snapshot = build_day_snapshot(
+                current,
+                config,
+                collector=collector,
+                storage=storage,
+            )
+            snapshots.append(snapshot)
+            old_task_hours = sum(
+                float(row.get("total_sec") or 0.0)
+                for row in storage.get_task_session_summary(current.isoformat())
+            ) / 3600
+            assigned_hours = sum(
+                hours
+                for label, hours in snapshot.task_breakdown.items()
+                if label != "未归属任务"
+            )
+            invariant_delta = abs(
+                sum(snapshot.task_breakdown.values())
+                - snapshot.analysis.effective_hours
+            )
+            click.echo(
+                f"{current.isoformat()}  old_task={old_task_hours:.2f}h  "
+                f"new_effective={snapshot.analysis.effective_hours:.2f}h  "
+                f"assigned={assigned_hours:.2f}h  "
+                f"focus_v2={snapshot.analysis.focus_score}  "
+                f"activity_switches={snapshot.analysis.switch_count}  "
+                f"task_switches={snapshot.analysis.task_switch_count}  "
+                f"invariant_delta={invariant_delta * 3600:.1f}s"
+            )
+            if invariant_delta > 1 / 3600:
+                raise click.ClickException(
+                    f"{current.isoformat()} task/effective invariant exceeded 1 second"
+                )
+            current += timedelta(days=1)
+
+        if not apply_changes:
+            click.echo(
+                f"Dry run complete: {len(snapshots)} day(s); no repair data was written."
+            )
+            return
+
+        backup = storage.create_backup(
+            f"repair-history-{start.isoformat()}-{end.isoformat()}"
+        )
+        click.echo(f"SQLite backup: {backup}")
+        reporter = ReportGenerator(config)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        for snapshot in snapshots:
+            day = snapshot.target.isoformat()
+            storage.replace_task_sessions_for_day(day, snapshot.task_sessions)
+            storage.delete_daily_insights(day)
+            insights = generate_daily_insights(
+                snapshot.target,
+                storage,
+                snapshot.analysis,
+            )
+            for insight in insights:
+                insight.source_fingerprint = snapshot.source_fingerprint
+            if insights:
+                storage.save_daily_insights(day, cast(List[object], insights))
+            insight_rows = storage.get_daily_insights(day)
+
+            report_text = reporter.generate_daily(
+                snapshot.target,
+                snapshot.analysis,
+                use_ai=False,
+                project_breakdown=snapshot.task_breakdown,
+                inbox_items=snapshot.inbox_items[:10],
+                daily_insights=insight_rows,
+                visual_events=snapshot.visual_events,
+            )
+            report_path = config.reports_dir / "daily" / f"{day}.md"
+            if report_path.exists():
+                report_backup = report_path.with_name(
+                    f"{report_path.name}.bak-repair-{stamp}"
+                )
+                shutil.copy2(report_path, report_backup)
+            _atomic_write_text(report_path, report_text)
+            generate_html_dashboard(
+                config,
+                snapshot.target,
+                snapshot.analysis,
+                snapshot.slices,
+                snapshot.rules,
+            )
+            _upsert_repair_daily_event(
+                collector,
+                snapshot,
+                report_path,
+                _local_to_utc,
+            )
+            storage.set_scheduler_state(
+                f"daily_report_state:{day}",
+                json.dumps(
+                    {
+                        "status": "final",
+                        "source_fingerprint": snapshot.source_fingerprint,
+                        "generated_at": datetime.now().astimezone().isoformat(),
+                        "delivered": True,
+                        "repaired": True,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+            click.echo(f"  applied {day}")
+
+    click.echo(f"Repair complete: {len(snapshots)} day(s).")
+
+
+def _upsert_repair_daily_event(collector, snapshot, report_path: Path, to_utc) -> None:
+    from aw_core.models import Event
+
+    day = snapshot.target
+    bucket_id = f"ai-coach_{collector.hostname}"
+    start = datetime.combine(day, datetime.min.time())
+    end = datetime.combine(day, datetime.max.time())
+    try:
+        buckets = collector.client.get_buckets()
+        if bucket_id not in buckets:
+            collector.client.create_bucket(
+                bucket_id,
+                type="ai-coach-analysis",
+                client="aw-watcher-ai-coach",
+                hostname=collector.hostname,
+            )
+        for existing in collector.client.get_events(
+            bucket_id, start=to_utc(start), end=to_utc(end)
+        ):
+            data = getattr(existing, "data", {}) or {}
+            if (
+                data.get("type") == "daily_report"
+                and data.get("report_date") == day.isoformat()
+                and getattr(existing, "id", None) is not None
+            ):
+                collector.client.delete_event(bucket_id, existing.id)
+        analysis = snapshot.analysis
+        collector.client.insert_event(
+            bucket_id,
+            Event(
+                timestamp=to_utc(start),
+                duration=timedelta(0),
+                data={
+                    "schema_version": analysis.analysis_version,
+                    "type": "daily_report",
+                    "report_date": day.isoformat(),
+                    "report_path": str(report_path),
+                    "report_status": "final",
+                    "source_fingerprint": snapshot.source_fingerprint,
+                    "total_hours": round(analysis.total_hours, 2),
+                    "effective_hours": round(analysis.effective_hours, 2),
+                    "deep_work_hours": round(analysis.deep_work_hours, 2),
+                    "focus_score": analysis.focus_score,
+                    "switch_count": analysis.switch_count,
+                    "task_switch_count": analysis.task_switch_count,
+                    "analysis_version": analysis.analysis_version,
+                    "task_coverage": round(analysis.task_coverage, 3),
+                    "focus_confidence": analysis.focus_confidence,
+                    "focus_switch_source": analysis.focus_switch_source,
+                },
+            ),
+        )
+    except Exception as error:
+        raise click.ClickException(
+            f"Failed to replace ActivityWatch report event for {day}: {error}"
+        ) from error
+
+
 @main.group()
 def inbox() -> None:
     """View and manage agent inbox items."""
@@ -2404,6 +2755,76 @@ def inbox_accept(item_id: int) -> None:
                 f"Inbox item {item_id} is already {item.get('status')}"
             )
     click.echo(f"已确认 inbox #{item_id}: {item.get('evidence', '')}")
+
+
+@inbox.command("archive-all")
+@click.option("--yes", "confirmed", is_flag=True, help="Skip confirmation")
+def inbox_archive_all(confirmed: bool) -> None:
+    """Archive every currently open inbox item."""
+    from aw_coach.storage import Storage
+
+    if not confirmed:
+        click.confirm("归档全部开放 inbox 项？", abort=True)
+    config = load_config()
+    with Storage(config.db_path) as storage:
+        count = storage.archive_open_inbox_items()
+    click.echo(f"已归档 {count} 条开放 inbox 项。")
+
+
+@main.group()
+def messages() -> None:
+    """View informational coach messages."""
+
+
+@messages.command("list")
+@click.option("--unread", "unread_only", is_flag=True, help="Show unread only")
+@click.option("--limit", default=20, show_default=True)
+def messages_list(unread_only: bool, limit: int) -> None:
+    """List recent informational messages."""
+    from aw_coach.storage import Storage
+
+    config = load_config()
+    with Storage(config.db_path) as storage:
+        items = storage.get_messages(
+            limit=limit,
+            statuses=["unread"] if unread_only else ["unread", "read"],
+        )
+    if not items:
+        click.echo("消息流为空。")
+        return
+    for item in items:
+        click.echo(
+            f"[{item['id']}] {format_local_timestamp(item['timestamp'])} "
+            f"| {item['kind']} | {item['status']} | {item['title']}"
+        )
+        if item.get("body"):
+            click.echo(f"    {item['body']}")
+
+
+@messages.command("read")
+@click.argument("message_id", type=click.IntRange(min=1))
+def messages_read(message_id: int) -> None:
+    """Mark one informational message as read."""
+    from aw_coach.storage import Storage
+
+    config = load_config()
+    with Storage(config.db_path) as storage:
+        updated = storage.mark_messages_read([message_id])
+    if not updated:
+        click.echo(f"消息 #{message_id} 已读或不存在。")
+        return
+    click.echo(f"已将消息 #{message_id} 标记为已读。")
+
+
+@messages.command("read-all")
+def messages_read_all() -> None:
+    """Mark all informational messages as read."""
+    from aw_coach.storage import Storage
+
+    config = load_config()
+    with Storage(config.db_path) as storage:
+        updated = storage.mark_messages_read(all_messages=True)
+    click.echo(f"已将 {updated} 条消息标记为已读。")
 
 
 @main.group()

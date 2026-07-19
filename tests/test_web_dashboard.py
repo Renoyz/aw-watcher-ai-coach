@@ -1,6 +1,7 @@
 """Tests for templated dashboard and interactive correction server."""
 
 import json
+import os
 import sqlite3
 import threading
 from contextlib import closing
@@ -20,6 +21,7 @@ from aw_coach.config import AIConfig, AnalysisConfig, CostConfig, OpenAIConfig
 from aw_coach.rules.engine import RuleResult
 from aw_coach.storage import Storage
 from aw_coach.web.dashboard import dashboard_html, generate_html_dashboard
+from aw_coach.web.data import DashboardConflictError
 from aw_coach.web.helpers import (
     build_activity_heatmap,
     build_daily_overview,
@@ -67,11 +69,90 @@ def _authenticated_opener(server):
     return opener, origin
 
 
+def test_interactive_server_uses_visual_timeline_home_and_keeps_legacy(tmp_path):
+    daily_dir = tmp_path / "daily"
+    daily_dir.mkdir()
+    (daily_dir / "2026-05-30.md").write_text(
+        "# 当日日报\n\n视觉阶段已接入 <script>alert(1)</script>",
+        encoding="utf-8",
+    )
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path,
+        analysis=AnalysisConfig(),
+        screenshot=SimpleNamespace(enabled=True),
+        vision=SimpleNamespace(enabled=True, min_confidence=0.55),
+    )
+    with patch.object(DataCollector, "__init__", lambda self, **kw: None), \
+         patch.object(DataCollector, "fetch_range", return_value=[_slice()]):
+        server = InteractiveReportServer(cfg, date(2026, 5, 30), port=0)
+        server.start()
+        try:
+            opener, _origin = _authenticated_opener(server)
+            with opener.open(server.url, timeout=5) as response:
+                home = response.read().decode("utf-8")
+                csp = response.headers["Content-Security-Policy"]
+            with opener.open(
+                f"{server.url}assets/visual-timeline.css", timeout=5
+            ) as response:
+                css = response.read().decode("utf-8")
+                css_type = response.headers["Content-Type"]
+            with opener.open(
+                f"{server.url}assets/visual-timeline.js", timeout=5
+            ) as response:
+                script = response.read().decode("utf-8")
+                script_type = response.headers["Content-Type"]
+            with opener.open(f"{server.url}legacy.html", timeout=5) as response:
+                legacy = response.read().decode("utf-8")
+            with opener.open(
+                f"{server.url}reports/2026-05-30.html", timeout=5
+            ) as response:
+                report = response.read().decode("utf-8")
+        finally:
+            server.stop()
+
+    assert "视觉工作回顾" in home
+    assert 'body data-default-date="2026-05-30"' in home
+    assert 'href="assets/visual-timeline.css"' in home
+    assert 'src="assets/visual-timeline.js"' in home
+    assert "workbench-sidebar" not in home
+    assert "script-src 'self'" in csp
+    assert "style-src 'self' 'unsafe-inline'" in csp
+    assert css_type == "text/css; charset=utf-8"
+    assert ":root" in css
+    assert script_type == "text/javascript; charset=utf-8"
+    assert "/api/v2/day" in script
+    assert "workbench-sidebar" in legacy
+    assert "/api/corrections" in legacy
+    assert "当日日报" in report
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in report
+    assert "<script>alert(1)</script>" not in report
+
+
 def test_dashboard_templates_are_package_data():
     template_dir = resources.files("aw_coach").joinpath("web", "templates")
 
     assert template_dir.joinpath("dashboard.html").is_file()
+    assert template_dir.joinpath("dashboard_v2.html").is_file()
     assert template_dir.joinpath("report.html").is_file()
+    static_dir = resources.files("aw_coach").joinpath("web", "static")
+    assert static_dir.joinpath("visual-timeline.css").is_file()
+    assert static_dir.joinpath("visual-timeline.js").is_file()
+    script = static_dir.joinpath("visual-timeline.js").read_text(encoding="utf-8")
+    assert ".innerHTML" not in script
+    assert 'if (total < 60) return "<1m"' in script
+    assert "function stageDurationLabel(stage)" in script
+    assert "stage.confidence >= .8 && !stage.needs_review" in script
+    assert "Kimi 视觉分析" in script
+    assert "查看 Kimi 原始返回" in script
+    assert "历史记录仅保留结构化摘要" in script
+    assert "vision-health-summary" in script
+    assert "visual_attempts" in script
+    assert "vision-health" in script
+    stylesheet = static_dir.joinpath("visual-timeline.css").read_text(encoding="utf-8")
+    assert ".visual-analysis" in stylesheet
+    assert ".raw-response pre" in stylesheet
+    assert ".vision-health" in stylesheet
 
 
 def test_generate_html_dashboard_uses_template(tmp_path):
@@ -87,13 +168,38 @@ def test_generate_html_dashboard_uses_template(tmp_path):
 
     html = path.read_text(encoding="utf-8")
     assert path.name == "index.html"
-    assert "AI Coach Dashboard" in html
-    assert "main.py" in html
-    assert "连续专注" in html
-    assert "短暂 AFK" in html
+    assert "视觉工作回顾" in html
+    assert "/api/v2/" not in html
+    assert 'src="assets/visual-timeline.js"' in html
+    assert path.with_name("legacy.html").is_file()
+    assert "main.py" in path.with_name("legacy.html").read_text(encoding="utf-8")
+    assert path.with_name("index-v2.html").is_file()
+    assert path.with_name("assets").joinpath("visual-timeline.css").is_file()
     assert "{{ target_date }}" not in html
     assert "cdn.jsdelivr.net" not in html
     assert "new Chart" not in html
+
+
+def test_generated_service_dashboard_includes_action_center_asset(tmp_path):
+    cfg = SimpleNamespace(reports_dir=tmp_path, db_path=tmp_path / "coach.db")
+
+    path = generate_html_dashboard(
+        cfg,
+        date(2026, 5, 30),
+        _analysis(),
+        slices=[_slice()],
+        rules=[_rule()],
+    )
+
+    html = path.read_text(encoding="utf-8")
+    legacy = path.with_name("legacy.html").read_text(encoding="utf-8")
+    script = path.with_name("action-center.js")
+    assert 'id="show-inbox"' in html
+    assert 'id="show-messages"' in html
+    assert 'id="action-center"' in legacy
+    assert 'src="action-center.js"' in legacy
+    assert script.is_file()
+    assert "/api/inbox/bulk-respond" in script.read_text(encoding="utf-8")
 
 
 def test_interactive_dashboard_contains_correction_script():
@@ -141,6 +247,12 @@ def test_interactive_dashboard_has_workbench_markers_and_privacy_cues():
     assert "/api/visual-timeline" in html
     assert "/api/work-content" in html
     assert 'id="work-content"' in html
+    assert 'id="action-center"' in html
+    assert 'id="message-feed"' in html
+    assert 'id="inbox-open-count"' in html
+    assert 'id="message-unread-count"' in html
+    assert "/api/inbox/bulk-respond" in html
+    assert "/api/messages/read" in html
 
 
 def test_static_dashboard_excludes_interactive_endpoints_and_has_evidence_fallback():
@@ -161,6 +273,8 @@ def test_static_dashboard_excludes_interactive_endpoints_and_has_evidence_fallba
     assert "/api/summary" not in html
     assert "/api/screenshot-events" not in html
     assert "/api/daily-insights" not in html
+    assert 'id="action-center"' not in html
+    assert 'id="message-feed"' not in html
 
 
 def test_static_dashboard_renders_persisted_visual_timeline(tmp_path):
@@ -580,6 +694,62 @@ def test_interactive_server_inbox_response_lifecycle(tmp_path):
         assert storage.get_inbox_item(item_id)["status"] == "accepted"
 
 
+def test_interactive_server_action_center_api(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path,
+        analysis=AnalysisConfig(),
+    )
+    with Storage(cfg.db_path) as storage:
+        first = storage.add_inbox_item("task_confirm", 0.5)
+        second = storage.add_inbox_item("stuck", 0.7)
+        storage.add_message("summary", "AI Coach 摘要", "message body")
+
+    with patch.object(DataCollector, "__init__", lambda self, **kw: None), \
+         patch.object(DataCollector, "fetch_range", return_value=[_slice()]):
+        server = InteractiveReportServer(cfg, date(2026, 5, 30), port=0)
+        server.start()
+        try:
+            opener, origin = _authenticated_opener(server)
+            with opener.open(f"{server.url}api/inbox", timeout=5) as response:
+                inbox = json.loads(response.read())
+            assert inbox["counts"]["open"] == 2
+            assert {item["id"] for item in inbox["items"]} == {first, second}
+
+            with opener.open(f"{server.url}api/messages", timeout=5) as response:
+                messages = json.loads(response.read())
+            assert messages["counts"]["unread"] == 1
+            assert messages["items"][0]["body"] == "message body"
+
+            bulk = request.Request(
+                f"{server.url}api/inbox/bulk-respond",
+                data=json.dumps(
+                    {"ids": [first, second], "action": "accept"}
+                ).encode(),
+                headers={"Content-Type": "application/json", "Origin": origin},
+                method="POST",
+            )
+            with opener.open(bulk, timeout=5) as response:
+                result = json.loads(response.read())
+            assert result["outcomes"]["updated"] == 2
+
+            read_all = request.Request(
+                f"{server.url}api/messages/read",
+                data=json.dumps({"all": True}).encode(),
+                headers={"Content-Type": "application/json", "Origin": origin},
+                method="POST",
+            )
+            with opener.open(read_all, timeout=5) as response:
+                result = json.loads(response.read())
+            assert result["updated"] == 1
+        finally:
+            server.stop()
+
+    with Storage(cfg.db_path) as storage:
+        assert storage.get_inbox_items() == []
+        assert storage.get_message_health()["counts"]["unread"] == 0
+
+
 def test_interactive_server_security_headers_and_body_limit(tmp_path):
     cfg = SimpleNamespace(
         db_path=tmp_path / "coach.db",
@@ -652,6 +822,11 @@ def test_static_report_server_requires_bootstrap_token(tmp_path):
     server = ReportServer(tmp_path, port=0)
     server.start()
     try:
+        assert server.bootstrap_path.read_text(encoding="utf-8").strip() == (
+            server.dashboard_url
+        )
+        if os.name != "nt":  # Windows chmod does not apply Unix permission bits
+            assert server.bootstrap_path.stat().st_mode & 0o777 == 0o600
         with pytest.raises(error.HTTPError) as unauthorized:
             request.urlopen(
                 f"http://127.0.0.1:{server.port}/index.html", timeout=5
@@ -677,5 +852,124 @@ def test_static_report_server_requires_bootstrap_token(tmp_path):
 
         with opener.open(bootstrap_url, timeout=5) as response:
             assert response.read() == b"<h1>private</h1>"
+    finally:
+        server.stop()
+    assert not server.bootstrap_path.exists()
+
+
+def test_static_report_server_exposes_authenticated_action_center_api(tmp_path):
+    (tmp_path / "index.html").write_text("<h1>private</h1>", encoding="utf-8")
+    db_path = tmp_path / "coach.db"
+    with Storage(db_path) as storage:
+        item_id = storage.add_inbox_item("stuck", 0.7)
+        storage.add_message("summary", "Summary", "body")
+    server = ReportServer(tmp_path, port=0, db_path=db_path)
+    server.start()
+    try:
+        opener = request.build_opener(request.HTTPCookieProcessor(CookieJar()))
+        with opener.open(server.dashboard_url, timeout=5):
+            pass
+        origin = f"http://127.0.0.1:{server.port}"
+        with opener.open(f"{origin}/api/inbox", timeout=5) as response:
+            assert json.loads(response.read())["counts"]["open"] == 1
+        with opener.open(f"{origin}/api/messages", timeout=5) as response:
+            assert json.loads(response.read())["counts"]["unread"] == 1
+
+        respond = request.Request(
+            f"{origin}/api/inbox/respond",
+            data=json.dumps({"id": item_id, "action": "accept"}).encode(),
+            headers={"Content-Type": "application/json", "Origin": origin},
+            method="POST",
+        )
+        with opener.open(respond, timeout=5) as response:
+            assert json.loads(response.read())["status"] == "accepted"
+    finally:
+        server.stop()
+
+
+def test_static_report_server_exposes_authenticated_dashboard_v2_api(tmp_path):
+    (tmp_path / "index.html").write_text("<h1>private</h1>", encoding="utf-8")
+
+    class FakeDashboardData:
+        def get_day(self, day):
+            return {"date": day, "stages": [{"id": "stage-1", "version": 0}]}
+
+        def get_stage(self, stage_id, day):
+            return {"stage": {"id": stage_id}, "date": day}
+
+        def get_raw_events(self, day, **_kwargs):
+            return {"date": day, "items": [], "next_cursor": None}
+
+        def get_visual_attempt(self, event_id, day):
+            return {
+                "attempt": {"id": event_id, "error_code": "timeout"},
+                "date": day,
+            }
+
+        def set_stage_key(self, stage_id, day, is_key, version):
+            return {
+                "ok": True,
+                "stage_id": stage_id,
+                "date": day,
+                "is_key": is_key,
+                "version": version + 1,
+            }
+
+        def correct_stage(self, *_args):
+            raise DashboardConflictError("Stage version conflict")
+
+        def undo_correction(self, action_id):
+            return {"ok": True, "id": action_id, "status": "undone"}
+
+        def generate_summary(self, day):
+            return {"ok": True, "date": day, "summary": "done"}
+
+    server = ReportServer(tmp_path, port=0, config=SimpleNamespace())
+    server.dashboard_data = FakeDashboardData()
+    server.start()
+    try:
+        opener = request.build_opener(request.HTTPCookieProcessor(CookieJar()))
+        with opener.open(server.dashboard_url, timeout=5):
+            pass
+        origin = f"http://127.0.0.1:{server.port}"
+        with opener.open(
+            f"{origin}/api/v2/day?date=2026-07-15", timeout=5
+        ) as response:
+            payload = json.loads(response.read())
+        assert payload["stages"][0]["id"] == "stage-1"
+        with opener.open(
+            f"{origin}/api/v2/visual-attempts/7?date=2026-07-15", timeout=5
+        ) as response:
+            attempt = json.loads(response.read())
+        assert attempt["attempt"] == {"id": 7, "error_code": "timeout"}
+
+        mark_key = request.Request(
+            f"{origin}/api/v2/stages/stage-1/key",
+            data=json.dumps(
+                {"date": "2026-07-15", "is_key": True, "version": 0}
+            ).encode(),
+            headers={"Content-Type": "application/json", "Origin": origin},
+            method="POST",
+        )
+        with opener.open(mark_key, timeout=5) as response:
+            assert json.loads(response.read())["version"] == 1
+
+        correction = request.Request(
+            f"{origin}/api/v2/stages/stage-1/corrections",
+            data=json.dumps(
+                {
+                    "date": "2026-07-15",
+                    "corrected_type": "programming",
+                    "scope": "event",
+                    "version": 0,
+                }
+            ).encode(),
+            headers={"Content-Type": "application/json", "Origin": origin},
+            method="POST",
+        )
+        with pytest.raises(error.HTTPError) as stale:
+            opener.open(correction, timeout=5)
+        with closing(stale.value) as response:
+            assert response.code == 409
     finally:
         server.stop()

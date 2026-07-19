@@ -1,8 +1,9 @@
-"""Temporary interactive web server for dashboard corrections."""
+"""Unified interactive web server for the AI Coach dashboard."""
 
 from __future__ import annotations
 
 import hmac
+import html as html_lib
 import json
 import logging
 import secrets
@@ -12,6 +13,7 @@ from datetime import date as date_type
 from datetime import datetime
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from importlib import resources
 from typing import Any, Dict, List, Optional
 from urllib.parse import parse_qs, urlencode, urlparse
 
@@ -24,7 +26,12 @@ from aw_coach.rules.engine import RuleEngine
 from aw_coach.storage import Storage
 from aw_coach.time_utils import format_local_timestamp, parse_stored_timestamp
 from aw_coach.vision_timeline import build_visual_timeline
-from aw_coach.web.dashboard import dashboard_html
+from aw_coach.web.dashboard import dashboard_html, render_template
+from aw_coach.web.data import (
+    DashboardConflictError,
+    DashboardDataService,
+    DashboardNotFoundError,
+)
 from aw_coach.web.helpers import build_slice_timeline
 
 logger = logging.getLogger(__name__)
@@ -42,7 +49,21 @@ class InteractiveReportServer:
         self.port = port
         self._httpd: Optional[ThreadingHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
-        self._html = ""
+        self._home_html = render_template(
+            "dashboard_v2.html", {"target_date": target.isoformat()}
+        )
+        self._legacy_html = ""
+        static_dir = resources.files("aw_coach").joinpath("web").joinpath("static")
+        self._assets = {
+            "/assets/visual-timeline.css": (
+                static_dir.joinpath("visual-timeline.css").read_bytes(),
+                "text/css; charset=utf-8",
+            ),
+            "/assets/visual-timeline.js": (
+                static_dir.joinpath("visual-timeline.js").read_bytes(),
+                "text/javascript; charset=utf-8",
+            ),
+        }
         self._slices: List[Any] = []
         self._rules: List[Any] = []
         self._analysis: Optional[Any] = None
@@ -53,6 +74,7 @@ class InteractiveReportServer:
         self._bootstrap_lock = threading.Lock()
         self._script_nonce = secrets.token_urlsafe(24)
         self._refresh_lock = threading.RLock()
+        self.dashboard_data = DashboardDataService(config)
 
     @property
     def url(self) -> str:
@@ -97,7 +119,7 @@ class InteractiveReportServer:
             ]
             analysis = PatternAnalyzer(self.config.analysis).analyze(slices, rules)
             timeline = build_slice_timeline(slices, rules)
-            html = dashboard_html(
+            legacy_html = dashboard_html(
                 self.config,
                 self.target,
                 analysis,
@@ -110,7 +132,7 @@ class InteractiveReportServer:
             self._rules = rules
             self._analysis = analysis
             self._timeline_by_id = {item["id"]: item for item in timeline}
-            self._html = html
+            self._legacy_html = legacy_html
 
     def start(self) -> None:
         if self._httpd is not None:
@@ -124,14 +146,40 @@ class InteractiveReportServer:
                 if not self._authorize_request():
                     return
                 path = urlparse(self.path).path
-                if path in {"/", "/index.html"}:
+                if path.startswith("/api/v2/"):
+                    try:
+                        self._send_json(server.get_dashboard_v2(self.path))
+                    except DashboardNotFoundError as e:
+                        self._send_json({"error": str(e)}, status=404)
+                    except (TypeError, ValueError) as e:
+                        self._send_json({"error": str(e)}, status=400)
+                    except Exception:
+                        logger.exception("Dashboard V2 read failed")
+                        self._send_json(
+                            {"error": "Dashboard data unavailable"}, status=500
+                        )
+                    return
+                if path in {"/", "/index.html", "/index-v2.html"}:
+                    self._send_html(server._home_html)
+                    return
+                if path == "/legacy.html":
                     try:
                         server.refresh()
                     except Exception:
                         logger.exception("Dashboard refresh failed")
                         self._send_json({"error": "Dashboard refresh failed"}, status=503)
                         return
-                    self._send_html(server._html)
+                    self._send_html(server._legacy_html)
+                    return
+                if path in server._assets:
+                    body, content_type = server._assets[path]
+                    self._send_bytes(body, content_type)
+                    return
+                if path.startswith("/reports/"):
+                    try:
+                        self._send_html(server.get_report_page(path))
+                    except DashboardNotFoundError:
+                        self.send_error(404)
                     return
                 if path == "/api/timeline":
                     try:
@@ -146,13 +194,30 @@ class InteractiveReportServer:
                     storage = Storage(server.config.db_path)
                     try:
                         items = storage.get_inbox_items(limit=50)
+                        health = storage.get_inbox_health()
+                        for item in items:
+                            item["local_timestamp"] = format_local_timestamp(
+                                item["timestamp"]
+                            )
+                            item["local_last_seen"] = format_local_timestamp(
+                                item.get("last_seen_at") or item["timestamp"]
+                            )
+                    finally:
+                        storage.close()
+                    self._send_json({"items": items, "counts": health["counts"]})
+                    return
+                if path == "/api/messages":
+                    storage = Storage(server.config.db_path)
+                    try:
+                        items = storage.get_messages(limit=50)
+                        health = storage.get_message_health()
                         for item in items:
                             item["local_timestamp"] = format_local_timestamp(
                                 item["timestamp"]
                             )
                     finally:
                         storage.close()
-                    self._send_json({"items": items})
+                    self._send_json({"items": items, "counts": health["counts"]})
                     return
                 if path == "/api/tasks":
                     storage = Storage(server.config.db_path)
@@ -209,6 +274,19 @@ class InteractiveReportServer:
                 if payload is None:
                     return
                 path = urlparse(self.path).path
+                if path.startswith("/api/v2/"):
+                    try:
+                        self._send_json(server.update_dashboard_v2(path, payload))
+                    except DashboardConflictError as e:
+                        self._send_json({"error": str(e)}, status=409)
+                    except DashboardNotFoundError as e:
+                        self._send_json({"error": str(e)}, status=404)
+                    except (TypeError, ValueError) as e:
+                        self._send_json({"error": str(e)}, status=400)
+                    except Exception:
+                        logger.exception("Dashboard V2 update failed")
+                        self._send_json({"error": "Dashboard update failed"}, status=500)
+                    return
                 if path == "/api/summary":
                     try:
                         server.refresh()
@@ -262,6 +340,75 @@ class InteractiveReportServer:
                         self._send_json({"error": "Inbox update failed"}, status=500)
                     return
 
+                if path == "/api/inbox/bulk-respond":
+                    try:
+                        raw_ids = payload.get("ids")
+                        if not isinstance(raw_ids, list) or not raw_ids or len(raw_ids) > 50:
+                            raise ValueError("ids must be a non-empty list of at most 50 items")
+                        if any(
+                            isinstance(item_id, bool)
+                            or not isinstance(item_id, int)
+                            or item_id <= 0
+                            for item_id in raw_ids
+                        ):
+                            raise ValueError("ids must contain positive integers")
+                        action = str(payload.get("action", "")).strip().lower()
+                        action = {"accept": "accepted", "dismiss": "dismissed"}.get(
+                            action, action
+                        )
+                        if action not in {"accepted", "dismissed"}:
+                            raise ValueError("action must be accept or dismiss")
+                        storage = Storage(server.config.db_path)
+                        try:
+                            outcomes = storage.resolve_inbox_items(raw_ids, action)
+                        finally:
+                            storage.close()
+                        self._send_json(
+                            {"ok": True, "status": action, "outcomes": outcomes}
+                        )
+                    except (ValueError, TypeError) as e:
+                        self._send_json({"error": str(e)}, status=400)
+                    except Exception:
+                        logger.exception("Inbox bulk response API failed")
+                        self._send_json({"error": "Inbox update failed"}, status=500)
+                    return
+
+                if path == "/api/messages/read":
+                    try:
+                        mark_all = payload.get("all") is True
+                        raw_ids = payload.get("ids", [])
+                        if not mark_all:
+                            if (
+                                not isinstance(raw_ids, list)
+                                or not raw_ids
+                                or len(raw_ids) > 50
+                            ):
+                                raise ValueError(
+                                    "ids must be a non-empty list of at most 50 items"
+                                )
+                            if any(
+                                isinstance(item_id, bool)
+                                or not isinstance(item_id, int)
+                                or item_id <= 0
+                                for item_id in raw_ids
+                            ):
+                                raise ValueError("ids must contain positive integers")
+                        storage = Storage(server.config.db_path)
+                        try:
+                            updated = storage.mark_messages_read(
+                                raw_ids if not mark_all else None,
+                                all_messages=mark_all,
+                            )
+                        finally:
+                            storage.close()
+                        self._send_json({"ok": True, "updated": updated})
+                    except (ValueError, TypeError) as e:
+                        self._send_json({"error": str(e)}, status=400)
+                    except Exception:
+                        logger.exception("Message read API failed")
+                        self._send_json({"error": "Message update failed"}, status=500)
+                    return
+
                 if path != "/api/corrections":
                     self.send_error(404)
                     return
@@ -295,8 +442,8 @@ class InteractiveReportServer:
                 self.send_header(
                     "Content-Security-Policy",
                     "default-src 'none'; "
-                    f"script-src 'nonce-{server._script_nonce}'; "
-                    "style-src 'unsafe-inline'; connect-src 'self'; "
+                    f"script-src 'self' 'nonce-{server._script_nonce}'; "
+                    "style-src 'self' 'unsafe-inline'; connect-src 'self'; "
                     "img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; "
                     "form-action 'none'",
                 )
@@ -401,11 +548,19 @@ class InteractiveReportServer:
 
             def _send_html(self, body: str, status: int = 200) -> None:
                 data = body.encode("utf-8")
+                self._send_bytes(data, "text/html; charset=utf-8", status)
+
+            def _send_bytes(
+                self,
+                body: bytes,
+                content_type: str,
+                status: int = 200,
+            ) -> None:
                 self.send_response(status)
-                self.send_header("Content-Type", "text/html; charset=utf-8")
-                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
-                self.wfile.write(data)
+                self.wfile.write(body)
 
             def _send_json(self, body: dict, status: int = 200) -> None:
                 data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -467,6 +622,97 @@ class InteractiveReportServer:
             "original_type": source_rule.activity_type,
             "corrected_type": corrected_type,
         }
+
+    def get_report_page(self, path: str) -> str:
+        prefix = "/reports/"
+        suffix = ".html"
+        if not path.startswith(prefix) or not path.endswith(suffix):
+            raise DashboardNotFoundError("Daily report not found")
+        day = path[len(prefix) : -len(suffix)]
+        try:
+            target = date_type.fromisoformat(day)
+        except ValueError as exc:
+            raise DashboardNotFoundError("Daily report not found") from exc
+        report_path = self.config.reports_dir / "daily" / f"{target.isoformat()}.md"
+        try:
+            markdown = report_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            raise DashboardNotFoundError("Daily report not found") from exc
+        return render_template(
+            "report.html",
+            {
+                "target_date": target.isoformat(),
+                "report_markdown": html_lib.escape(markdown, quote=True),
+            },
+        )
+
+    def get_dashboard_v2(self, raw_path: str) -> dict:
+        parsed = urlparse(raw_path)
+        path = parsed.path
+        query = parse_qs(parsed.query)
+        day = str(query.get("date", [self.target.isoformat()])[-1])
+        if path == "/api/v2/day":
+            return self.dashboard_data.get_day(day)
+        if path == "/api/v2/raw-events":
+            return self.dashboard_data.get_raw_events(
+                day,
+                cursor=str(query.get("cursor", [""])[-1]),
+                limit=int(query.get("limit", ["50"])[-1]),
+                query=str(query.get("q", [""])[-1]),
+            )
+        parts = path.strip("/").split("/")
+        if len(parts) == 4 and parts[:3] == ["api", "v2", "visual-attempts"]:
+            return self.dashboard_data.get_visual_attempt(int(parts[3]), day)
+        if len(parts) == 4 and parts[:3] == ["api", "v2", "stages"]:
+            return self.dashboard_data.get_stage(parts[3], day)
+        raise DashboardNotFoundError("Dashboard endpoint not found")
+
+    def update_dashboard_v2(self, path: str, payload: dict) -> dict:
+        parts = path.strip("/").split("/")
+        day = str(payload.get("date") or self.target.isoformat())
+        if (
+            len(parts) == 5
+            and parts[:3] == ["api", "v2", "stages"]
+            and parts[4] == "key"
+        ):
+            is_key = payload.get("is_key")
+            if not isinstance(is_key, bool):
+                raise ValueError("is_key must be a boolean")
+            return self.dashboard_data.set_stage_key(
+                parts[3], day, is_key, self._dashboard_version(payload)
+            )
+        if (
+            len(parts) == 5
+            and parts[:3] == ["api", "v2", "stages"]
+            and parts[4] == "corrections"
+        ):
+            return self.dashboard_data.correct_stage(
+                parts[3],
+                day,
+                str(payload.get("corrected_type") or ""),
+                str(payload.get("scope") or ""),
+                self._dashboard_version(payload),
+            )
+        if (
+            len(parts) == 5
+            and parts[:3] == ["api", "v2", "corrections"]
+            and parts[4] == "undo"
+        ):
+            return self.dashboard_data.undo_correction(int(parts[3]))
+        if (
+            len(parts) == 5
+            and parts[:3] == ["api", "v2", "day"]
+            and parts[4] == "summary"
+        ):
+            return self.dashboard_data.generate_summary(parts[3])
+        raise DashboardNotFoundError("Dashboard endpoint not found")
+
+    @staticmethod
+    def _dashboard_version(payload: dict) -> int:
+        value = payload.get("version")
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError("version must be a non-negative integer")
+        return value
 
     def generate_summary(self) -> dict:
         if self._analysis is None:

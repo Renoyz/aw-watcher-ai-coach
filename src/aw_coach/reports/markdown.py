@@ -107,6 +107,14 @@ def render_visual_activity_details(
             headline.append(f"视觉置信度 {confidence:.2f}")
         lines.append("- " + " · ".join(headline))
 
+        if status == "failed":
+            error_code = str(event.get("vision_error_code") or "unknown")
+            latency_ms = event.get("vision_latency_ms")
+            error_line = f"  - 失败原因：{_visual_error_label(error_code)}"
+            if isinstance(latency_ms, (int, float)) and latency_ms >= 0:
+                error_line += f" · {float(latency_ms) / 1000:.1f}s"
+            lines.append(error_line)
+
         task_label = _clean_visual_text(vision.get("task_label"), 120)
         project_hint = _clean_visual_text(vision.get("project_hint"), 120)
         task_parts = [value for value in (task_label, project_hint) if value]
@@ -172,6 +180,19 @@ def _visual_status_label(status: str, low_confidence: bool) -> str:
     if low_confidence:
         label += "（低置信度）"
     return label
+
+
+def _visual_error_label(code: str) -> str:
+    return {
+        "timeout": "超时",
+        "http_error": "HTTP 错误",
+        "network_error": "网络错误",
+        "invalid_http_json": "HTTP 响应无效",
+        "invalid_response": "响应结构无效",
+        "invalid_model_json": "模型 JSON 无效",
+        "interrupted": "服务中断",
+        "unknown": "未知错误",
+    }.get(code, code or "未知错误")
 
 
 def _visual_event_time(value: Any) -> str:
@@ -338,7 +359,7 @@ class ReportGenerator:
         ai_line = f"| AI 协作占比 | {ai_ratio} |\n" if ai_ratio else ""
         primary_switches = (
             analysis.task_switch_count
-            if analysis.task_switch_count
+            if analysis.focus_switch_source == "task"
             else analysis.switch_count
         )
         switch_line = f"| 任务切换 | {primary_switches} 次 |\n"
@@ -347,12 +368,19 @@ class ReportGenerator:
             if analysis.switch_count != analysis.task_switch_count
             else ""
         )
+        confidence_labels = {"high": "高", "medium": "中", "low": "低"}
+        confidence = confidence_labels.get(
+            analysis.focus_confidence, analysis.focus_confidence
+        )
         return f"""## 今日概览
 
 | 指标 | 数值 |
 |------|------|
 | 有效工作时长 | {analysis.effective_hours:.1f}h |
 | 专注得分 | {analysis.focus_score}/100 |
+| 专注口径 | Focus v{analysis.analysis_version} · {analysis.focus_switch_source} |
+| 任务覆盖率 | {analysis.task_coverage * 100:.0f}% |
+| 专注置信度 | {confidence} |
 {productivity_line}{ai_line}{switch_line}{activity_switch_line}"""
 
     def _project_breakdown_section(
@@ -402,15 +430,19 @@ class ReportGenerator:
     def _inbox_section(self, inbox_items: Optional[List[dict]]) -> str:
         if not inbox_items:
             return ""
-        lines = ["## 待处理建议 (Inbox)", ""]
+        lines = ["## 待处理行动项", ""]
         for item in inbox_items[:5]:
             signal = item.get("signal_type", "signal")
+            item_id = item.get("id", "?")
+            occurrences = max(1, int(item.get("occurrence_count", 1) or 1))
             evidence = item.get("evidence", "")
             if len(evidence) > 60:
                 evidence = evidence[:57] + "..."
-            lines.append(f"- [{signal}] {evidence}")
+            lines.append(
+                f"- [#{item_id} · {signal} · {occurrences} 次] {evidence}"
+            )
         lines.append("")
-        lines.append("运行 `aw-coach inbox list` 查看并处理。")
+        lines.append("在 Dashboard 中处理，或运行 `aw-coach inbox list`。")
         return "\n".join(lines)
 
     def _suggestions_section(self, analysis: AnalysisResult, use_ai: bool = False) -> str:
@@ -456,6 +488,15 @@ class ReportGenerator:
         if not daily_results:
             return "# 周报\n\n暂无数据"
 
+        # Scores from different focus formulas are not comparable.  A weekly
+        # report therefore uses only the newest analysis version present.
+        newest_version = max(result.analysis_version for result in daily_results)
+        daily_results = [
+            result
+            for result in daily_results
+            if result.analysis_version == newest_version
+        ]
+
         total_effective = sum(a.effective_hours for a in daily_results)
         avg_focus = int(sum(a.focus_score for a in daily_results) / len(daily_results))
         avg_productivity = int(
@@ -485,6 +526,23 @@ class ReportGenerator:
             switch_count=total_switches,
             activity_breakdown=dict(merged_breakdown),
             hourly_scores=[],
+            analysis_version=newest_version,
+            task_coverage=(
+                sum(item.task_coverage for item in daily_results)
+                / len(daily_results)
+            ),
+            focus_confidence=(
+                "low"
+                if any(item.focus_confidence == "low" for item in daily_results)
+                else "medium"
+                if any(item.focus_confidence == "medium" for item in daily_results)
+                else "high"
+            ),
+            focus_switch_source=(
+                "task"
+                if all(item.focus_switch_source == "task" for item in daily_results)
+                else "activity"
+            ),
         )
 
         return f"""# 周报 - {week_start.isoformat()} 起

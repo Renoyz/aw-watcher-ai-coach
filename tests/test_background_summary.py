@@ -8,6 +8,7 @@ from datetime import datetime, timedelta
 from threading import Lock
 from types import SimpleNamespace
 from typing import Optional
+from unittest.mock import Mock
 
 from aw_coach.ai.base import ClassificationResult
 from aw_coach.analyzer import AnalysisResult
@@ -184,6 +185,31 @@ class TestBackgroundSummary:
         assert scheduler._summary_future is None
         assert scheduler._pending_summary_delivery is None
 
+    def test_silent_final_summary_updates_report_without_delivery(self):
+        scheduler = CoachScheduler.__new__(CoachScheduler)
+        future = Future()
+        future.set_result("final AI summary")
+        scheduler._summary_future = future
+        received = []
+        scheduler._pending_summary_delivery = {
+            "kind": "daily_report_finalization",
+            "title": "final",
+            "fallback_body": "deterministic",
+            "now": datetime(2026, 6, 18, 9, 0),
+            "detail_url": None,
+            "silent": True,
+            "prefer_notify": False,
+            "deliver_result": False,
+            "on_result": lambda body, used_ai: received.append((body, used_ai)),
+        }
+        scheduler._deliver_summary = Mock()
+
+        scheduler._poll_summary_future()
+
+        scheduler._deliver_summary.assert_not_called()
+        assert received == [("final AI summary", True)]
+        assert scheduler._pending_summary_delivery is None
+
     def test_summary_notify_success_records_delivery_without_inbox(self, tmp_path, monkeypatch):
         scheduler = _scheduler_for_delivery(tmp_path)
         sent = []
@@ -201,6 +227,10 @@ class TestBackgroundSummary:
 
         assert sent == [("AI Coach 摘要", "body")]
         assert scheduler.storage.get_inbox_items() == []
+        messages = scheduler.storage.get_messages()
+        assert len(messages) == 1
+        assert messages[0]["kind"] == "summary"
+        assert messages[0]["body"] == "body"
         logs = scheduler.storage.get_recent_delivery_logs()
         assert logs[0]["kind"] == "summary"
         assert logs[0]["channel"] == "notify"
@@ -236,7 +266,7 @@ class TestBackgroundSummary:
         assert logs[0]["status"] == "sent"
         assert scheduler._notification_gate.notifications_today == 0
 
-    def test_notify_suppression_falls_back_to_inbox(self, tmp_path):
+    def test_information_notify_suppression_stays_in_message_feed(self, tmp_path):
         scheduler = _scheduler_for_delivery(
             tmp_path,
             policy=PolicyConfig(quiet_hours_start="22:00", quiet_hours_end="08:00"),
@@ -249,14 +279,16 @@ class TestBackgroundSummary:
             now=datetime(2026, 6, 17, 23, 0),
         )
 
-        inbox = scheduler.storage.get_inbox_items()
-        assert len(inbox) == 1
-        assert "quiet_hours" in inbox[0]["reason"]
+        assert scheduler.storage.get_inbox_items() == []
+        messages = scheduler.storage.get_messages()
+        assert len(messages) == 1
+        assert messages[0]["kind"] == "daily_report"
+        assert messages[0]["body"] == "body"
         logs = scheduler.storage.get_recent_delivery_logs(limit=2)
-        assert logs[0]["channel"] == "inbox"
-        assert logs[0]["status"] == "sent"
-        assert logs[1]["channel"] == "notify"
-        assert logs[1]["status"] == "suppressed"
+        assert logs[0]["channel"] == "notify"
+        assert logs[0]["status"] == "suppressed"
+        assert logs[1]["channel"] == "feed"
+        assert logs[1]["status"] == "sent"
 
     def test_classify_slices_rule_only_skips_classifier(self):
         scheduler = CoachScheduler.__new__(CoachScheduler)
@@ -640,6 +672,44 @@ class TestBackgroundSummary:
         assert [row["kind"] for row in rows] == ["fresh"]
         assert rows[0]["source_version"] == SOURCE_VERSION
 
+    def test_daily_insights_rebuild_when_snapshot_fingerprint_changes(
+        self, tmp_path, monkeypatch
+    ):
+        scheduler = _scheduler_for_delivery(tmp_path)
+        day = "2026-06-17"
+        scheduler.storage.save_daily_insights(
+            day,
+            [
+                DailyInsight(
+                    date=day,
+                    kind="old",
+                    title="old",
+                    body="old",
+                    source_fingerprint="before",
+                )
+            ],
+        )
+        monkeypatch.setattr(
+            "aw_coach.daily_insights.generate_daily_insights",
+            lambda report_date, storage, analysis: [
+                DailyInsight(
+                    date=day,
+                    kind="fresh",
+                    title="fresh",
+                    body="fresh",
+                )
+            ],
+        )
+
+        rows = scheduler._get_or_generate_daily_insights(
+            datetime.fromisoformat(day).date(),
+            _analysis(),
+            source_fingerprint="after",
+        )
+
+        assert [row["kind"] for row in rows] == ["fresh"]
+        assert rows[0]["source_fingerprint"] == "after"
+
     def test_message_delivery_is_idempotent_within_same_tick(self, tmp_path):
         scheduler = _scheduler_for_delivery(tmp_path)
         now = datetime(2026, 6, 17, 10, 0)
@@ -659,6 +729,30 @@ class TestBackgroundSummary:
         logs = scheduler.storage.get_recent_delivery_logs()
         assert len(logs) == 1
         assert logs[0]["dedupe_key"]
+
+    def test_action_delivery_semantically_collapses_later_occurrence(self, tmp_path):
+        scheduler = _scheduler_for_delivery(tmp_path)
+        first = datetime(2026, 6, 17, 10, 0)
+
+        for now, body in (
+            (first, "first evidence"),
+            (first + timedelta(hours=2), "latest evidence"),
+        ):
+            scheduler._deliver_message(
+                kind="stuck",
+                title="AI Coach · stuck",
+                body=body,
+                severity=0.6,
+                reason="medium",
+                now=now,
+                delivery="inbox",
+                semantic_key="stuck:task-1",
+            )
+
+        items = scheduler.storage.get_inbox_items()
+        assert len(items) == 1
+        assert items[0]["occurrence_count"] == 2
+        assert items[0]["evidence"] == "latest evidence"
 
     def test_user_task_confirmation_is_not_overwritten_by_daemon(self, tmp_path):
         scheduler = CoachScheduler.__new__(CoachScheduler)
