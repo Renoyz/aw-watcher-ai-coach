@@ -5,7 +5,10 @@ These tests mock `subprocess.run` to avoid actually calling `ps`.
 
 from __future__ import annotations
 
+import os
 from unittest.mock import MagicMock, patch
+
+import pytest
 
 from aw_coach.process_context import (
     _find_terminal_foreground_cmd,
@@ -91,6 +94,7 @@ class TestFindTerminalForegroundCmd:
 # get_terminal_foreground_command
 # ---------------------------------------------------------------------------
 
+@pytest.mark.skipif(os.name == "nt", reason="ps-based detection is POSIX-only")
 class TestGetTerminalForegroundCommand:
     @patch("aw_coach.process_context.subprocess.run")
     def test_returns_command(self, mock_run):

@@ -151,10 +151,10 @@ class TestGetGitContextForProject:
 class TestCandidatePaths:
     def test_candidates_generated(self, fake_home: Path):
         candidates = _candidate_paths_from_project_name("x_system")
-        strs = [str(c) for c in candidates]
+        strs = [str(c).replace("\\", "/") for c in candidates]
         assert any("projects/x_system" in s for s in strs)
         assert any("workspace/x_system" in s for s in strs)
-        assert any(str(fake_home / "x_system") in s for s in strs)
+        assert any(str(fake_home / "x_system").replace("\\", "/") in s for s in strs)
 
 
 class TestGitContextDataclass:

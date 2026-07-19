@@ -1,5 +1,6 @@
 """Tests for CLI entry point."""
 
+import os
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -560,6 +561,7 @@ def test_debug_day_outputs_replay_stages(tmp_path):
 def test_health_command_reads_local_state(tmp_path):
     cfg = SimpleNamespace(
         db_path=tmp_path / "coach.db",
+        data_dir=tmp_path,
         report=ReportConfig(),
         cost=CostConfig(monthly_budget_usd=5.0),
     )
@@ -639,7 +641,8 @@ def test_config_set_writes_values(monkeypatch, tmp_path):
     config = load_config(config_path=Path(config_path))
     assert config.ai.backend == "hybrid"
     assert config.cost.monthly_budget_usd == 12.5
-    assert config_path.stat().st_mode & 0o777 == 0o600
+    if os.name != "nt":  # Windows chmod does not apply Unix permission bits
+        assert config_path.stat().st_mode & 0o777 == 0o600
 
 
 def test_config_set_redacts_secret_and_preserves_cron_tables(monkeypatch, tmp_path):

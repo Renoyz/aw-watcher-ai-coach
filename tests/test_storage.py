@@ -1,6 +1,7 @@
 """Tests for SQLite storage layer."""
 
 import json
+import os
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
@@ -219,7 +220,8 @@ class TestStorageInit:
         assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 13
         backups = list(tmp_path.glob("legacy-v11.db.bak-v11-*"))
         assert len(backups) == 1
-        assert backups[0].stat().st_mode & 0o777 == 0o600
+        if os.name != "nt":  # Windows chmod does not apply Unix permission bits
+            assert backups[0].stat().st_mode & 0o777 == 0o600
         with closing(sqlite3.connect(backups[0])) as backup:
             assert backup.execute("PRAGMA user_version").fetchone()[0] == 11
             assert backup.execute("SELECT COUNT(*) FROM batch_queue").fetchone()[0] == 3
@@ -242,7 +244,8 @@ class TestStorageInit:
         ).fetchone()
         assert screenshot["ocr_text"] is None
         assert screenshot["vision_json"] == "{}"
-        assert db_path.stat().st_mode & 0o777 == 0o600
+        if os.name != "nt":  # Windows chmod does not apply Unix permission bits
+            assert db_path.stat().st_mode & 0o777 == 0o600
 
     def test_rejects_unknown_newer_schema_without_backup(self, tmp_path):
         db_path = tmp_path / "future.db"

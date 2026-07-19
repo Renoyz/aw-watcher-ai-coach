@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -245,7 +246,10 @@ def get_terminal_foreground_command() -> Optional[Tuple[str, str]]:
 
     Returns (command_name, full_args) or None.
     Safe to call frequently (lightweight `ps` invocation).
+    POSIX-only: returns None on Windows, where `ps`/`os.getuid` are unavailable.
     """
+    if sys.platform == "win32":
+        return None
     try:
         result = subprocess.run(
             ["ps", "-u", str(os.getuid()), "-o", "pid,ppid,comm,args", "--no-headers"],
@@ -263,6 +267,9 @@ def get_terminal_foreground_command() -> Optional[Tuple[str, str]]:
 
 
 def _get_user_processes() -> Optional[List[Tuple[int, int, str, str]]]:
+    """List the current user's processes via `ps`. POSIX-only: None on Windows."""
+    if sys.platform == "win32":
+        return None
     try:
         result = subprocess.run(
             ["ps", "-u", str(os.getuid()), "-o", "pid,ppid,comm,args", "--no-headers"],

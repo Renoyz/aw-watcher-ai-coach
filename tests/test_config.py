@@ -271,6 +271,7 @@ def test_expired_daily_task_override_is_ignored(tmp_path):
     assert config.tasks.user_task_label == ""
 
 
+@pytest.mark.skipif(os.name == "nt", reason="Unix permission bits are not supported on Windows")
 def test_existing_config_permissions_are_restricted(tmp_path):
     from aw_coach.config import load_config
 
