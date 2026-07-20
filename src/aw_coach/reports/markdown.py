@@ -2,15 +2,28 @@
 
 from __future__ import annotations
 
-import json
 from collections import defaultdict
 from datetime import date
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from aw_coach.analyzer import AnalysisResult
 from aw_coach.config import Config
 from aw_coach.daily_insights import render_daily_insights
+from aw_coach.reports.quality import (
+    visual_confidence,
+    visual_quality,
+    visual_result,
+    visual_screen_state,
+)
 from aw_coach.reports.suggestions import generate_rule_suggestions
+from aw_coach.work_content_summary import (
+    is_generic_next_step,
+    is_generic_work_title,
+)
+
+AUDIT_HEADING = "## 审计详情"
+UNASSIGNED_PROJECT_LABELS = {"未归属项目", "未归属任务", "unknown"}
+CONFIDENCE_LABELS = {"high": "高", "medium": "中", "low": "低"}
 
 
 def _bar(value: float, max_value: float, width: int = 20) -> str:
@@ -21,12 +34,7 @@ def _bar(value: float, max_value: float, width: int = 20) -> str:
 
 
 def _energy_emoji(score: int, median: Optional[float] = None) -> str:
-    if median is not None:
-        if score >= median + 10:
-            return "🟢"
-        if score <= median - 10:
-            return "🔴"
-        return "🟡"
+    del median  # Kept for compatibility; report colours use absolute thresholds.
     if score >= 70:
         return "🟢"
     if score >= 50:
@@ -48,54 +56,43 @@ def render_visual_activity_details(
     events: List[dict],
     *,
     min_confidence: float = 0.55,
+    heading_level: int = 2,
 ) -> str:
     """Render persisted visual events without exposing raw screenshot evidence."""
     ordered = sorted(
         events,
         key=lambda item: (str(item.get("timestamp") or ""), int(item.get("id") or 0)),
     )
+    heading = "#" * max(2, min(heading_level, 6)) + " 视觉活动明细"
     if not ordered:
-        return "## 视觉活动明细\n\n今日无视觉事件。"
+        return f"{heading}\n\n今日无视觉事件。"
 
-    status_counts = {
-        "ok": 0,
-        "failed": 0,
-        "pending": 0,
-        "disabled": 0,
-        "unknown": 0,
-    }
-    low_confidence = 0
+    quality_counts: Dict[str, int] = defaultdict(int)
     normalized = []
     for event in ordered:
         status = str(event.get("vision_status") or "unknown").lower()
-        if status not in status_counts:
-            status = "unknown"
-        status_counts[status] += 1
-        vision = _visual_result(event)
-        confidence = _optional_float(vision.get("confidence"))
-        is_low_confidence = (
-            status == "ok"
-            and (confidence is None or confidence < min_confidence)
-        )
-        if is_low_confidence:
-            low_confidence += 1
-        normalized.append((event, status, vision, confidence, is_low_confidence))
+        vision = visual_result(event)
+        confidence = visual_confidence(event)
+        quality = visual_quality(event, min_confidence=min_confidence)
+        quality_counts[quality] += 1
+        normalized.append((event, status, vision, confidence, quality))
 
     lines = [
-        "## 视觉活动明细",
+        heading,
         "",
         (
-            f"共 {len(ordered)} 条：成功 {status_counts['ok']}"
-            f"（低置信度 {low_confidence}），"
-            f"失败 {status_counts['failed']}，"
-            f"处理中 {status_counts['pending']}，"
-            f"本地分析 {status_counts['disabled']}，"
-            f"未知 {status_counts['unknown']}。"
+            f"共 {len(ordered)} 条：可用 {quality_counts['usable']}，"
+            f"低置信度 {quality_counts['low_confidence']}，"
+            f"无有效画面 {quality_counts['unavailable']}，"
+            f"解析失败 {quality_counts['parse_failed']}，"
+            f"处理中 {quality_counts['processing']}，"
+            f"本地记录 {quality_counts['local_only']}，"
+            f"未知 {quality_counts['unknown']}。"
         ),
         "",
     ]
-    for event, status, vision, confidence, is_low_confidence in normalized:
-        status_label = _visual_status_label(status, is_low_confidence)
+    for event, status, vision, confidence, quality in normalized:
+        status_label = _visual_status_label(status, quality)
         headline = [
             _visual_event_time(event.get("timestamp")),
             f"**{status_label}**",
@@ -103,7 +100,7 @@ def render_visual_activity_details(
         category = _clean_visual_text(vision.get("category"), 60)
         if category:
             headline.append(category)
-        if confidence is not None:
+        if status == "ok":
             headline.append(f"视觉置信度 {confidence:.2f}")
         lines.append("- " + " · ".join(headline))
 
@@ -114,6 +111,16 @@ def render_visual_activity_details(
             if isinstance(latency_ms, (int, float)) and latency_ms >= 0:
                 error_line += f" · {float(latency_ms) / 1000:.1f}s"
             lines.append(error_line)
+
+        screen_state = visual_screen_state(event)
+        if screen_state != "unknown":
+            screen_labels = {
+                "active": "活动画面",
+                "locked": "锁屏",
+                "blank": "空白/全黑",
+                "idle": "待机",
+            }
+            lines.append(f"  - 屏幕状态：{screen_labels.get(screen_state, screen_state)}")
 
         task_label = _clean_visual_text(vision.get("task_label"), 120)
         project_hint = _clean_visual_text(vision.get("project_hint"), 120)
@@ -145,20 +152,7 @@ def _daily_insight_kind(item: Any) -> str:
 
 
 def _visual_result(event: Dict[str, Any]) -> Dict[str, Any]:
-    value = event.get("vision")
-    if isinstance(value, dict):
-        return value
-    value = event.get("vision_json")
-    if isinstance(value, dict):
-        return value
-    if isinstance(value, str):
-        try:
-            parsed = json.loads(value)
-        except json.JSONDecodeError:
-            return {}
-        if isinstance(parsed, dict):
-            return parsed
-    return {}
+    return visual_result(event)
 
 
 def _optional_float(value: Any) -> Optional[float]:
@@ -168,18 +162,19 @@ def _optional_float(value: Any) -> Optional[float]:
         return None
 
 
-def _visual_status_label(status: str, low_confidence: bool) -> str:
-    labels = {
-        "ok": "成功",
-        "failed": "失败",
-        "pending": "处理中",
-        "disabled": "本地分析",
+def _visual_status_label(status: str, quality: str) -> str:
+    quality_labels = {
+        "usable": "解析成功",
+        "low_confidence": "解析成功（低置信度）",
+        "unavailable": "无有效画面",
+        "parse_failed": "解析失败",
+        "processing": "处理中",
+        "local_only": "本地记录",
         "unknown": "未知",
     }
-    label = labels[status]
-    if low_confidence:
-        label += "（低置信度）"
-    return label
+    if quality in quality_labels:
+        return quality_labels[quality]
+    return "解析成功" if status == "ok" else "未知"
 
 
 def _visual_error_label(code: str) -> str:
@@ -212,7 +207,9 @@ def _clean_visual_text(value: Any, limit: int) -> str:
     return text[: max(0, limit - 1)].rstrip() + "…"
 
 
-def render_work_content(items: Iterable[Dict[str, Any]]) -> str:
+def render_work_content(
+    items: Iterable[Dict[str, Any]], *, heading_level: int = 2
+) -> str:
     rows = []
     for item in items:
         if not isinstance(item, dict):
@@ -222,9 +219,13 @@ def render_work_content(items: Iterable[Dict[str, Any]]) -> str:
         title = _clean_visual_text(item.get("title") or "Unnamed work block", 120)
         project = _clean_visual_text(item.get("project"), 80)
         summary = _clean_visual_text(item.get("summary") or title, 300)
-        outcome = _clean_visual_text(item.get("outcome"), 80)
+        raw_outcome = str(item.get("outcome") or "").lower()
+        outcome = {"completed": "已完成", "blocked": "受阻"}.get(raw_outcome, "")
         next_step = _clean_visual_text(item.get("next_step"), 240)
-        heading = f"### {start}–{end} · {title}"
+        if is_generic_next_step(next_step):
+            next_step = ""
+        detail_heading = "#" * max(3, min(heading_level + 1, 6))
+        heading = f"{detail_heading} {start}–{end} · {title}"
         if project:
             heading += f" ({project})"
         details = [heading, "", summary]
@@ -235,7 +236,86 @@ def render_work_content(items: Iterable[Dict[str, Any]]) -> str:
         rows.append("\n".join(details))
     if not rows:
         return ""
-    return "## 主要工作内容\n\n" + "\n\n".join(rows)
+    section_heading = "#" * max(2, min(heading_level, 6))
+    return f"{section_heading} 原始工作片段\n\n" + "\n\n".join(rows)
+
+
+def _select_accomplishments(
+    items: Iterable[Dict[str, Any]], *, min_confidence: float = 0.55
+) -> List[Dict[str, Any]]:
+    selected = []
+    for raw in items:
+        if not isinstance(raw, dict):
+            continue
+        title = str(raw.get("title") or "").strip()
+        summary = str(raw.get("summary") or "").strip()
+        project = str(raw.get("project") or "").strip()
+        try:
+            confidence = float(raw.get("confidence") or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        if confidence < min_confidence:
+            continue
+        if is_generic_work_title(title) and not project:
+            continue
+        if not summary or is_generic_work_title(summary):
+            continue
+        selected.append(dict(raw))
+    return sorted(
+        selected,
+        key=lambda item: (
+            -float(item.get("duration_sec") or 0.0),
+            -float(item.get("confidence") or 0.0),
+            str(item.get("started_at") or ""),
+        ),
+    )[:5]
+
+
+def _render_accomplishments(items: Sequence[Dict[str, Any]]) -> str:
+    if not items:
+        return "## 今日成果\n\n暂无足够可靠的成果摘要，请先确认任务归属。"
+    lines = ["## 今日成果", ""]
+    outcome_labels = {"completed": "已完成", "blocked": "受阻"}
+    for item in items:
+        title = _clean_visual_text(item.get("title"), 100)
+        project = _clean_visual_text(item.get("project"), 60)
+        summary = _clean_visual_text(item.get("summary"), 240)
+        label = f"{project} · {title}" if project and project != title else title
+        line = f"- **{label}**"
+        if summary and summary.casefold() != title.casefold():
+            line += f"：{summary}"
+        outcome = outcome_labels.get(str(item.get("outcome") or "").lower())
+        if outcome:
+            line += f" （{outcome}）"
+        lines.append(line)
+    return "\n".join(lines)
+
+
+def _insight_value(item: Any, key: str, default: Any = "") -> Any:
+    if isinstance(item, Mapping):
+        return item.get(key, default)
+    return getattr(item, key, default)
+
+
+def _visual_quality_summary(events: Sequence[dict], min_confidence: float) -> str:
+    if not events:
+        return ""
+    counts: Dict[str, int] = defaultdict(int)
+    for event in events:
+        counts[visual_quality(event, min_confidence=min_confidence)] += 1
+    issues = (
+        counts["low_confidence"]
+        + counts["unavailable"]
+        + counts["parse_failed"]
+    )
+    if not issues:
+        return f"视觉证据 {counts['usable']}/{len(events)} 条可用。"
+    return (
+        f"视觉证据 {counts['usable']}/{len(events)} 条可用；"
+        f"低置信度 {counts['low_confidence']} 条，"
+        f"无有效画面 {counts['unavailable']} 条，"
+        f"解析失败 {counts['parse_failed']} 条。"
+    )
 
 
 class ReportGenerator:
@@ -253,44 +333,62 @@ class ReportGenerator:
         visual_events: Optional[List[dict]] = None,
         work_content_items: Optional[List[dict]] = None,
     ) -> str:
+        min_confidence = float(
+            getattr(getattr(self.config, "vision", None), "min_confidence", 0.55)
+        )
+        insights = [
+            item
+            for item in (daily_insights or [])
+            if visual_events is None
+            or _daily_insight_kind(item) != "screenshot_context"
+        ]
+        accomplishments = _select_accomplishments(
+            work_content_items or [], min_confidence=min_confidence
+        )
+        projects = project_breakdown or {}
         sections = [
             self._header(report_date),
+            self._daily_conclusion(analysis, accomplishments),
+            _render_accomplishments(accomplishments),
+            self._tomorrow_start_card(analysis, accomplishments, insights, inbox_items),
             self._overview_table(analysis),
         ]
-        if project_breakdown is None and analysis.task_breakdown:
-            project_breakdown = analysis.task_breakdown
-        if project_breakdown:
-            sections.append(self._project_breakdown_section(project_breakdown, analysis))
-        work_content_section = render_work_content(work_content_items or [])
-        if work_content_section:
-            sections.append(work_content_section)
+        if projects:
+            sections.append(self._project_breakdown_section(projects, analysis))
         sections.append(self._breakdown_section(analysis))
+        risks = self._risks_and_confirmations(
+            analysis,
+            insights,
+            visual_events or [],
+            min_confidence=min_confidence,
+            use_ai=use_ai,
+        )
+        if risks:
+            sections.append(risks)
+
+        audit_sections = [AUDIT_HEADING, self._audit_metrics(analysis)]
+        work_content_section = render_work_content(
+            work_content_items or [], heading_level=3
+        )
+        if work_content_section:
+            audit_sections.append(work_content_section)
+        audit_sections.append(self._energy_curve(analysis, heading_level=3))
         if visual_events is not None:
-            min_confidence = float(
-                getattr(getattr(self.config, "vision", None), "min_confidence", 0.55)
-            )
-            sections.append(
+            audit_sections.append(
                 render_visual_activity_details(
                     visual_events,
                     min_confidence=min_confidence,
+                    heading_level=3,
                 )
             )
-            daily_insights = [
-                item
-                for item in (daily_insights or [])
-                if _daily_insight_kind(item) != "screenshot_context"
-            ]
-        sections.extend([
-            self._energy_curve(analysis),
-            self._suggestions_section(analysis, use_ai=use_ai),
-        ])
-        insights_section = render_daily_insights(daily_insights or [])
+        insights_section = render_daily_insights(insights)
         if insights_section:
-            sections.append(insights_section)
-        inbox_section = self._inbox_section(inbox_items)
+            audit_sections.append(insights_section.replace("## ", "### ", 1))
+        inbox_section = self._inbox_section(inbox_items, heading_level=3)
         if inbox_section:
-            sections.append(inbox_section)
-        return "\n\n".join(sections)
+            audit_sections.append(inbox_section)
+        sections.append("\n\n".join(part for part in audit_sections if part))
+        return "\n\n".join(part for part in sections if part)
 
     def generate_status(self, analysis: AnalysisResult) -> str:
         lines = ["🧠 AI Coach - 实时状态", "━" * 36]
@@ -339,6 +437,127 @@ class ReportGenerator:
     def _header(self, report_date: date) -> str:
         return f"# 工作效率日报 - {report_date.isoformat()}"
 
+    def _daily_conclusion(
+        self,
+        analysis: AnalysisResult,
+        accomplishments: Sequence[Dict[str, Any]],
+    ) -> str:
+        if accomplishments:
+            labels = []
+            for item in accomplishments[:2]:
+                label = str(item.get("project") or item.get("title") or "").strip()
+                if label and label not in labels:
+                    labels.append(label)
+            lead = "今天主要推进了 " + "、".join(labels) + "。" if labels else ""
+        else:
+            lead = f"今日记录有效工作 {analysis.effective_hours:.1f}h。"
+
+        if analysis.focus_confidence == "low":
+            interpretation = "任务归属覆盖不足，本日报不评价专注表现。"
+        elif analysis.productivity_score >= 70 and analysis.focus_score < 50:
+            interpretation = "记录以生产性活动为主，但连续专注偏弱。"
+        elif analysis.focus_score >= 70:
+            interpretation = "今日专注连续性较好。"
+        else:
+            interpretation = "今日专注表现属于中等水平。"
+        return f"## 今日结论\n\n{lead}{interpretation}"
+
+    def _tomorrow_start_card(
+        self,
+        analysis: AnalysisResult,
+        accomplishments: Sequence[Dict[str, Any]],
+        insights: Sequence[Any],
+        inbox_items: Optional[List[dict]],
+    ) -> str:
+        actions: List[str] = []
+        for item in accomplishments:
+            next_step = str(item.get("next_step") or "").strip()
+            if not is_generic_next_step(next_step) and next_step not in actions:
+                actions.append(next_step)
+            if len(actions) >= 3:
+                break
+        if analysis.focus_confidence != "low":
+            for item in insights:
+                try:
+                    confidence = float(_insight_value(item, "confidence", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    confidence = 0.0
+                suggestion = str(_insight_value(item, "suggestion", "") or "").strip()
+                if confidence >= 0.7 and suggestion and suggestion not in actions:
+                    actions.append(suggestion)
+                if len(actions) >= 3:
+                    break
+        for item in inbox_items or []:
+            if len(actions) >= 3:
+                break
+            evidence = _clean_visual_text(item.get("evidence"), 100)
+            if not evidence:
+                continue
+            action = f"处理 #{item.get('id', '?')}：{evidence}"
+            if action not in actions:
+                actions.append(action)
+
+        if not actions:
+            return "## 明日启动卡\n\n- 暂无可靠下一步，请在 Dashboard 确认主任务。"
+        return "## 明日启动卡\n\n" + "\n".join(
+            f"{index}. {action}" for index, action in enumerate(actions[:3], 1)
+        )
+
+    def _risks_and_confirmations(
+        self,
+        analysis: AnalysisResult,
+        insights: Sequence[Any],
+        visual_events: Sequence[dict],
+        *,
+        min_confidence: float,
+        use_ai: bool,
+    ) -> str:
+        risks: List[str] = []
+        if analysis.focus_confidence == "low":
+            risks.append(
+                f"任务覆盖率仅 {analysis.task_coverage * 100:.0f}%，"
+                "已隐藏最佳时段和行为推断，建议先确认未归属任务。"
+            )
+        else:
+            risks.extend(
+                self._generate_suggestions(
+                    analysis,
+                    is_weekly=False,
+                    use_ai=use_ai,
+                    visual_events=visual_events,
+                    min_visual_confidence=min_confidence,
+                )[:2]
+            )
+            for item in insights:
+                try:
+                    confidence = float(_insight_value(item, "confidence", 0.0) or 0.0)
+                except (TypeError, ValueError):
+                    confidence = 0.0
+                title = str(_insight_value(item, "title", "") or "").strip()
+                if confidence >= 0.7 and title and title not in risks:
+                    risks.append(title)
+                if len(risks) >= 3:
+                    break
+        quality = _visual_quality_summary(visual_events, min_confidence)
+        if quality:
+            risks.append(quality)
+        if not risks:
+            return ""
+        return "## 风险与待确认\n\n" + "\n".join(
+            f"- {item}" for item in risks[:3]
+        )
+
+    def _audit_metrics(self, analysis: AnalysisResult) -> str:
+        return (
+            "### 完整指标口径\n\n"
+            f"- 任务切换：{analysis.task_switch_count} 次\n"
+            f"- 活动类型切换：{analysis.switch_count} 次\n"
+            f"- 专注口径：Focus v{analysis.analysis_version} · "
+            f"{analysis.focus_switch_source}\n"
+            f"- 专注置信度："
+            f"{CONFIDENCE_LABELS.get(analysis.focus_confidence, analysis.focus_confidence)}"
+        )
+
     def _ai_collaboration_ratio(self, analysis: AnalysisResult) -> Optional[str]:
         breakdown = analysis.activity_breakdown
         ai_h = breakdown.get("ai_assisted", 0.0)
@@ -351,86 +570,99 @@ class ReportGenerator:
 
     def _overview_table(self, analysis: AnalysisResult) -> str:
         productivity_line = (
-            f"| 生产力得分 | {analysis.productivity_score}/100 |\n"
+            f"| 生产性活动得分 | {analysis.productivity_score}/100 |\n"
             if analysis.productivity_score > 0
             else ""
         )
         ai_ratio = self._ai_collaboration_ratio(analysis)
-        ai_line = f"| AI 协作占比 | {ai_ratio} |\n" if ai_ratio else ""
+        ai_line = f"| 开发活动中的 AI 协作占比 | {ai_ratio} |\n" if ai_ratio else ""
         primary_switches = (
             analysis.task_switch_count
             if analysis.focus_switch_source == "task"
             else analysis.switch_count
         )
-        switch_line = f"| 任务切换 | {primary_switches} 次 |\n"
-        activity_switch_line = (
-            f"| 活动类型切换 | {analysis.switch_count} 次 |\n"
-            if analysis.switch_count != analysis.task_switch_count
-            else ""
+        switch_label = (
+            "任务切换"
+            if analysis.focus_switch_source == "task"
+            else "活动类型切换"
         )
-        confidence_labels = {"high": "高", "medium": "中", "low": "低"}
-        confidence = confidence_labels.get(
+        switch_line = f"| {switch_label} | {primary_switches} 次 |\n"
+        confidence = CONFIDENCE_LABELS.get(
             analysis.focus_confidence, analysis.focus_confidence
         )
-        return f"""## 今日概览
+        focus_value = f"{analysis.focus_score}/100"
+        if analysis.focus_confidence == "low":
+            focus_value += "（低置信度，仅供参考）"
+        return f"""## 核心指标
 
 | 指标 | 数值 |
 |------|------|
 | 有效工作时长 | {analysis.effective_hours:.1f}h |
-| 专注得分 | {analysis.focus_score}/100 |
-| 专注口径 | Focus v{analysis.analysis_version} · {analysis.focus_switch_source} |
+| 专注得分 | {focus_value} |
 | 任务覆盖率 | {analysis.task_coverage * 100:.0f}% |
 | 专注置信度 | {confidence} |
-{productivity_line}{ai_line}{switch_line}{activity_switch_line}"""
+{productivity_line}{ai_line}{switch_line}"""
 
     def _project_breakdown_section(
         self, project_breakdown: Dict[str, float], analysis: Optional[AnalysisResult] = None
     ) -> str:
         if not project_breakdown:
             return ""
-        lines = ["## 任务/项目分布", ""]
+        lines = ["## 项目投入", ""]
+        known_hours = sum(
+            hours
+            for project, hours in project_breakdown.items()
+            if project not in UNASSIGNED_PROJECT_LABELS
+        )
+        effective = float(getattr(analysis, "effective_hours", 0.0) or 0.0)
+        coverage = min(1.0, known_hours / effective) if effective > 0 else 0.0
+        lines.append(f"项目归属覆盖率：{coverage * 100:.0f}%")
+        lines.append("")
         max_hours = max(project_breakdown.values())
         for project, hours in sorted(project_breakdown.items(), key=lambda x: -x[1]):
             bar = _bar(hours, max_hours, 20)
-            lines.append(f"  {project:<20} {bar} {hours:.1f}h")
+            label = "未归属项目" if project in UNASSIGNED_PROJECT_LABELS else project
+            lines.append(f"  {label:<20} {bar} {hours:.1f}h")
         return "\n".join(lines)
 
     def _breakdown_section(self, analysis: AnalysisResult) -> str:
         if not analysis.activity_breakdown:
-            return "## 时间分布\n\n暂无数据"
+            return "## 活动构成\n\n暂无数据"
 
-        lines = ["## 时间分布", ""]
+        lines = ["## 活动构成", ""]
         max_hours = max(analysis.activity_breakdown.values())
+        breakdown_total = sum(analysis.activity_breakdown.values())
         for atype, hours in sorted(
             analysis.activity_breakdown.items(), key=lambda x: -x[1]
         ):
             bar = _bar(hours, max_hours, 20)
-            pct = hours / analysis.total_hours * 100 if analysis.total_hours > 0 else 0
+            pct = hours / breakdown_total * 100 if breakdown_total > 0 else 0
             lines.append(f"  {atype:<14} {bar} {hours:.1f}h ({pct:.0f}%)")
 
         return "\n".join(lines)
 
-    def _energy_curve(self, analysis: AnalysisResult) -> str:
+    def _energy_curve(self, analysis: AnalysisResult, *, heading_level: int = 2) -> str:
         if not analysis.hourly_scores:
             return ""
 
-        scores = [s for _, s in analysis.hourly_scores]
-        median = float(sorted(scores)[len(scores) // 2])
-
-        lines = ["## 精力曲线", ""]
+        heading = "#" * max(2, min(heading_level, 6))
+        lines = [f"{heading} 分时专注", ""]
         prev_score: Optional[int] = None
         for hour, score in analysis.hourly_scores:
-            emoji = _energy_emoji(score, median=median)
+            emoji = _energy_emoji(score)
             trend = _energy_trend(score, prev_score)
             lines.append(f"  {hour:02d}:00  {emoji} {score}{trend}")
             prev_score = score
 
         return "\n".join(lines)
 
-    def _inbox_section(self, inbox_items: Optional[List[dict]]) -> str:
+    def _inbox_section(
+        self, inbox_items: Optional[List[dict]], *, heading_level: int = 2
+    ) -> str:
         if not inbox_items:
             return ""
-        lines = ["## 待处理行动项", ""]
+        heading = "#" * max(2, min(heading_level, 6))
+        lines = [f"{heading} 待处理行动项", ""]
         for item in inbox_items[:5]:
             signal = item.get("signal_type", "signal")
             item_id = item.get("id", "?")
@@ -445,8 +677,18 @@ class ReportGenerator:
         lines.append("在 Dashboard 中处理，或运行 `aw-coach inbox list`。")
         return "\n".join(lines)
 
-    def _suggestions_section(self, analysis: AnalysisResult, use_ai: bool = False) -> str:
-        suggestions = self._generate_suggestions(analysis, is_weekly=False, use_ai=use_ai)
+    def _suggestions_section(
+        self,
+        analysis: AnalysisResult,
+        use_ai: bool = False,
+        visual_events: Optional[Sequence[dict]] = None,
+    ) -> str:
+        suggestions = self._generate_suggestions(
+            analysis,
+            is_weekly=False,
+            use_ai=use_ai,
+            visual_events=visual_events,
+        )
         if not suggestions:
             return "## 建议\n\n今日表现不错，继续保持！"
 
@@ -461,6 +703,8 @@ class ReportGenerator:
         analysis: AnalysisResult,
         is_weekly: bool = False,
         use_ai: bool = False,
+        visual_events: Optional[Sequence[dict]] = None,
+        min_visual_confidence: float = 0.55,
     ) -> List[str]:
         if use_ai and self.config and self.config.ai.backend not in ("rule_only",):
             try:
@@ -480,7 +724,11 @@ class ReportGenerator:
                     )
             except Exception:
                 pass
-        return generate_rule_suggestions(analysis)
+        return generate_rule_suggestions(
+            analysis,
+            visual_events=visual_events,
+            min_visual_confidence=min_visual_confidence,
+        )
 
     def generate_weekly(
         self, week_start: date, daily_results: List[AnalysisResult], use_ai: bool = False

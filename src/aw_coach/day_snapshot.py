@@ -19,6 +19,7 @@ from aw_coach.task_tracker import ORPHAN_SEC
 from aw_coach.time_utils import parse_stored_timestamp
 
 UNASSIGNED_TASK_LABEL = "未归属任务"
+UNASSIGNED_PROJECT_LABEL = "未归属项目"
 
 
 @dataclass
@@ -29,6 +30,7 @@ class DayAnalysisSnapshot:
     analysis: AnalysisResult
     task_sessions: List[TaskSession]
     task_breakdown: Dict[str, float]
+    project_breakdown: Dict[str, float]
     visual_events: List[Dict[str, Any]]
     inbox_items: List[Dict[str, Any]]
     source_fingerprint: str
@@ -157,6 +159,7 @@ def build_day_snapshot(
         ),
     )
     task_breakdown = _task_breakdown(sessions, analysis.effective_hours)
+    project_breakdown = _project_breakdown(sessions, analysis.effective_hours)
     visual_events = _load_visual_events(storage, target)
     inbox_items = _load_day_inbox(storage, target)
     fingerprint = _snapshot_fingerprint(
@@ -175,6 +178,7 @@ def build_day_snapshot(
         analysis=analysis,
         task_sessions=sessions,
         task_breakdown=task_breakdown,
+        project_breakdown=project_breakdown,
         visual_events=visual_events,
         inbox_items=inbox_items,
         source_fingerprint=fingerprint,
@@ -196,6 +200,30 @@ def _task_breakdown(
     unassigned = max(0.0, effective_seconds - known_seconds)
     if unassigned > 0 or not totals:
         totals[UNASSIGNED_TASK_LABEL] += unassigned
+    return {key: value / 3600 for key, value in totals.items()}
+
+
+def _project_breakdown(
+    sessions: List[TaskSession],
+    effective_hours: float,
+    *,
+    min_confidence: float = 0.55,
+) -> Dict[str, float]:
+    totals: Dict[str, float] = defaultdict(float)
+    for session in sessions:
+        project = str(session.project or "").strip()
+        if not project or float(session.confidence or 0.0) < min_confidence:
+            continue
+        totals[project] += max(0.0, session.accumulated_sec)
+    effective_seconds = max(0.0, effective_hours * 3600)
+    known_seconds = sum(totals.values())
+    if known_seconds > effective_seconds and known_seconds > 0:
+        scale = effective_seconds / known_seconds
+        totals = defaultdict(float, {key: value * scale for key, value in totals.items()})
+        known_seconds = effective_seconds
+    unassigned = max(0.0, effective_seconds - known_seconds)
+    if unassigned > 0 or not totals:
+        totals[UNASSIGNED_PROJECT_LABEL] += unassigned
     return {key: value / 3600 for key, value in totals.items()}
 
 

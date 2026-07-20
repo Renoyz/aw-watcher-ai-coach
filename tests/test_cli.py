@@ -22,6 +22,7 @@ from aw_coach.cli import (
 from aw_coach.collector import ActivitySlice, DataCollector
 from aw_coach.config import (
     AIConfig,
+    AnalysisConfig,
     Config,
     CostConfig,
     OpenAIConfig,
@@ -72,6 +73,7 @@ def _repair_snapshot(day: date):
         ended_at=datetime.combine(day, datetime.min.time()) + timedelta(hours=10),
         accumulated_sec=3600,
         outcome="progressed",
+        confidence=0.9,
     )
     return SimpleNamespace(
         target=day,
@@ -80,6 +82,7 @@ def _repair_snapshot(day: date):
         analysis=analysis,
         task_sessions=[session],
         task_breakdown={"one": 1.0},
+        project_breakdown={"project": 1.0},
         visual_events=[],
         inbox_items=[],
         source_fingerprint="fingerprint-1",
@@ -299,7 +302,7 @@ def test_quiet_flag(tmp_path):
     assert result.exit_code == 0
 
 
-def test_report_prefers_live_task_breakdown_over_stale_storage(tmp_path):
+def test_report_prefers_live_project_breakdown_over_stale_storage(tmp_path):
     cfg = SimpleNamespace(
         db_path=tmp_path / "coach.db",
         reports_dir=tmp_path / "reports",
@@ -319,12 +322,16 @@ def test_report_prefers_live_task_breakdown_over_stale_storage(tmp_path):
     )
 
     with patch("aw_coach.cli.load_config", return_value=cfg), \
-         patch("aw_coach.cli._get_analysis", return_value=analysis):
+         patch("aw_coach.cli._get_analysis", return_value=analysis), \
+         patch(
+             "aw_coach.cli._project_breakdown_from_sessions",
+             return_value={"fresh-project": 1.0},
+         ):
         runner = CliRunner()
         result = runner.invoke(main, ["report", "2026-06-23"])
 
     assert result.exit_code == 0
-    assert "fresh-task" in result.output
+    assert "fresh-project" in result.output
     assert "stale-task" not in result.output
 
 
@@ -380,7 +387,7 @@ def test_report_work_content_respects_full_ai_boundary(
     assert seen_configs == ([cfg] if expects_ai_config else [None])
 
 
-def test_report_atomically_overwrites_existing_daily_file(tmp_path):
+def test_report_regeneration_replaces_imported_daily_file(tmp_path):
     cfg = SimpleNamespace(
         db_path=tmp_path / "coach.db",
         reports_dir=tmp_path / "reports",
@@ -405,8 +412,16 @@ def test_report_atomically_overwrites_existing_daily_file(tmp_path):
         result = CliRunner().invoke(main, ["report", "2026-06-23"])
 
     assert result.exit_code == 0
-    assert "stale report" not in report_path.read_text(encoding="utf-8")
-    assert "fresh-task" in report_path.read_text(encoding="utf-8")
+    report_text = report_path.read_text(encoding="utf-8")
+    assert report_text != "stale report"
+    with Storage(cfg.db_path) as storage:
+        document = storage.get_report_document(report_key="daily:2026-06-23")
+        assert document is not None
+        assert document["content_md"] == report_text
+        assert document["current_origin"] == "generated"
+        assert document["update_available"] is False
+        origins = [item["origin"] for item in storage.get_report_revisions(document["id"])]
+        assert origins == ["generated", "imported"]
 
 
 def test_report_writes_persisted_visual_events_to_markdown(tmp_path):
@@ -473,12 +488,13 @@ def test_report_prefers_task_session_ledger(tmp_path):
             TaskSession(
                 task_id="ledger:task",
                 label="ledger-task",
-                project=None,
+                project="ledger-project",
                 intent="implement",
                 started_at=datetime(2026, 6, 23, 9, 0),
                 ended_at=datetime(2026, 6, 23, 10, 0),
                 accumulated_sec=3600,
                 outcome="progressed",
+                confidence=0.9,
             )
         )
     analysis = AnalysisResult(
@@ -498,7 +514,7 @@ def test_report_prefers_task_session_ledger(tmp_path):
         result = runner.invoke(main, ["report", "2026-06-23"])
 
     assert result.exit_code == 0
-    assert "ledger-task" in result.output
+    assert "ledger-project" in result.output
     assert "live-task" not in result.output
 
 
@@ -1185,3 +1201,246 @@ def test_url_without_running_server_errors(tmp_path):
         result = CliRunner().invoke(main, ["url"])
     assert result.exit_code != 0
     assert "serve" in result.output
+
+
+def _reclassify_config(tmp_path):
+    return SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        analysis=AnalysisConfig(),
+        tasks=TasksConfig(enabled=False),
+    )
+
+
+def _reclassify_slices(day: date):
+    start = datetime.combine(day, datetime.min.time()) + timedelta(hours=9)
+    return [
+        ActivitySlice(
+            start,
+            start + timedelta(hours=2),
+            7200,
+            False,
+            "Code",
+            "main.py",
+            None,
+        ),
+    ]
+
+
+def _run_reclassify(cfg, day: date, slices):
+    with patch("aw_coach.cli.load_config", return_value=cfg), patch.object(
+        DataCollector, "__init__", lambda self, **_kwargs: None
+    ), patch.object(DataCollector, "fetch_range", return_value=slices):
+        return CliRunner().invoke(
+            main, ["reclassify", "--from", day.isoformat(), "--to", day.isoformat()]
+        )
+
+
+def test_reclassify_report_document_matches_disk_export(tmp_path):
+    day = date(2020, 1, 2)
+    cfg = _reclassify_config(tmp_path)
+
+    result = _run_reclassify(cfg, day, _reclassify_slices(day))
+
+    assert result.exit_code == 0, result.output
+    report_path = cfg.reports_dir / "daily" / f"{day.isoformat()}.md"
+    assert report_path.exists()
+    with Storage(cfg.db_path) as storage:
+        document = storage.get_report_document(report_key=f"daily:{day.isoformat()}")
+        assert document is not None
+        assert document["content_md"] == report_path.read_text(encoding="utf-8")
+        assert document["current_origin"] == "generated"
+        assert document["update_available"] is False
+
+
+def test_reclassify_preserves_human_edited_report_as_candidate(tmp_path):
+    day = date(2020, 1, 2)
+    cfg = _reclassify_config(tmp_path)
+    with Storage(cfg.db_path) as storage:
+        document = storage.save_generated_report(
+            report_key=f"daily:{day.isoformat()}",
+            kind="daily",
+            period_start=day.isoformat(),
+            period_end=day.isoformat(),
+            content_md="original generated",
+            facts=[],
+            source_fingerprint="fp-0",
+        )
+        storage.save_report_edit(
+            document["id"],
+            "human edited report",
+            expected_version=document["version"],
+        )
+
+    result = _run_reclassify(cfg, day, _reclassify_slices(day))
+
+    assert result.exit_code == 0, result.output
+    assert "edited report preserved" in result.output
+    with Storage(cfg.db_path) as storage:
+        document = storage.get_report_document(report_key=f"daily:{day.isoformat()}")
+        assert document["content_md"] == "human edited report"
+        assert document["current_origin"] == "user"
+        assert document["update_available"] is True
+        assert document["candidate_revision"] is not None
+    report_path = cfg.reports_dir / "daily" / f"{day.isoformat()}.md"
+    assert report_path.read_text(encoding="utf-8") == "human edited report"
+
+
+def test_repair_history_preserves_human_edited_report_as_candidate(tmp_path):
+    day = date(2020, 1, 2)
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        tasks=TasksConfig(enabled=True),
+        vision=SimpleNamespace(min_confidence=0.55),
+    )
+    with Storage(cfg.db_path) as storage:
+        document = storage.save_generated_report(
+            report_key=f"daily:{day.isoformat()}",
+            kind="daily",
+            period_start=day.isoformat(),
+            period_end=day.isoformat(),
+            content_md="original generated",
+            facts=[],
+            source_fingerprint="fp-0",
+        )
+        storage.save_report_edit(
+            document["id"],
+            "human edited report",
+            expected_version=document["version"],
+        )
+
+    with patch("aw_coach.cli.load_config", return_value=cfg), patch.object(
+        DataCollector, "__init__", lambda self, **_kwargs: None
+    ), patch(
+        "aw_coach.day_snapshot.build_day_snapshot",
+        return_value=_repair_snapshot(day),
+    ), patch("aw_coach.cli.generate_html_dashboard", create=True), patch(
+        "aw_coach.cli._upsert_repair_daily_event"
+    ):
+        result = CliRunner().invoke(
+            main,
+            ["repair-history", "--from", day.isoformat(), "--apply"],
+        )
+
+    assert result.exit_code == 0, result.output
+    assert "edited report preserved" in result.output
+    with Storage(cfg.db_path) as storage:
+        document = storage.get_report_document(report_key=f"daily:{day.isoformat()}")
+        assert document["content_md"] == "human edited report"
+        assert document["current_origin"] == "user"
+        assert document["update_available"] is True
+    report_path = cfg.reports_dir / "daily" / f"{day.isoformat()}.md"
+    assert report_path.read_text(encoding="utf-8") == "human edited report"
+
+
+def _report_ai_config(tmp_path):
+    return SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        ai=AIConfig(
+            backend="openai",
+            openai=OpenAIConfig(api_key="test-key"),
+        ),
+    )
+
+
+def _report_ai_analysis():
+    return AnalysisResult(
+        total_hours=1.0,
+        effective_hours=1.0,
+        deep_work_hours=0.0,
+        focus_score=50,
+        switch_count=1,
+        activity_breakdown={"programming": 1.0},
+        hourly_scores=[],
+    )
+
+
+def _run_report_with_ai(cfg, arguments):
+    with patch("aw_coach.cli.load_config", return_value=cfg), patch(
+        "aw_coach.cli._get_analysis", return_value=_report_ai_analysis()
+    ), patch(
+        "aw_coach.cli._get_or_generate_daily_insights", return_value=[]
+    ), patch(
+        "aw_coach.reports.documents.polish_facts",
+        return_value="## 工作摘要（AI 润色）\n\n- 打磨后的结论",
+    ):
+        return CliRunner(mix_stderr=False).invoke(main, arguments)
+
+
+def test_report_ai_polishes_daily_summary(tmp_path):
+    cfg = _report_ai_config(tmp_path)
+
+    result = _run_report_with_ai(cfg, ["report", "--ai", "2026-06-23"])
+
+    assert result.exit_code == 0, result.output
+    assert "打磨后的结论" in result.stdout
+    assert "AI polish was constrained" in result.stderr
+
+
+def test_report_full_deprecated_alias_matches_ai(tmp_path):
+    ai_result = _run_report_with_ai(
+        _report_ai_config(tmp_path), ["report", "--ai", "2026-06-23"]
+    )
+    full_result = _run_report_with_ai(
+        _report_ai_config(tmp_path), ["report", "--full", "2026-06-23"]
+    )
+
+    assert ai_result.exit_code == 0, ai_result.output
+    assert full_result.exit_code == 0, full_result.output
+    assert "[WARNING] --full is deprecated; use --ai." in full_result.stderr
+    assert "[WARNING]" not in ai_result.stderr
+    assert "打磨后的结论" in full_result.stdout
+    assert full_result.stdout == ai_result.stdout
+
+
+def _weekly_config(tmp_path):
+    return SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        ai=SimpleNamespace(backend="rule_only"),
+    )
+
+
+def _run_weekly(cfg, arguments, *, mix_stderr=True):
+    analysis = AnalysisResult(
+        total_hours=1.0,
+        effective_hours=1.0,
+        deep_work_hours=0.5,
+        focus_score=60,
+        switch_count=2,
+        activity_breakdown={"programming": 1.0},
+        hourly_scores=[],
+    )
+    with patch("aw_coach.cli.load_config", return_value=cfg), patch(
+        "aw_coach.cli._get_analysis", return_value=analysis
+    ):
+        return CliRunner(mix_stderr=mix_stderr).invoke(main, arguments)
+
+
+def test_weekly_start_selects_requested_week(tmp_path):
+    result = _run_weekly(_weekly_config(tmp_path), ["weekly", "--start", "2026-06-23"])
+
+    assert result.exit_code == 0, result.output
+    assert "2026-06-23" in result.output
+
+
+def test_weekly_start_rejects_invalid_date(tmp_path):
+    result = _run_weekly(
+        _weekly_config(tmp_path), ["weekly", "--start", "not-a-date"]
+    )
+
+    assert result.exit_code == 2
+    assert "must be an ISO date" in result.output
+
+
+def test_weekly_full_shows_deprecation_warning(tmp_path):
+    result = _run_weekly(
+        _weekly_config(tmp_path),
+        ["weekly", "--full", "--start", "2026-06-23"],
+        mix_stderr=False,
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "[WARNING] --full is deprecated; use --ai." in result.stderr

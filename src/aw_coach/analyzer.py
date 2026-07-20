@@ -34,6 +34,19 @@ _ACTIVITY_CLUSTERS = {
 
 
 @dataclass
+class HourlyFocusMetric:
+    """One confidence-aware hourly focus sample used by reports."""
+
+    hour: int
+    score: int
+    total_hours: float
+    effective_hours: float
+    task_coverage: float
+    confidence: str
+    switch_source: str
+
+
+@dataclass
 class AnalysisResult:
     total_hours: float
     effective_hours: float
@@ -52,6 +65,7 @@ class AnalysisResult:
     task_coverage: float = 0.0
     focus_confidence: str = "low"
     focus_switch_source: str = "activity"
+    hourly_metrics: List[HourlyFocusMetric] = field(default_factory=list)
 
     def __post_init__(self) -> None:
         if self.continuous_focus_hours is None:
@@ -94,7 +108,8 @@ class PatternAnalyzer:
         switches = self._count_switches(slices, rules)
         task_switches = self._count_task_switches(slices, rules)
         breakdown = self._activity_breakdown(slices, rules)
-        hourly = self._hourly_scores(slices, rules)
+        hourly_metrics = self._hourly_metrics(slices, rules)
+        hourly = [(item.hour, item.score) for item in hourly_metrics]
         task_coverage = self._task_coverage(slices, rules, effective)
         use_tasks = task_coverage >= TASK_COVERAGE_THRESHOLD
         focus_switches = task_switches if use_tasks else switches
@@ -120,6 +135,7 @@ class PatternAnalyzer:
             task_coverage=task_coverage,
             focus_confidence=self._focus_confidence(task_coverage, effective),
             focus_switch_source="task" if use_tasks else "activity",
+            hourly_metrics=hourly_metrics,
         )
 
     @staticmethod
@@ -573,15 +589,15 @@ class PatternAnalyzer:
                 totals[str(label)] += segment.duration
         return {k: v / 3600 for k, v in totals.items()}
 
-    def _hourly_scores(
+    def _hourly_metrics(
         self, slices: List[ActivitySlice], rules: List[RuleResult]
-    ) -> List[Tuple[int, int]]:
+    ) -> List[HourlyFocusMetric]:
         hourly: Dict[int, List[Tuple[ActivitySlice, RuleResult]]] = defaultdict(list)
         for s, r in zip(slices, rules):
             for segment in self._analysis_segments(s, r, split_by_hour=True):
                 hourly[segment.start.hour].append((segment, r))
 
-        scores = []
+        metrics: List[HourlyFocusMetric] = []
         for hour in sorted(hourly.keys()):
             items = hourly[hour]
             h_slices = [s for s, _ in items]
@@ -599,9 +615,32 @@ class PatternAnalyzer:
                 else switches
             )
             score = self._focus_score(deep, focus_switches, breakdown, total, effective)
-            scores.append((hour, score))
+            metrics.append(
+                HourlyFocusMetric(
+                    hour=hour,
+                    score=score,
+                    total_hours=total,
+                    effective_hours=effective,
+                    task_coverage=task_coverage,
+                    confidence=self._focus_confidence(task_coverage, effective),
+                    switch_source=(
+                        "task"
+                        if task_coverage >= TASK_COVERAGE_THRESHOLD
+                        else "activity"
+                    ),
+                )
+            )
 
-        return scores
+        return metrics
+
+    def _hourly_scores(
+        self, slices: List[ActivitySlice], rules: List[RuleResult]
+    ) -> List[Tuple[int, int]]:
+        """Compatibility projection for callers that only consume hour/score."""
+        return [
+            (item.hour, item.score)
+            for item in self._hourly_metrics(slices, rules)
+        ]
 
     @staticmethod
     def _split_slice_by_hour(s: ActivitySlice) -> List[ActivitySlice]:

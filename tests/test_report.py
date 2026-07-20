@@ -4,7 +4,7 @@ from datetime import date
 
 import pytest
 
-from aw_coach.analyzer import AnalysisResult
+from aw_coach.analyzer import AnalysisResult, HourlyFocusMetric
 from aw_coach.report import ReportGenerator, generate_rule_suggestions
 
 
@@ -26,6 +26,15 @@ def sample_analysis():
         task_switch_count=4,
         task_breakdown={"api": 3.0, "docs": 1.0},
         task_deep_work_breakdown={"api": 1.5},
+        task_coverage=0.9,
+        focus_confidence="high",
+        focus_switch_source="task",
+        hourly_metrics=[
+            HourlyFocusMetric(hour, score, 1.0, 0.75, 0.9, "high", "task")
+            for hour, score in [
+                (9, 85), (10, 78), (11, 62), (14, 75), (15, 55), (16, 35)
+            ]
+        ],
     )
 
 
@@ -52,16 +61,21 @@ class TestDailyReport:
                     "summary": "Implemented token refresh handling",
                     "outcome": "progressed",
                     "next_step": "Run authentication tests",
+                    "confidence": 0.9,
                 }
             ],
         )
 
-        assert "主要工作内容" in report
+        assert "今日成果" in report
         assert "Implemented token refresh handling" in report
         assert "Run authentication tests" in report
 
     def test_contains_overview_table(self, generator, sample_analysis):
-        report = generator.generate_daily(date(2026, 5, 30), sample_analysis)
+        report = generator.generate_daily(
+            date(2026, 5, 30),
+            sample_analysis,
+            project_breakdown={"api": 3.0, "未归属项目": 2.2},
+        )
         assert "5.2" in report or "5.20" in report  # effective hours
         assert "深度工作时长" not in report
         assert "72" in report  # focus score
@@ -70,7 +84,11 @@ class TestDailyReport:
         assert "4" in report
 
     def test_contains_activity_breakdown(self, generator, sample_analysis):
-        report = generator.generate_daily(date(2026, 5, 30), sample_analysis)
+        report = generator.generate_daily(
+            date(2026, 5, 30),
+            sample_analysis,
+            project_breakdown={"api": 3.0, "未归属项目": 2.2},
+        )
         assert "programming" in report
         assert "meeting" in report
         assert "api" in report
@@ -78,6 +96,7 @@ class TestDailyReport:
 
     def test_contains_energy_curve(self, generator, sample_analysis):
         report = generator.generate_daily(date(2026, 5, 30), sample_analysis)
+        assert "分时专注" in report
         assert "09:00" in report or "9:" in report
         assert "85" in report  # hour 9 score
 
@@ -104,7 +123,7 @@ class TestDailyReport:
             ],
         )
 
-        assert "## 今日盲区与下一步" in report
+        assert "### 今日盲区与下一步" in report
         assert "主任务被切成多段" in report
         assert "下一步" in report
 
@@ -212,15 +231,15 @@ class TestDailyReport:
             ],
         )
 
-        assert "## 视觉活动明细" in report
+        assert "### 视觉活动明细" in report
         assert "共 4 条" in report
-        assert "成功 1" in report
+        assert "可用 0" in report
         assert "低置信度 1" in report
-        assert "失败 1" in report
+        assert "解析失败 1" in report
         assert "超时" in report
         assert "90.0s" in report
         assert "处理中 1" in report
-        assert "本地分析 1" in report
+        assert "本地记录 1" in report
         assert "实现 视觉日报明细" in report
         assert "日报接入" in report
         assert "aw-coach" in report
@@ -255,9 +274,55 @@ class TestDailyReport:
             visual_events=[],
         )
 
-        assert "## 视觉活动明细" not in disabled
-        assert "## 视觉活动明细" in enabled_but_empty
+        assert "视觉活动明细" not in disabled
+        assert "### 视觉活动明细" in enabled_but_empty
         assert "今日无视觉事件" in enabled_but_empty
+
+    def test_low_confidence_activity_switch_is_not_mislabeled(
+        self, generator, sample_analysis
+    ):
+        sample_analysis.focus_confidence = "low"
+        sample_analysis.focus_switch_source = "activity"
+        sample_analysis.switch_count = 41
+        sample_analysis.task_switch_count = 9
+
+        report = generator.generate_daily(date(2026, 5, 30), sample_analysis)
+        main = report.split("## 审计详情", 1)[0]
+
+        assert "| 活动类型切换 | 41 次 |" in main
+        assert "| 任务切换 |" not in main
+        assert "效率最高" not in main
+        assert "相对专注时段" not in main
+
+    def test_hourly_focus_uses_absolute_colour_thresholds(
+        self, generator, sample_analysis
+    ):
+        sample_analysis.hourly_scores = [(13, 47), (14, 70)]
+
+        report = generator.generate_daily(date(2026, 5, 30), sample_analysis)
+
+        assert "13:00  🔴 47" in report
+        assert "14:00  🟢 70" in report
+
+    def test_generic_work_items_do_not_enter_main_report(
+        self, generator, sample_analysis
+    ):
+        report = generator.generate_daily(
+            date(2026, 5, 30),
+            sample_analysis,
+            work_content_items=[
+                {
+                    "title": "research",
+                    "summary": "research",
+                    "confidence": 0.9,
+                    "next_step": "Continue the work on research.",
+                }
+            ],
+        )
+
+        main = report.split("## 审计详情", 1)[0]
+        assert "Continue the work on" not in report
+        assert "**research**" not in main
 
 
 class TestStatusOutput:
@@ -278,6 +343,7 @@ class TestRuleSuggestions:
             focus_score=60, switch_count=25,
             activity_breakdown={"programming": 5.0},
             hourly_scores=[(9, 70)],
+            focus_confidence="medium",
         )
         suggestions = generate_rule_suggestions(analysis)
         assert any("切换" in s or "switch" in s.lower() for s in suggestions)
@@ -288,6 +354,7 @@ class TestRuleSuggestions:
             focus_score=60, switch_count=5,
             activity_breakdown={"programming": 5.0},
             hourly_scores=[(9, 70)],
+            focus_confidence="medium",
         )
         suggestions = generate_rule_suggestions(analysis)
         assert not any("深度" in s or "deep" in s.lower() for s in suggestions)
@@ -298,6 +365,7 @@ class TestRuleSuggestions:
             focus_score=40, switch_count=5,
             activity_breakdown={"programming": 3.0, "entertainment": 3.0},
             hourly_scores=[(9, 70)],
+            focus_confidence="medium",
         )
         suggestions = generate_rule_suggestions(analysis)
         assert any("娱乐" in s or "entertainment" in s.lower() for s in suggestions)
@@ -308,6 +376,12 @@ class TestRuleSuggestions:
             focus_score=70, switch_count=5,
             activity_breakdown={"programming": 5.0},
             hourly_scores=[(9, 90), (10, 60), (14, 70)],
+            focus_confidence="high",
+            hourly_metrics=[
+                HourlyFocusMetric(9, 90, 1.0, 0.8, 0.9, "high", "task"),
+                HourlyFocusMetric(10, 60, 1.0, 0.8, 0.9, "high", "task"),
+                HourlyFocusMetric(14, 70, 1.0, 0.8, 0.9, "high", "task"),
+            ],
         )
         suggestions = generate_rule_suggestions(analysis)
         assert any("9" in s for s in suggestions)
@@ -318,6 +392,7 @@ class TestRuleSuggestions:
             focus_score=30, switch_count=30,
             activity_breakdown={"programming": 2.0, "entertainment": 3.0, "social": 1.0},
             hourly_scores=[(9, 90), (10, 20)],
+            focus_confidence="medium",
         )
         suggestions = generate_rule_suggestions(analysis)
         assert len(suggestions) <= 5
@@ -331,3 +406,30 @@ class TestRuleSuggestions:
         )
         suggestions = generate_rule_suggestions(analysis)
         assert isinstance(suggestions, list)
+
+    def test_locked_visual_samples_disqualify_best_hour(self):
+        analysis = AnalysisResult(
+            total_hours=2.0,
+            effective_hours=1.5,
+            deep_work_hours=0.5,
+            focus_score=70,
+            switch_count=2,
+            activity_breakdown={"programming": 1.5},
+            hourly_scores=[(13, 90)],
+            focus_confidence="high",
+            hourly_metrics=[
+                HourlyFocusMetric(13, 90, 1.0, 0.8, 0.9, "high", "task")
+            ],
+        )
+        events = [
+            {
+                "timestamp": f"2026-05-30T13:{minute}:00",
+                "vision_status": "ok",
+                "vision": {"screen_state": "locked", "confidence": 0.9},
+            }
+            for minute in ("05", "25")
+        ]
+
+        suggestions = generate_rule_suggestions(analysis, visual_events=events)
+
+        assert not any("13:00" in suggestion for suggestion in suggestions)

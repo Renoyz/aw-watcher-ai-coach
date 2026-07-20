@@ -153,9 +153,36 @@ def test_pseudo_progress_insight(tmp_path):
         accumulated_sec=1200,
     )
 
-    insights = generate_daily_insights(date(2026, 6, 23), storage, _analysis())
+    insights = generate_daily_insights(
+        date(2026, 6, 23),
+        storage,
+        _analysis(focus_confidence="medium"),
+    )
 
     assert any(item.kind == "pseudo_progress" for item in insights)
+
+
+def test_unknown_time_is_not_counted_as_research(tmp_path):
+    storage = Storage(tmp_path / "coach.db")
+    _save_session(
+        storage,
+        task_id="unknown:block",
+        label="unknown",
+        project=None,
+        intent="unknown",
+        accumulated_sec=5400,
+    )
+
+    insights = generate_daily_insights(
+        date(2026, 6, 23),
+        storage,
+        _analysis(
+            activity_breakdown={"unknown": 1.5, "programming": 0.2},
+            focus_confidence="medium",
+        ),
+    )
+
+    assert not any(item.kind == "pseudo_progress" for item in insights)
 
 
 def test_productive_closure_insight(tmp_path):

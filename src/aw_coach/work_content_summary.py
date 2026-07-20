@@ -13,6 +13,36 @@ logger = logging.getLogger(__name__)
 
 SNIPPET_MAX_LEN = 120
 LLM_OPERATION = "work_content_summary"
+_GENERIC_TITLES = {
+    "unknown",
+    "research",
+    "programming",
+    "meeting",
+    "writing",
+    "admin",
+    "social",
+    "ai_assisted",
+    "unnamed work block",
+    "其他",
+    "开发",
+    "沟通",
+    "文档",
+    "研究",
+    "编程",
+    "会议",
+}
+_GENERIC_NEXT_STEP_PREFIXES = (
+    "continue the work on",
+    "continue implementation for",
+    "continue investigation for",
+    "validate findings related to",
+    "refine and review documentation for",
+    "继续处理",
+    "继续推进",
+    "继续开展",
+    "继续完成",
+    "继续工作",
+)
 
 
 def finalize_work_content_items(
@@ -24,7 +54,7 @@ def finalize_work_content_items(
 ) -> List[WorkContent]:
     if not candidates:
         return []
-    normalized = [_to_work_content(item) for item in candidates]
+    normalized = _aggregate_candidates([_to_work_content(item) for item in candidates])
     fallback = [_make_deterministic_work_content(item) for item in normalized]
     if rule_only or backend is None or not _cost_allows(
         len(normalized), backend, cost_controller
@@ -90,18 +120,27 @@ def _to_work_content(item: Union[WorkContent, Mapping[str, Any]]) -> WorkContent
 
 def _make_deterministic_work_content(item: WorkContent) -> WorkContent:
     row = asdict(item)
-    topic = _deterministic_summary(item)
+    topic = item.summary.strip() or _deterministic_summary(item)
     intent = _normalize_intent(item.intent)
+    outcome = item.outcome.strip().lower()
+    if outcome not in {"completed", "blocked"}:
+        outcome = ""
+    next_step = item.next_step.strip()
+    if next_step.casefold().startswith(_GENERIC_NEXT_STEP_PREFIXES):
+        next_step = ""
     row.update(
         summary=topic,
         intent=intent,
-        outcome="progressed" if item.duration_sec >= 1800 else "in_progress",
-        next_step=_deterministic_next_step(topic, intent),
+        outcome=outcome,
+        next_step=next_step,
     )
     return WorkContent.from_dict(row)
 
 
 def _deterministic_summary(item: WorkContent) -> str:
+    visual_summary = _matching_visual_summary(item)
+    if visual_summary:
+        return visual_summary
     title = item.title.strip()
     project = (item.project or "").strip()
     if title and project:
@@ -110,16 +149,6 @@ def _deterministic_summary(item: WorkContent) -> str:
         return title
     app = _first_evidence_value(item.evidence, "app")
     return f"Work in {app}" if app else "Unnamed work block"
-
-
-def _deterministic_next_step(topic: str, intent: str) -> str:
-    prefixes = {
-        "implement": "Continue implementation for",
-        "debug": "Continue investigation for",
-        "research": "Validate findings related to",
-        "document": "Refine and review documentation for",
-    }
-    return f"{prefixes.get(intent, 'Continue the work on')} {topic}."
 
 
 def _extract_evidence_context(
@@ -133,7 +162,9 @@ def _extract_evidence_context(
             key: raw[key]
             for key in (
                 "app", "title", "content_type", "activity_type", "trigger_reason",
-                "diff_ratio", "confidence", "time",
+                "diff_ratio", "confidence", "time", "screen_state",
+                "vision_activity", "vision_summary", "vision_task_label",
+                "vision_project_hint", "vision_category", "vision_confidence",
             )
             if raw.get(key) not in (None, "")
         }
@@ -296,4 +327,124 @@ def _first_evidence_value(evidence: Iterable[Mapping[str, Any]], key: str) -> st
     return ""
 
 
-__all__ = ["build_work_content_prompt", "finalize_work_content_items"]
+def _aggregate_candidates(items: Sequence[WorkContent]) -> List[WorkContent]:
+    """Merge repeated semantic work blocks while retaining bounded evidence."""
+    grouped: Dict[tuple[str, str], WorkContent] = {}
+    for item in items:
+        project = (
+            item.project
+            or _first_evidence_value(item.evidence, "vision_project_hint")
+            or None
+        )
+        if project and " / " in str(project):
+            project = str(project).split(" / ", 1)[0].strip()
+        title = _semantic_title(item, project=project)
+        key_title = " ".join(title.casefold().split())
+        key_project = _project_identity_key(project)
+        key = (key_project, key_title or item.task_id.casefold())
+        existing = grouped.get(key)
+        if existing is None:
+            row = asdict(item)
+            row["title"] = title or item.title
+            row["project"] = project
+            grouped[key] = WorkContent.from_dict(row)
+            continue
+
+        row = asdict(existing)
+        row["started_at"] = min(existing.started_at, item.started_at)
+        row["ended_at"] = max(existing.ended_at, item.ended_at)
+        row["duration_sec"] = existing.duration_sec + item.duration_sec
+        row["confidence"] = max(existing.confidence, item.confidence)
+        row["source_version"] = max(existing.source_version, item.source_version)
+        if existing.intent == "unknown" and item.intent != "unknown":
+            row["intent"] = item.intent
+        if item.outcome in {"completed", "blocked"}:
+            row["outcome"] = item.outcome
+        if not existing.next_step and item.next_step:
+            row["next_step"] = item.next_step
+        evidence = list(existing.evidence)
+        for evidence_item in item.evidence:
+            if evidence_item not in evidence:
+                evidence.append(dict(evidence_item))
+            if len(evidence) >= 10:
+                break
+        row["evidence"] = evidence[:10]
+        grouped[key] = WorkContent.from_dict(row)
+    return sorted(grouped.values(), key=lambda item: item.started_at)
+
+
+def _semantic_title(item: WorkContent, *, project: Any = None) -> str:
+    visual_title = _first_evidence_value(item.evidence, "vision_task_label")
+    if visual_title and not _is_generic_title(visual_title):
+        return _strip_project_prefix(visual_title, project or item.project)
+    return item.title.strip()
+
+
+def _matching_visual_summary(item: WorkContent) -> str:
+    title_key = " ".join(item.title.casefold().split())
+    project_key = " ".join(str(item.project or "").casefold().split())
+    ranked = []
+    for index, evidence in enumerate(item.evidence):
+        visual_title = " ".join(
+            str(evidence.get("vision_task_label") or "").casefold().split()
+        )
+        visual_project = " ".join(
+            str(evidence.get("vision_project_hint") or "").casefold().split()
+        )
+        summary = str(
+            evidence.get("vision_summary")
+            or evidence.get("vision_activity")
+            or ""
+        ).strip()
+        if not summary:
+            continue
+        try:
+            confidence = float(evidence.get("vision_confidence") or 0.0)
+        except (TypeError, ValueError):
+            confidence = 0.0
+        title_match = bool(visual_title and visual_title == title_key)
+        project_match = bool(project_key and visual_project == project_key)
+        ranked.append((title_match, project_match, confidence, -index, summary))
+    if not ranked:
+        return ""
+    return max(ranked)[-1]
+
+
+def is_generic_work_title(value: Any) -> bool:
+    return _is_generic_title(str(value or ""))
+
+
+def is_generic_next_step(value: Any) -> bool:
+    text = str(value or "").strip().casefold()
+    return not text or text.startswith(_GENERIC_NEXT_STEP_PREFIXES)
+
+
+def _is_generic_title(value: str) -> bool:
+    return " ".join(value.casefold().split()) in _GENERIC_TITLES
+
+
+def _project_identity_key(value: Any) -> str:
+    text = " ".join(str(value or "").casefold().split())
+    if " / " in text:
+        text = text.split(" / ", 1)[0]
+    if "@" in text:
+        text = text.split("@", 1)[0]
+    return text
+
+
+def _strip_project_prefix(title: str, project: Any) -> str:
+    project_key = _project_identity_key(project)
+    normalized_title = " ".join(title.split())
+    folded = normalized_title.casefold()
+    prefix = project_key + " "
+    if project_key and folded.startswith(prefix):
+        return normalized_title[len(prefix) :].strip()
+    return normalized_title
+
+
+__all__ = [
+    "build_work_content_prompt",
+    "finalize_work_content_items",
+    "is_generic_next_step",
+    "is_generic_work_title",
+]

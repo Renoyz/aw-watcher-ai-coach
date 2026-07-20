@@ -27,6 +27,7 @@ VALID_BACKENDS = ("rule_only", "openai", "hybrid")
 VALID_DELIVERY_CHANNELS = ("notify", "inbox", "both", "off")
 VALID_COMMAND_ARGS_MODES = ("off", "summary", "full")
 VALID_NOTIFICATION_METHODS = ("both", "desktop", "cli_only")
+CURRENT_SCREENSHOT_CONSENT_VERSION = 1
 
 logger = logging.getLogger(__name__)
 
@@ -316,8 +317,16 @@ class CostConfig(BaseModel):
 
 
 class ScreenshotConfig(BaseModel):
-    enabled: bool = False
+    # Capture is a useful local signal, but it is always additionally gated by
+    # an explicit, versioned privacy consent.  New defaults therefore never
+    # cause an upgrade to begin capturing silently.
+    enabled: bool = True
+    consent_version: int = 0
     retention_hours: int = 0
+    interval_minutes: int = 10
+    max_per_hour: int = 6
+    max_per_day: int = 72
+    min_diff_ratio: float = 0.02
     blocklist_apps: List[str] = ["1password", "keepass", "bank", "password"]
 
     @field_validator("retention_hours")
@@ -326,6 +335,31 @@ class ScreenshotConfig(BaseModel):
         if v < 0:
             raise ValueError("retention_hours must not be negative")
         return v
+
+    @field_validator("consent_version", "max_per_hour", "max_per_day")
+    @classmethod
+    def validate_non_negative_number(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("value must not be negative")
+        return v
+
+    @field_validator("interval_minutes")
+    @classmethod
+    def validate_interval(cls, v: int) -> int:
+        if v <= 0:
+            raise ValueError("interval_minutes must be greater than 0")
+        return v
+
+    @field_validator("min_diff_ratio")
+    @classmethod
+    def validate_diff_ratio(cls, v: float) -> float:
+        if not math.isfinite(v) or v < 0 or v > 1:
+            raise ValueError("min_diff_ratio must be between 0 and 1")
+        return v
+
+    @property
+    def consent_granted(self) -> bool:
+        return self.consent_version == CURRENT_SCREENSHOT_CONSENT_VERSION
 
 
 class VisionConfig(BaseModel):
@@ -390,6 +424,7 @@ class Config(BaseModel):
     vision: VisionConfig = VisionConfig()
     context_capture: ContextCaptureConfig = ContextCaptureConfig()
     _missing_env_vars: List[str] = PrivateAttr(default_factory=list)
+    _source_path: Optional[Path] = PrivateAttr(default=None)
 
     @property
     def data_dir(self) -> Path:
@@ -407,6 +442,10 @@ class Config(BaseModel):
     def missing_env_vars(self) -> List[str]:
         """Environment references that were unset while loading this config."""
         return list(self._missing_env_vars)
+
+    @property
+    def source_path(self) -> Optional[Path]:
+        return self._source_path
 
 
 def _validate_time(value: str) -> str:
@@ -463,7 +502,9 @@ def load_config(config_path: Optional[Path] = None) -> Config:
     path = config_path or DEFAULT_CONFIG_PATH
 
     if not path.exists():
-        return Config()
+        config = Config()
+        config._source_path = path
+        return config
 
     _enforce_private_config_mode(path)
     try:
@@ -473,6 +514,18 @@ def load_config(config_path: Optional[Path] = None) -> Config:
         _enforce_private_config_mode(path)
 
     remote_missing: Set[str] = set()
+    # Screenshot scheduling used to live under ``vision``.  Keep old user
+    # values effective while making local capture independent of remote vision.
+    raw_screenshot = raw.get("screenshot")
+    raw_vision = raw.get("vision")
+    if not isinstance(raw_screenshot, dict):
+        raw_screenshot = {}
+        raw["screenshot"] = raw_screenshot
+    if isinstance(raw_vision, dict):
+        for key in ("interval_minutes", "max_per_hour", "max_per_day"):
+            if key not in raw_screenshot and key in raw_vision:
+                raw_screenshot[key] = raw_vision[key]
+
     raw_ai = raw.get("ai")
     raw_openai = raw_ai.get("openai") if isinstance(raw_ai, dict) else None
     if isinstance(raw_openai, dict):
@@ -496,6 +549,7 @@ def load_config(config_path: Optional[Path] = None) -> Config:
 
     config = Config.model_validate(raw)
     config._missing_env_vars = sorted(missing)
+    config._source_path = path
     if config.tasks.user_task_date and config.tasks.user_task_date != date.today().isoformat():
         config.tasks.user_task_id = ""
         config.tasks.user_task_label = ""
@@ -510,9 +564,16 @@ def load_config(config_path: Optional[Path] = None) -> Config:
             "Missing environment variable(s) %s; affected config values were left empty.",
             ", ".join(sorted(missing)),
         )
-    if config.vision.enabled and not config.screenshot.enabled:
+    if config.screenshot.enabled and not config.screenshot.consent_granted:
         logger.warning(
-            "vision.enabled=true has no effect while screenshot.enabled=false"
+            "Local screenshot sampling is awaiting privacy consent version %s",
+            CURRENT_SCREENSHOT_CONSENT_VERSION,
+        )
+    if config.vision.enabled and not (
+        config.screenshot.enabled and config.screenshot.consent_granted
+    ):
+        logger.warning(
+            "vision.enabled=true has no effect until local screenshot consent is active"
         )
     elif config.vision.enabled and not config.vision.api_key:
         logger.warning(

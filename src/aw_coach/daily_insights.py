@@ -9,9 +9,9 @@ from dataclasses import asdict, dataclass, field
 from datetime import date, datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
-SOURCE_VERSION = 3
+SOURCE_VERSION = 4
 CHAT_ACTIVITY_TYPES = {"meeting", "social", "chatting"}
-RESEARCH_INTENTS = {"research", "ai_assisted", "browse", "unknown"}
+RESEARCH_INTENTS = {"research", "ai_assisted", "browse"}
 BUILD_INTENTS = {"implement", "test", "debug", "commit", "programming", "terminal"}
 EXTERNAL_STATE_TERMS = {
     "action",
@@ -532,32 +532,52 @@ def _pseudo_progress(
     sessions: List[Dict[str, Any]],
     analysis: Optional[object],
 ) -> Optional[DailyInsight]:
-    research_sec = 0.0
-    build_sec = 0.0
-    evidence: List[Dict[str, Any]] = []
+    session_research_sec = 0.0
+    session_build_sec = 0.0
+    research_rows: List[Tuple[str, float, str]] = []
     for row in sessions:
         intent = str(row.get("intent") or "").lower()
         label = str(row.get("label") or row.get("task_id") or "")
         sec = float(row.get("accumulated_sec") or 0.0)
-        if intent in RESEARCH_INTENTS or "research" in label.lower() or "ai" in label.lower():
-            research_sec += sec
-            evidence.append({"task": label, "minutes": round(sec / 60), "intent": intent})
+        if intent in RESEARCH_INTENTS:
+            session_research_sec += sec
+            research_rows.append((label, sec, intent))
         if intent in BUILD_INTENTS:
-            build_sec += sec
+            session_build_sec += sec
 
     if analysis is not None:
+        if str(getattr(analysis, "focus_confidence", "low") or "low") == "low":
+            return None
         breakdown = getattr(analysis, "activity_breakdown", {}) or {}
-        research_sec = max(
-            research_sec,
-            float(breakdown.get("research", 0.0) + breakdown.get("ai_assisted", 0.0)) * 3600,
-        )
-        build_sec = max(
-            build_sec,
-            float(breakdown.get("programming", 0.0) + breakdown.get("terminal", 0.0)) * 3600,
-        )
+        research_sec = float(
+            breakdown.get("research", 0.0) + breakdown.get("ai_assisted", 0.0)
+        ) * 3600
+        build_sec = float(
+            breakdown.get("programming", 0.0) + breakdown.get("terminal", 0.0)
+        ) * 3600
+    else:
+        research_sec = session_research_sec
+        build_sec = session_build_sec
 
     if research_sec < 45 * 60 or build_sec >= research_sec * 0.7:
         return None
+
+    evidence: List[Dict[str, Any]] = []
+    remaining = research_sec
+    for label, seconds, intent in research_rows:
+        if remaining <= 0:
+            break
+        evidenced = min(seconds, remaining)
+        if evidenced <= 0:
+            continue
+        evidence.append(
+            {
+                "task": label,
+                "minutes": round(evidenced / 60),
+                "intent": intent,
+            }
+        )
+        remaining -= evidenced
     return DailyInsight(
         date=day,
         kind="pseudo_progress",

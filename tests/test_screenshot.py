@@ -6,7 +6,7 @@ These tests mock image capture to avoid actually taking screenshots.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from aw_coach.screenshot import (
     ScreenshotTrigger,
@@ -190,6 +190,42 @@ class TestScreenshotTrigger:
 
 
 class TestCaptureAndAnalyze:
+    @patch("aw_coach.screenshot.extract_text")
+    @patch("aw_coach.screenshot.capture_screen")
+    def test_static_duplicate_skips_ocr_and_remote_vision(
+        self, mock_capture, mock_extract_text
+    ):
+        from PIL import Image
+
+        from aw_coach.enriched_state import SemanticWorkState
+
+        image = Image.new("RGB", (100, 100), color=(128, 128, 128))
+        mock_capture.return_value = image
+        analyzer = Mock()
+        state = SemanticWorkState(
+            updated_at=datetime.now(timezone.utc).astimezone(),
+            current_app="Code",
+            current_title="test",
+            likely_mode="coding",
+            risk_level="normal",
+            active_block_minutes=1,
+        )
+
+        result, reference = capture_and_analyze(
+            state,
+            ScreenshotTrigger(),
+            previous_image=image,
+            scheduled=True,
+            min_diff_ratio=0.02,
+            vision_analyzer=analyzer,
+            consent_granted=True,
+        )
+
+        assert result is None
+        assert reference is not None
+        mock_extract_text.assert_not_called()
+        analyzer.analyze_image.assert_not_called()
+
     @patch("aw_coach.screenshot.capture_screen")
     @patch("aw_coach.screenshot._is_tesseract_available")
     def test_successful_capture_no_ocr(self, mock_tesseract, mock_capture):
@@ -211,7 +247,7 @@ class TestCaptureAndAnalyze:
         )
         trigger = ScreenshotTrigger()
 
-        result, img = capture_and_analyze(state, trigger)
+        result, img = capture_and_analyze(state, trigger, consent_granted=True)
         assert result is not None
         assert img is not None
         assert result.diff_ratio == 1.0  # no previous image
@@ -235,7 +271,7 @@ class TestCaptureAndAnalyze:
         )
         trigger = ScreenshotTrigger()
 
-        result, img = capture_and_analyze(state, trigger)
+        result, img = capture_and_analyze(state, trigger, consent_granted=True)
         assert result is None
         assert img is None
 
@@ -290,6 +326,7 @@ class TestCaptureAndAnalyze:
             max_per_day=72,
             vision_analyzer=FakeVisionAnalyzer(),
             on_local_result=persist_pending,
+            consent_granted=True,
         )
 
         assert result is not None
@@ -333,6 +370,7 @@ class TestCaptureAndAnalyze:
             ScreenshotTrigger(),
             scheduled=True,
             vision_analyzer=FailingVisionAnalyzer(),
+            consent_granted=True,
         )
 
         assert result is not None
@@ -340,6 +378,88 @@ class TestCaptureAndAnalyze:
         assert result.vision_error_code == "timeout"
         assert result.vision_latency_ms == 90012
         assert result.vision_request_id == "request-timeout"
+
+    @patch("aw_coach.screenshot.capture_screen")
+    def test_capture_skipped_without_consent(self, mock_capture):
+        from aw_coach.enriched_state import SemanticWorkState
+
+        state = SemanticWorkState(
+            updated_at=datetime.now(timezone.utc).astimezone(),
+            current_app="Code",
+            current_title="test",
+            likely_mode="unknown",
+            risk_level="normal",
+            active_block_minutes=15,
+        )
+
+        result, img = capture_and_analyze(
+            state, ScreenshotTrigger(), consent_granted=False
+        )
+
+        assert result is None
+        assert img is None
+        mock_capture.assert_not_called()
+
+    @patch("aw_coach.screenshot.capture_screen")
+    def test_capture_default_consent_read_fails_closed(self, mock_capture):
+        from aw_coach.enriched_state import SemanticWorkState
+
+        state = SemanticWorkState(
+            updated_at=datetime.now(timezone.utc).astimezone(),
+            current_app="Code",
+            current_title="test",
+            likely_mode="unknown",
+            risk_level="normal",
+            active_block_minutes=15,
+        )
+
+        with patch(
+            "aw_coach.screenshot.load_config",
+            side_effect=RuntimeError("config unreadable"),
+        ):
+            result, img = capture_and_analyze(state, ScreenshotTrigger())
+
+        assert result is None
+        assert img is None
+        mock_capture.assert_not_called()
+
+    @patch("aw_coach.screenshot.capture_screen")
+    @patch("aw_coach.screenshot._is_tesseract_available")
+    def test_capture_default_consent_read_allows_granted_config(
+        self, mock_tesseract, mock_capture
+    ):
+        from PIL import Image
+
+        from aw_coach.config import (
+            CURRENT_SCREENSHOT_CONSENT_VERSION,
+            Config,
+            ScreenshotConfig,
+        )
+        from aw_coach.enriched_state import SemanticWorkState
+
+        mock_tesseract.return_value = False
+        mock_capture.return_value = Image.new("RGB", (100, 100), color=(128, 128, 128))
+        granted = Config(
+            screenshot=ScreenshotConfig(
+                enabled=True,
+                consent_version=CURRENT_SCREENSHOT_CONSENT_VERSION,
+            )
+        )
+        state = SemanticWorkState(
+            updated_at=datetime.now(timezone.utc).astimezone(),
+            current_app="Code",
+            current_title="test",
+            likely_mode="unknown",
+            risk_level="normal",
+            active_block_minutes=15,
+        )
+
+        with patch("aw_coach.screenshot.load_config", return_value=granted):
+            result, img = capture_and_analyze(state, ScreenshotTrigger())
+
+        assert result is not None
+        assert img is not None
+        mock_capture.assert_called_once()
 
 
 class TestScreenshotConfig:
@@ -429,7 +549,7 @@ class TestScreenshotConfig:
         mock_img = MagicMock()
         with patch("aw_coach.screenshot.capture_screen") as mock_capture:
             mock_capture.return_value = mock_img
-            result, img = capture_and_analyze(state, trigger)
+            result, img = capture_and_analyze(state, trigger, consent_granted=True)
             assert result is not None
             # Privacy: returned image is a downsampled diff reference,
             # not the original full-resolution capture

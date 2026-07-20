@@ -19,7 +19,7 @@ from aw_coach.private_permissions import (
 from aw_coach.task_models import TaskSession, WorkContent, stable_session_uid, task_local_date
 from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
 
-SCHEMA_VERSION = 19
+SCHEMA_VERSION = 20
 
 INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
 MESSAGE_STATUSES = frozenset({"unread", "read"})
@@ -29,6 +29,14 @@ INBOX_EXPIRY_DAYS = {
     "morning_brief": 30,
     "daily_report": 30,
 }
+
+
+class ReportVersionConflict(RuntimeError):
+    """Raised when a report edit was based on a stale document version."""
+
+    def __init__(self, current: Dict[str, Any]):
+        super().__init__("report document has changed")
+        self.current = current
 
 
 class Storage:
@@ -399,7 +407,63 @@ class Storage:
             except Exception:
                 self._conn.rollback()
                 raise
+        if version < 20:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 20:
+                    self._migrate_report_documents()
+                    self._conn.execute("PRAGMA user_version = 20")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         self._conn.commit()
+
+    def _migrate_report_documents(self) -> None:
+        self._conn.executescript("""
+            CREATE TABLE IF NOT EXISTS report_documents (
+                id INTEGER PRIMARY KEY,
+                report_key TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL,
+                period_start TEXT NOT NULL,
+                period_end TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'final',
+                content_md TEXT NOT NULL,
+                facts_json TEXT NOT NULL DEFAULT '[]',
+                source_fingerprint TEXT NOT NULL DEFAULT '',
+                current_revision INTEGER NOT NULL DEFAULT 1,
+                version INTEGER NOT NULL DEFAULT 1,
+                current_origin TEXT NOT NULL DEFAULT 'generated',
+                candidate_revision INTEGER,
+                update_available INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+            );
+            CREATE INDEX IF NOT EXISTS idx_report_documents_period
+                ON report_documents(kind, period_start DESC);
+            CREATE TABLE IF NOT EXISTS report_revisions (
+                id INTEGER PRIMARY KEY,
+                report_id INTEGER NOT NULL,
+                revision INTEGER NOT NULL,
+                origin TEXT NOT NULL,
+                content_md TEXT NOT NULL,
+                facts_json TEXT NOT NULL DEFAULT '[]',
+                source_fingerprint TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL DEFAULT (datetime('now')),
+                UNIQUE(report_id, revision),
+                FOREIGN KEY(report_id) REFERENCES report_documents(id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_report_revisions_report
+                ON report_revisions(report_id, revision DESC);
+        """)
 
     def _migrate_work_content(self) -> None:
         self._conn.executescript("""
@@ -2733,12 +2797,371 @@ class Storage:
             "summary",
             "task_label",
             "project_hint",
+            "screen_state",
             "visible_text",
             "ui_entities",
             "concerns",
             "raw_response",
         )
         return {key: value[key] for key in allowed if key in value}
+
+    # === Editable report documents and revision history ===
+
+    def save_generated_report(
+        self,
+        *,
+        report_key: str,
+        kind: str,
+        period_start: str,
+        period_end: str,
+        content_md: str,
+        facts: List[Dict[str, Any]],
+        source_fingerprint: str,
+        status: str = "final",
+        origin: str = "generated",
+    ) -> Dict[str, Any]:
+        """Save generated content without overwriting a user-owned revision.
+
+        When the current document was edited or explicitly restored, a new
+        generated result is retained as a candidate revision.  The current
+        content remains unchanged until the user chooses that candidate, and
+        the document version is not bumped by candidate arrival.  Imported
+        documents are not protected: regeneration updates them in place while
+        keeping the imported revision in history.
+        """
+        facts_json = json.dumps(facts, ensure_ascii=False, sort_keys=True)
+        row = self._conn.execute(
+            "SELECT * FROM report_documents WHERE report_key = ?",
+            (report_key,),
+        ).fetchone()
+        if row is None:
+            cursor = self._conn.execute(
+                "INSERT INTO report_documents "
+                "(report_key, kind, period_start, period_end, status, content_md, "
+                "facts_json, source_fingerprint, current_revision, version, "
+                "current_origin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, 1, ?)",
+                (
+                    report_key,
+                    kind,
+                    period_start,
+                    period_end,
+                    status,
+                    content_md,
+                    facts_json,
+                    source_fingerprint,
+                    origin,
+                ),
+            )
+            if cursor.lastrowid is None:
+                raise RuntimeError("SQLite did not return a report document id")
+            report_id = int(cursor.lastrowid)
+            self._conn.execute(
+                "INSERT INTO report_revisions "
+                "(report_id, revision, origin, content_md, facts_json, "
+                "source_fingerprint) VALUES (?, 1, ?, ?, ?, ?)",
+                (report_id, origin, content_md, facts_json, source_fingerprint),
+            )
+            self._conn.commit()
+            return self.get_report_document(report_id=report_id) or {}
+
+        report_id = int(row["id"])
+        if (
+            str(row["content_md"]) == content_md
+            and str(row["source_fingerprint"]) == source_fingerprint
+            and str(row["status"]) == status
+        ):
+            return self._report_row_to_dict(row)
+
+        current_origin = str(row["current_origin"])
+        current_version = int(row["version"])
+        # Imported documents are not protected: regeneration replaces them in
+        # place while the imported revision stays in history.
+        protects_current = current_origin in {"user", "restored"}
+        if protects_current and row["candidate_revision"] is not None:
+            candidate = self._conn.execute(
+                "SELECT content_md, source_fingerprint FROM report_revisions "
+                "WHERE report_id = ? AND revision = ?",
+                (report_id, int(row["candidate_revision"])),
+            ).fetchone()
+            if (
+                candidate is not None
+                and str(candidate["content_md"]) == content_md
+                and str(candidate["source_fingerprint"]) == source_fingerprint
+            ):
+                return self._report_row_to_dict(row)
+
+        next_revision = self._next_report_revision(report_id)
+        self._conn.execute(
+            "INSERT INTO report_revisions "
+            "(report_id, revision, origin, content_md, facts_json, "
+            "source_fingerprint) VALUES (?, ?, ?, ?, ?, ?)",
+            (
+                report_id,
+                next_revision,
+                origin,
+                content_md,
+                facts_json,
+                source_fingerprint,
+            ),
+        )
+        if protects_current:
+            # Candidate arrival leaves the version alone so an open editor
+            # session is not invalidated with a false conflict.
+            update_cursor = self._conn.execute(
+                "UPDATE report_documents SET status = ?, candidate_revision = ?, "
+                "update_available = 1, "
+                "updated_at = datetime('now') WHERE id = ? AND version = ?",
+                (status, next_revision, report_id, current_version),
+            )
+        else:
+            update_cursor = self._conn.execute(
+                "UPDATE report_documents SET kind = ?, period_start = ?, "
+                "period_end = ?, status = ?, content_md = ?, facts_json = ?, "
+                "source_fingerprint = ?, current_revision = ?, "
+                "current_origin = ?, candidate_revision = NULL, "
+                "update_available = 0, version = version + 1, "
+                "updated_at = datetime('now') WHERE id = ? AND version = ?",
+                (
+                    kind,
+                    period_start,
+                    period_end,
+                    status,
+                    content_md,
+                    facts_json,
+                    source_fingerprint,
+                    next_revision,
+                    origin,
+                    report_id,
+                    current_version,
+                ),
+            )
+        if update_cursor.rowcount != 1:
+            # A user edit won the race after our initial read. Roll back the
+            # generated revision and retry against the now-current ownership.
+            self._conn.rollback()
+            return self.save_generated_report(
+                report_key=report_key,
+                kind=kind,
+                period_start=period_start,
+                period_end=period_end,
+                content_md=content_md,
+                facts=facts,
+                source_fingerprint=source_fingerprint,
+                status=status,
+                origin=origin,
+            )
+        self._conn.commit()
+        return self.get_report_document(report_id=report_id) or {}
+
+    def import_report_if_missing(
+        self,
+        *,
+        report_key: str,
+        kind: str,
+        period_start: str,
+        period_end: str,
+        content_md: str,
+    ) -> Dict[str, Any]:
+        """Import a legacy Markdown report once, preserving it as user-owned."""
+        existing = self.get_report_document(report_key=report_key)
+        if existing is not None:
+            return existing
+        fingerprint = hashlib.sha256(content_md.encode("utf-8")).hexdigest()
+        return self.save_generated_report(
+            report_key=report_key,
+            kind=kind,
+            period_start=period_start,
+            period_end=period_end,
+            content_md=content_md,
+            facts=[],
+            source_fingerprint=f"legacy:{fingerprint}",
+            status="final",
+            origin="imported",
+        )
+
+    def get_report_document(
+        self,
+        *,
+        report_id: Optional[int] = None,
+        report_key: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        if report_id is None and report_key is None:
+            raise ValueError("report_id or report_key is required")
+        if report_id is not None:
+            row = self._conn.execute(
+                "SELECT * FROM report_documents WHERE id = ?", (report_id,)
+            ).fetchone()
+        else:
+            row = self._conn.execute(
+                "SELECT * FROM report_documents WHERE report_key = ?", (report_key,)
+            ).fetchone()
+        return self._report_row_to_dict(row) if row is not None else None
+
+    def list_report_documents(
+        self, *, kind: Optional[str] = None, limit: int = 100
+    ) -> List[Dict[str, Any]]:
+        if kind:
+            rows = self._conn.execute(
+                "SELECT * FROM report_documents WHERE kind = ? "
+                "ORDER BY period_start DESC LIMIT ?",
+                (kind, max(1, limit)),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                "SELECT * FROM report_documents ORDER BY period_start DESC LIMIT ?",
+                (max(1, limit),),
+            ).fetchall()
+        return [self._report_row_to_dict(row) for row in rows]
+
+    def get_report_revisions(self, report_id: int) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM report_revisions WHERE report_id = ? "
+            "ORDER BY revision DESC",
+            (report_id,),
+        ).fetchall()
+        return [self._report_revision_row_to_dict(row) for row in rows]
+
+    def get_report_revision(
+        self, report_id: int, revision: int
+    ) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute(
+            "SELECT * FROM report_revisions WHERE report_id = ? AND revision = ?",
+            (report_id, revision),
+        ).fetchone()
+        return self._report_revision_row_to_dict(row) if row is not None else None
+
+    def save_report_edit(
+        self,
+        report_id: int,
+        content_md: str,
+        *,
+        expected_version: int,
+    ) -> Dict[str, Any]:
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT * FROM report_documents WHERE id = ?", (report_id,)
+            ).fetchone()
+            if row is None:
+                raise KeyError(f"report {report_id} not found")
+            if int(row["version"]) != expected_version:
+                raise ReportVersionConflict(self._report_row_to_dict(row))
+            next_revision = self._next_report_revision(report_id)
+            self._conn.execute(
+                "INSERT INTO report_revisions "
+                "(report_id, revision, origin, content_md, facts_json, "
+                "source_fingerprint) VALUES (?, ?, 'user', ?, ?, ?)",
+                (
+                    report_id,
+                    next_revision,
+                    content_md,
+                    str(row["facts_json"]),
+                    str(row["source_fingerprint"]),
+                ),
+            )
+            self._conn.execute(
+                "UPDATE report_documents SET content_md = ?, current_revision = ?, "
+                "current_origin = 'user', version = version + 1, "
+                "updated_at = datetime('now') WHERE id = ?",
+                (content_md, next_revision, report_id),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return self.get_report_document(report_id=report_id) or {}
+
+    def restore_report_revision(
+        self,
+        report_id: int,
+        revision: int,
+        *,
+        expected_version: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        try:
+            self._conn.execute("BEGIN IMMEDIATE")
+            document = self._conn.execute(
+                "SELECT * FROM report_documents WHERE id = ?", (report_id,)
+            ).fetchone()
+            if document is None:
+                raise KeyError(f"report {report_id} not found")
+            if (
+                expected_version is not None
+                and int(document["version"]) != expected_version
+            ):
+                raise ReportVersionConflict(self._report_row_to_dict(document))
+            if revision == int(document["current_revision"]):
+                # Restoring the live revision would only duplicate it.
+                self._conn.commit()
+                return self.get_report_document(report_id=report_id) or {}
+            selected = self._conn.execute(
+                "SELECT * FROM report_revisions "
+                "WHERE report_id = ? AND revision = ?",
+                (report_id, revision),
+            ).fetchone()
+            if selected is None:
+                raise KeyError(f"report revision {revision} not found")
+            # Accepting the pending candidate hands the document back to the
+            # generator; restoring an older revision keeps it user-protected.
+            origin = (
+                "generated"
+                if document["candidate_revision"] is not None
+                and revision == int(document["candidate_revision"])
+                else "restored"
+            )
+            next_revision = self._next_report_revision(report_id)
+            self._conn.execute(
+                "INSERT INTO report_revisions "
+                "(report_id, revision, origin, content_md, facts_json, "
+                "source_fingerprint) VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    report_id,
+                    next_revision,
+                    origin,
+                    str(selected["content_md"]),
+                    str(selected["facts_json"]),
+                    str(selected["source_fingerprint"]),
+                ),
+            )
+            self._conn.execute(
+                "UPDATE report_documents SET content_md = ?, facts_json = ?, "
+                "source_fingerprint = ?, current_revision = ?, "
+                "current_origin = ?, candidate_revision = NULL, "
+                "update_available = 0, version = version + 1, "
+                "updated_at = datetime('now') WHERE id = ?",
+                (
+                    str(selected["content_md"]),
+                    str(selected["facts_json"]),
+                    str(selected["source_fingerprint"]),
+                    next_revision,
+                    origin,
+                    report_id,
+                ),
+            )
+            self._conn.commit()
+        except Exception:
+            self._conn.rollback()
+            raise
+        return self.get_report_document(report_id=report_id) or {}
+
+    def _next_report_revision(self, report_id: int) -> int:
+        row = self._conn.execute(
+            "SELECT COALESCE(MAX(revision), 0) + 1 AS next_revision "
+            "FROM report_revisions WHERE report_id = ?",
+            (report_id,),
+        ).fetchone()
+        return int(row["next_revision"])
+
+    def _report_row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
+        data = dict(row)
+        data["facts"] = self._safe_json_list(data.pop("facts_json", "[]"))
+        data["update_available"] = bool(data.get("update_available"))
+        return data
+
+    def _report_revision_row_to_dict(self, row: sqlite3.Row) -> Dict[str, Any]:
+        data = dict(row)
+        data["facts"] = self._safe_json_list(data.pop("facts_json", "[]"))
+        return data
 
     # === State Snapshots (change-only) ===
 

@@ -37,12 +37,17 @@ class ServiceManager:
         project_root: Path,
         data_dir: Path,
         runner: Optional[Runner] = None,
+        unit_dir: Optional[Path] = None,
     ) -> None:
         self.project_root = Path(project_root)
         self.data_dir = Path(data_dir)
         self.runner = runner or subprocess.run
+        self.unit_dir = Path(unit_dir) if unit_dir else Path.home() / ".config/systemd/user"
 
     def install(self) -> None:
+        if platform.system() == "Linux":
+            self._install_linux()
+            return
         self._require_windows()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         result = self._run_powershell(self._install_script(), check=False)
@@ -54,18 +59,37 @@ class ServiceManager:
         self._raise_service_error(result)
 
     def uninstall(self) -> None:
+        if platform.system() == "Linux":
+            self._uninstall_linux()
+            return
         self._require_windows()
         self._run_powershell(self._uninstall_script())
 
     def start(self) -> None:
+        if platform.system() == "Linux":
+            if shutil.which("systemctl") is None:
+                raise ServiceUnsupportedError(
+                    "Linux service management requires systemctl."
+                )
+            self._run_systemctl("start", f"{TASK_NAME}.service")
+            return
         self._require_windows()
         self._run_powershell(self._start_script())
 
     def stop(self) -> None:
+        if platform.system() == "Linux":
+            if shutil.which("systemctl") is None:
+                raise ServiceUnsupportedError(
+                    "Linux service management requires systemctl."
+                )
+            self._run_systemctl("stop", f"{TASK_NAME}.service")
+            return
         self._require_windows()
         self._run_powershell(self._stop_script())
 
     def status(self) -> ServiceStatus:
+        if platform.system() == "Linux":
+            return self._linux_status()
         self._require_windows()
         result = self._run_powershell(self._status_script(), check=True)
         output = (result.stdout or "").strip()
@@ -98,8 +122,100 @@ class ServiceManager:
     def _require_windows(self) -> None:
         if platform.system() != "Windows":
             raise ServiceUnsupportedError(
-                "Windows Task Scheduler service management is only available on Windows."
+                "Service management is available on Windows Task Scheduler and "
+                "Linux systemd user sessions."
             )
+
+    @property
+    def unit_path(self) -> Path:
+        return self.unit_dir / f"{TASK_NAME}.service"
+
+    def _install_linux(self) -> None:
+        if shutil.which("systemctl") is None:
+            raise ServiceUnsupportedError("Linux service management requires systemctl.")
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.unit_dir.mkdir(parents=True, exist_ok=True)
+        self.unit_path.write_text(self._linux_unit(), encoding="utf-8")
+        self._run_systemctl("daemon-reload")
+        self._run_systemctl("enable", "--now", f"{TASK_NAME}.service")
+
+    def _uninstall_linux(self) -> None:
+        if shutil.which("systemctl") is None:
+            raise ServiceUnsupportedError("Linux service management requires systemctl.")
+        self._run_systemctl(
+            "disable", "--now", f"{TASK_NAME}.service", check=False
+        )
+        self.unit_path.unlink(missing_ok=True)
+        self._run_systemctl("daemon-reload")
+
+    def _linux_status(self) -> ServiceStatus:
+        if shutil.which("systemctl") is None:
+            raise ServiceUnsupportedError("Linux service management requires systemctl.")
+        result = self._run_systemctl(
+            "show",
+            f"{TASK_NAME}.service",
+            "--property=LoadState",
+            "--property=ActiveState",
+            "--property=MainPID",
+            check=False,
+        )
+        values = {}
+        for line in (result.stdout or "").splitlines():
+            key, separator, value = line.partition("=")
+            if separator:
+                values[key] = value
+        installed = values.get("LoadState") not in {None, "not-found"}
+        active = values.get("ActiveState", "unknown")
+        state = {
+            "active": "Running",
+            "inactive": "Ready",
+            "failed": "Failed",
+            "activating": "Queued",
+            "deactivating": "Queued",
+        }.get(active, "Unknown" if installed else "NotInstalled")
+        raw_pid = values.get("MainPID", "0")
+        daemon_pids = (
+            (int(raw_pid),) if raw_pid.isdigit() and int(raw_pid) > 0 else ()
+        )
+        return ServiceStatus(installed=installed, state=state, daemon_pids=daemon_pids)
+
+    def _linux_unit(self) -> str:
+        python = _quote_systemd(str(Path(sys.executable)))
+        source_path = self._source_pythonpath()
+        environment = (
+            f'Environment="PYTHONPATH={_escape_systemd_environment(str(source_path))}"\n'
+            if source_path
+            else ""
+        )
+        stdout_target = self.data_dir / "aw-coach-daemon.log"
+        stderr_target = self.data_dir / "aw-coach-daemon.err.log"
+        return (
+            "[Unit]\n"
+            f"Description={TASK_DESCRIPTION}\n"
+            "After=graphical-session.target\n\n"
+            "[Service]\n"
+            "Type=simple\n"
+            f"{environment}"
+            f"ExecStart={python} -m aw_coach.daemon\n"
+            "Restart=on-failure\n"
+            "RestartSec=5\n"
+            f"StandardOutput=append:{stdout_target}\n"
+            f"StandardError=append:{stderr_target}\n"
+            "NoNewPrivileges=true\n"
+            "PrivateTmp=true\n\n"
+            "[Install]\n"
+            "WantedBy=default.target\n"
+        )
+
+    def _run_systemctl(
+        self, *arguments: str, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        result = self.runner(
+            ["systemctl", "--user", *arguments], capture_output=True, text=True
+        )
+        if check and result.returncode != 0:
+            self._raise_service_error(result)
+        return result
 
     def _python_executable(self) -> Path:
         pythonw = shutil.which("pythonw.exe")
@@ -272,3 +388,11 @@ class ServiceManager:
     def _quote_ps_double(self, value: str) -> str:
         escaped = str(value).replace("`", "``").replace('"', '`"').replace("$", "`$")
         return f'"{escaped}"'
+
+
+def _quote_systemd(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _escape_systemd_environment(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("%", "%%")

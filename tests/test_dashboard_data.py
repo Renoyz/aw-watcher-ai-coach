@@ -4,7 +4,13 @@ from datetime import datetime, timedelta
 from types import SimpleNamespace
 
 from aw_coach.collector import ActivitySlice
-from aw_coach.config import AnalysisConfig, CostConfig, ScreenshotConfig, VisionConfig
+from aw_coach.config import (
+    CURRENT_SCREENSHOT_CONSENT_VERSION,
+    AnalysisConfig,
+    CostConfig,
+    ScreenshotConfig,
+    VisionConfig,
+)
 from aw_coach.storage import Storage
 from aw_coach.web.data import DashboardDataService
 
@@ -94,7 +100,10 @@ def _service(tmp_path):
         db_path=db_path,
         analysis=AnalysisConfig(),
         cost=CostConfig(),
-        screenshot=ScreenshotConfig(enabled=True),
+        screenshot=ScreenshotConfig(
+            enabled=True,
+            consent_version=CURRENT_SCREENSHOT_CONSENT_VERSION,
+        ),
         vision=VisionConfig(enabled=True, api_key="test"),
     )
     return DashboardDataService(

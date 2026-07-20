@@ -24,11 +24,32 @@ pre {
   border-radius: 8px;
   padding: 18px;
 }
+details {
+  margin-top: 16px;
+  background: #fff;
+  border: 1px solid #d9dee8;
+  border-radius: 8px;
+}
+summary {
+  cursor: pointer;
+  padding: 14px 18px;
+  font-weight: 650;
+}
+details pre {
+  margin: 0;
+  border: 0;
+  border-top: 1px solid #e5e7eb;
+  border-radius: 0 0 8px 8px;
+}
 </style>
 </head>
 <body>
 <main>
-<pre>{{ report_markdown }}</pre>
+<pre>{{ report_main }}</pre>
+<details {{ audit_hidden }}>
+  <summary>审计详情</summary>
+  <pre>{{ report_audit }}</pre>
+</details>
 </main>
 </body>
 </html>

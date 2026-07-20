@@ -29,6 +29,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Callable, List, Optional, Set, Tuple, cast
 
+from aw_coach.config import load_config
 from aw_coach.vision import VisionActivityResult, VisionRequestError
 
 if TYPE_CHECKING:
@@ -446,6 +447,18 @@ class ScreenshotTrigger:
 # ---------------------------------------------------------------------------
 
 
+def _persisted_screenshot_consent() -> bool:
+    """Read the versioned privacy consent from the config file; fail closed."""
+    try:
+        return load_config().screenshot.consent_granted
+    except Exception:
+        logger.warning(
+            "Screenshot consent could not be verified; skipping capture",
+            exc_info=True,
+        )
+        return False
+
+
 def capture_and_analyze(
     state,
     trigger: ScreenshotTrigger,
@@ -456,8 +469,10 @@ def capture_and_analyze(
     interval_minutes: int = 10,
     max_per_hour: int = MAX_PER_HOUR,
     max_per_day: int = MAX_PER_DAY,
+    min_diff_ratio: float = 0.0,
     vision_analyzer=None,
     on_local_result: Optional[Callable[[ScreenshotAnalysisResult], None]] = None,
+    consent_granted: Optional[bool] = None,
 ) -> Tuple[Optional[ScreenshotAnalysisResult], Optional["Image.Image"]]:
     """One-shot: decide, capture, analyze, return result (or None if skipped).
 
@@ -466,10 +481,21 @@ def capture_and_analyze(
         trigger: ScreenshotTrigger instance (keeps history)
         previous_image: Previous screenshot for diff comparison
         rule_skip_screenshot: Whether the matched rule requests skipping screenshots
+        consent_granted: Privacy consent gate. ``None`` re-reads the persisted
+            consent from the config file (fail closed); callers that already
+            checked may pass the value explicitly.
 
     Returns:
         Tuple of (ScreenshotAnalysisResult or None, captured Image or None)
     """
+    # Second consent gate behind the scheduler check: never capture without a
+    # current privacy consent, even if a caller's in-memory config is stale.
+    if consent_granted is None:
+        consent_granted = _persisted_screenshot_consent()
+    if not consent_granted:
+        logger.info("Screenshot skipped: privacy consent not granted")
+        return None, None
+
     now = datetime.now(timezone.utc).astimezone()
 
     if scheduled:
@@ -502,15 +528,26 @@ def capture_and_analyze(
     content_type = classify_content_type(diff_ratio)
     brightness = compute_brightness(img)
 
+    # A frame with no meaningful visual change cannot add report evidence.
+    # Decide this before OCR or remote vision so static screens are effectively
+    # free while still refreshing the small in-memory comparison reference.
+    diff_reference = _resize_for_comparison(img)
+    if previous_image is not None and diff_ratio < max(0.0, min_diff_ratio):
+        trigger.record_capture(now, state.current_app, state.current_title)
+        logger.debug(
+            "Screenshot skipped as duplicate: diff=%.4f threshold=%.4f",
+            diff_ratio,
+            min_diff_ratio,
+        )
+        return None, diff_reference
+
     # Optional OCR
-    ocr_text = extract_text(img)
+    ocr_text = _bounded_ocr_text(extract_text(img))
 
     trigger.record_capture(now, state.current_app, state.current_title)
 
     # Privacy: discard full-resolution image; keep only a tiny grayscale
     # thumbnail sufficient for frame-to-frame diff in the next tick.
-    diff_reference = _resize_for_comparison(img)
-
     result = ScreenshotAnalysisResult(
         captured_at=now,
         app=state.current_app,
@@ -564,3 +601,18 @@ def capture_and_analyze(
                 result.vision_error_code,
             )
     return result, diff_reference
+
+
+def _bounded_ocr_text(value: Optional[str]) -> Optional[str]:
+    """Keep only a few short OCR fragments suitable for report evidence."""
+    if not value:
+        return None
+    fragments = []
+    for raw_line in value.splitlines():
+        line = " ".join(raw_line.split()).strip()
+        if len(line) < MIN_OCR_LENGTH:
+            continue
+        fragments.append(line[:120])
+        if len(fragments) == 3:
+            break
+    return "\n".join(fragments) or None

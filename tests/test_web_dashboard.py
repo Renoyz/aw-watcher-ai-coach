@@ -18,9 +18,14 @@ import pytest
 from aw_coach.analyzer import AnalysisResult
 from aw_coach.collector import ActivitySlice, DataCollector
 from aw_coach.config import AIConfig, AnalysisConfig, CostConfig, OpenAIConfig
+from aw_coach.reports.service import ReportService
 from aw_coach.rules.engine import RuleResult
 from aw_coach.storage import Storage
-from aw_coach.web.dashboard import dashboard_html, generate_html_dashboard
+from aw_coach.web.dashboard import (
+    dashboard_html,
+    generate_html_dashboard,
+    generate_report_page,
+)
 from aw_coach.web.data import DashboardConflictError
 from aw_coach.web.helpers import (
     build_activity_heatmap,
@@ -67,6 +72,16 @@ def _authenticated_opener(server):
         assert response.status == 200
     origin = f"http://127.0.0.1:{server.port}"
     return opener, origin
+
+
+def _post_report_edit(opener, origin, report_id, content_md, version):
+    req = request.Request(
+        f"{origin}/api/reports/{report_id}",
+        data=json.dumps({"content_md": content_md, "version": version}).encode(),
+        headers={"Content-Type": "application/json", "Origin": origin},
+        method="POST",
+    )
+    return opener.open(req, timeout=5)
 
 
 def test_interactive_server_uses_visual_timeline_home_and_keeps_legacy(tmp_path):
@@ -128,6 +143,216 @@ def test_interactive_server_uses_visual_timeline_home_and_keeps_legacy(tmp_path)
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in report
     assert "<script>alert(1)</script>" not in report
 
+
+def test_interactive_server_report_editor_api_saves_revisions_and_conflicts(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        analysis=AnalysisConfig(),
+        screenshot=SimpleNamespace(enabled=True),
+        vision=SimpleNamespace(enabled=False, min_confidence=0.55),
+    )
+    with Storage(cfg.db_path) as storage:
+        document = ReportService(cfg, storage).save_generated(
+            kind="daily",
+            period_start=date(2026, 5, 30),
+            content_md="# Generated report",
+            facts=[{"fact_id": "F001", "statement": "有效工作 1.0 小时"}],
+            source_fingerprint="source-one",
+        )
+
+    with patch.object(DataCollector, "__init__", lambda self, **kw: None), patch.object(
+        DataCollector, "fetch_range", return_value=[_slice()]
+    ):
+        server = InteractiveReportServer(cfg, date(2026, 5, 30), port=0)
+        server.start()
+        try:
+            opener, origin = _authenticated_opener(server)
+            with opener.open(f"{origin}/report-editor.html", timeout=5) as response:
+                assert b"report-editor.js" in response.read()
+            with opener.open(
+                f"{origin}/api/reports?kind=daily&start=2026-05-30", timeout=5
+            ) as response:
+                loaded = json.loads(response.read())["document"]
+            update = request.Request(
+                f"{origin}/api/reports/{document['id']}",
+                data=json.dumps(
+                    {"content_md": "# My edited report", "version": loaded["version"]}
+                ).encode(),
+                headers={"Content-Type": "application/json", "Origin": origin},
+                method="POST",
+            )
+            with opener.open(update, timeout=5) as response:
+                edited = json.loads(response.read())["document"]
+            assert edited["current_origin"] == "user"
+            with opener.open(
+                f"{origin}/api/reports/{document['id']}/revisions", timeout=5
+            ) as response:
+                revisions = json.loads(response.read())["items"]
+            assert len(revisions) == 2
+            with opener.open(
+                f"{origin}/api/reports/{document['id']}/download", timeout=5
+            ) as response:
+                assert response.read() == b"# My edited report"
+                assert "attachment" in response.headers["Content-Disposition"]
+
+            stale = request.Request(
+                f"{origin}/api/reports/{document['id']}",
+                data=json.dumps(
+                    {"content_md": "# Stale overwrite", "version": loaded["version"]}
+                ).encode(),
+                headers={"Content-Type": "application/json", "Origin": origin},
+                method="POST",
+            )
+            with pytest.raises(error.HTTPError) as conflict:
+                opener.open(stale, timeout=5)
+            with closing(conflict.value) as response:
+                assert response.code == 409
+                current = json.loads(response.read())["document"]
+            assert current["content_md"] == "# My edited report"
+        finally:
+            server.stop()
+
+
+def test_interactive_server_report_editor_force_save_resolves_conflict(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        analysis=AnalysisConfig(),
+        screenshot=SimpleNamespace(enabled=True),
+        vision=SimpleNamespace(enabled=False, min_confidence=0.55),
+    )
+    with Storage(cfg.db_path) as storage:
+        document = ReportService(cfg, storage).save_generated(
+            kind="daily",
+            period_start=date(2026, 5, 30),
+            content_md="# Generated report",
+            facts=[],
+            source_fingerprint="source-one",
+        )
+
+    with patch.object(DataCollector, "__init__", lambda self, **kw: None), patch.object(
+        DataCollector, "fetch_range", return_value=[_slice()]
+    ):
+        server = InteractiveReportServer(cfg, date(2026, 5, 30), port=0)
+        server.start()
+        try:
+            opener, origin = _authenticated_opener(server)
+            with opener.open(
+                f"{origin}/api/reports?kind=daily&start=2026-05-30", timeout=5
+            ) as response:
+                loaded = json.loads(response.read())["document"]
+            base_version = loaded["version"]
+
+            # Another session saves first and moves the document version on.
+            with _post_report_edit(
+                opener, origin, document["id"], "# Other session edit", base_version
+            ) as response:
+                other = json.loads(response.read())["document"]
+            assert other["version"] == base_version + 1
+
+            # This session still holds the stale version: the save conflicts and
+            # the 409 carries the latest document for the conflict banner.
+            with pytest.raises(error.HTTPError) as conflict:
+                _post_report_edit(
+                    opener, origin, document["id"], "# My local edit", base_version
+                )
+            with closing(conflict.value) as response:
+                assert response.code == 409
+                latest = json.loads(response.read())["document"]
+            assert latest["version"] == base_version + 1
+            assert latest["current_revision"] == other["current_revision"]
+            assert latest["current_origin"] == "user"
+            assert latest["updated_at"]
+            assert latest["content_md"] == "# Other session edit"
+
+            # Force save: resubmit the local content against the latest version.
+            with _post_report_edit(
+                opener, origin, document["id"], "# My local edit", latest["version"]
+            ) as response:
+                forced = json.loads(response.read())["document"]
+            assert forced["version"] == base_version + 2
+            assert forced["content_md"] == "# My local edit"
+            assert forced["current_origin"] == "user"
+            with opener.open(
+                f"{origin}/api/reports/{document['id']}/revisions", timeout=5
+            ) as response:
+                revisions = json.loads(response.read())["items"]
+            assert [item["content_md"] for item in revisions] == [
+                "# My local edit",
+                "# Other session edit",
+                "# Generated report",
+            ]
+        finally:
+            server.stop()
+
+
+def test_interactive_server_report_editor_candidate_does_not_conflict(tmp_path):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        analysis=AnalysisConfig(),
+        screenshot=SimpleNamespace(enabled=True),
+        vision=SimpleNamespace(enabled=False, min_confidence=0.55),
+    )
+    with Storage(cfg.db_path) as storage:
+        document = ReportService(cfg, storage).save_generated(
+            kind="daily",
+            period_start=date(2026, 5, 30),
+            content_md="# Generated report",
+            facts=[],
+            source_fingerprint="source-one",
+        )
+
+    with patch.object(DataCollector, "__init__", lambda self, **kw: None), patch.object(
+        DataCollector, "fetch_range", return_value=[_slice()]
+    ):
+        server = InteractiveReportServer(cfg, date(2026, 5, 30), port=0)
+        server.start()
+        try:
+            opener, origin = _authenticated_opener(server)
+            with opener.open(
+                f"{origin}/api/reports?kind=daily&start=2026-05-30", timeout=5
+            ) as response:
+                loaded = json.loads(response.read())["document"]
+            # A first edit makes the current document user-owned (protected),
+            # the user then keeps editing from this version.
+            with _post_report_edit(
+                opener, origin, document["id"], "# First user edit", loaded["version"]
+            ) as response:
+                editing_base = json.loads(response.read())["document"]
+
+            # Background regeneration lands as a candidate without bumping the
+            # document version while the edit session is still open.
+            with Storage(cfg.db_path) as storage:
+                candidate = ReportService(cfg, storage).save_generated(
+                    kind="daily",
+                    period_start=date(2026, 5, 30),
+                    content_md="# Regenerated candidate",
+                    facts=[],
+                    source_fingerprint="source-two",
+                )
+            assert candidate["version"] == editing_base["version"]
+            assert candidate["update_available"] is True
+            assert candidate["content_md"] == "# First user edit"
+            with opener.open(
+                f"{origin}/api/reports/{document['id']}", timeout=5
+            ) as response:
+                current = json.loads(response.read())["document"]
+            assert current["version"] == editing_base["version"]
+            assert current["update_available"] is True
+
+            # Saving with the pre-candidate version succeeds: no false 409.
+            with _post_report_edit(
+                opener, origin, document["id"],
+                "# Second user edit", editing_base["version"],
+            ) as response:
+                saved = json.loads(response.read())["document"]
+            assert saved["version"] == editing_base["version"] + 1
+            assert saved["content_md"] == "# Second user edit"
+            assert saved["current_origin"] == "user"
+        finally:
+            server.stop()
 
 def test_interactive_server_rotates_discovery_file(tmp_path):
     cfg = SimpleNamespace(
@@ -198,6 +423,22 @@ def test_dashboard_templates_are_package_data():
     assert ".visual-analysis" in stylesheet
     assert ".raw-response pre" in stylesheet
     assert ".vision-health" in stylesheet
+
+
+def test_report_page_collapses_audit_and_escapes_user_content(tmp_path):
+    config = SimpleNamespace(reports_dir=tmp_path)
+    markdown = (
+        "# Daily\n\n<script>alert(1)</script>\n\n"
+        "## 审计详情\n\n### 事实依据\n\nsecret"
+    )
+
+    path = generate_report_page(config, date(2026, 7, 20), markdown)
+    html = path.read_text(encoding="utf-8")
+
+    assert "<summary>审计详情</summary>" in html
+    assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+    assert "<script>alert(1)</script>" not in html
+    assert "### 事实依据" in html
 
 
 def test_generate_html_dashboard_uses_template(tmp_path):

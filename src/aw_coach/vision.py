@@ -18,6 +18,7 @@ JSON 字段：
 - category: 工作分类，例如 开发、沟通、文档、业务分析、设计、其他
 - task_label: 可用于时间线的任务名称，无法确定时为空字符串
 - project_hint: 可见项目或客户线索，无法确定时为空字符串
+- screen_state: 屏幕状态，只能是 active、locked、blank、idle 或 unknown
 - visible_text: 你能稳定识别出的关键文字数组
 - ui_entities: 页面中的关键业务对象、文件名、订单号或数值数组
 - summary: 可直接放入日报活动时间线的一段中文总结
@@ -32,6 +33,7 @@ JSON 字段：
 """
 
 DEFAULT_USER_AGENT = "aw-watcher-ai-coach-vision/0.1"
+VALID_SCREEN_STATES = {"active", "locked", "blank", "idle", "unknown"}
 
 
 @dataclass
@@ -41,6 +43,7 @@ class VisionActivityResult:
     summary: str = ""
     task_label: Optional[str] = None
     project_hint: Optional[str] = None
+    screen_state: str = "unknown"
     visible_text: List[str] = field(default_factory=list)
     ui_entities: List[str] = field(default_factory=list)
     confidence: float = 0.0
@@ -153,12 +156,17 @@ def normalize_vision_result(data: Dict[str, Any]) -> VisionActivityResult:
     except (TypeError, ValueError):
         confidence = 0.0
 
+    screen_state = str(data.get("screen_state") or "unknown").strip().lower()
+    if screen_state not in VALID_SCREEN_STATES:
+        screen_state = "unknown"
+
     return VisionActivityResult(
         activity=str(data.get("activity") or ""),
         category=str(data.get("category") or "其他"),
         summary=str(data.get("summary") or data.get("activity") or ""),
         task_label=optional_text(data.get("task_label")),
         project_hint=optional_text(data.get("project_hint")),
+        screen_state=screen_state,
         visible_text=string_list(data.get("visible_text")),
         ui_entities=string_list(data.get("ui_entities")),
         confidence=max(0.0, min(confidence, 1.0)),

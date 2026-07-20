@@ -113,10 +113,7 @@ class DashboardDataService:
             ],
             "stages": [self._public_stage(stage) for stage in stages],
             "activity_distribution": distribution,
-            "hourly_scores": [
-                {"hour": int(hour), "score": int(score)}
-                for hour, score in analysis.hourly_scores
-            ],
+            "hourly_scores": self._hourly_scores(analysis),
             "insights": loaded["insights"],
             "action_center": loaded["action_center"],
         }
@@ -132,6 +129,24 @@ class DashboardDataService:
             timespec="seconds"
         )
         return payload
+
+    @staticmethod
+    def _hourly_scores(analysis: Any) -> List[Dict[str, Any]]:
+        metrics = {
+            int(item.hour): item for item in getattr(analysis, "hourly_metrics", [])
+        }
+        output = []
+        for hour, score in analysis.hourly_scores:
+            item: Dict[str, Any] = {"hour": int(hour), "score": int(score)}
+            metric = metrics.get(int(hour))
+            if metric is not None:
+                item.update(
+                    effective_minutes=round(float(metric.effective_hours) * 60),
+                    confidence=str(metric.confidence),
+                    switch_source=str(metric.switch_source),
+                )
+            output.append(item)
+        return output
 
     def get_stage(self, stage_id: str, day_value: str) -> Dict[str, Any]:
         loaded = self._load(self._validate_day(day_value))
@@ -541,8 +556,10 @@ class DashboardDataService:
         events: List[Dict[str, Any]],
         day: str,
     ) -> Dict[str, Any]:
+        screenshot_config = getattr(self.config, "screenshot", None)
         screenshot_enabled = bool(
-            getattr(getattr(self.config, "screenshot", None), "enabled", False)
+            getattr(screenshot_config, "enabled", False)
+            and getattr(screenshot_config, "consent_granted", True)
         )
         vision_enabled = bool(
             getattr(getattr(self.config, "vision", None), "enabled", False)
@@ -569,7 +586,7 @@ class DashboardDataService:
             item for item in remote_events if item.get("vision_status") == "pending"
         ]
         vision_config = getattr(self.config, "vision", None)
-        interval = int(getattr(vision_config, "interval_minutes", 10))
+        interval = int(getattr(screenshot_config, "interval_minutes", 10))
         latest = remote_events[-1] if remote_events else None
         latest_success = succeeded[-1] if succeeded else None
         last_error = failed[-1] if failed else None

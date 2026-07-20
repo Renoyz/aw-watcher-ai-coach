@@ -70,7 +70,11 @@ class WorkContent:
             duration_sec=max(0.0, float(data.get("duration_sec") or 0.0)),
             intent=str(data.get("intent") or "unknown"),
             summary=str(data.get("summary") or ""),
-            outcome=str(data.get("outcome") or "in_progress"),
+            outcome=(
+                str(data.get("outcome") or "")
+                if "outcome" in data
+                else "in_progress"
+            ),
             next_step=str(data.get("next_step") or ""),
             confidence=min(1.0, max(0.0, float(data.get("confidence") or 0.0))),
             evidence=evidence,

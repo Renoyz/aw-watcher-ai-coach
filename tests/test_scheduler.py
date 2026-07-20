@@ -8,7 +8,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from aw_coach.collector import ActivitySlice
-from aw_coach.config import Config, ScreenshotConfig
+from aw_coach.config import CURRENT_SCREENSHOT_CONSENT_VERSION, Config, ScreenshotConfig
 from aw_coach.scheduler import CoachScheduler
 from aw_coach.screenshot import ScreenshotAnalysisResult, VisionActivityResult
 
@@ -102,6 +102,7 @@ def test_persist_screenshot_event_writes_expected_metadata():
             "summary": "用户正在查看 GitHub 代码",
             "task_label": "GitHub 代码审查",
             "project_hint": "aw-coach",
+            "screen_state": "unknown",
             "visible_text": ["main.py"],
             "ui_entities": ["GitHub"],
             "confidence": 0.84,
@@ -177,9 +178,16 @@ def test_task_session_evidence_includes_high_confidence_vision_summary():
     )
 
 
-def _screenshot_scheduler_for_submission():
+def _screenshot_scheduler_for_submission(
+    consent_version: int = CURRENT_SCREENSHOT_CONSENT_VERSION,
+):
     scheduler = CoachScheduler.__new__(CoachScheduler)
-    scheduler.config = Config(screenshot=ScreenshotConfig(enabled=True))
+    scheduler.config = Config(
+        screenshot=ScreenshotConfig(
+            enabled=True,
+            consent_version=consent_version,
+        )
+    )
     scheduler._storage = Mock()
     scheduler._storage.get_latest_screenshot_event.return_value = None
     scheduler._screenshot_trigger = None
@@ -228,7 +236,7 @@ def test_persisted_rate_limit_survives_scheduler_restart():
 
 def test_persisted_interval_survives_scheduler_restart():
     scheduler = _screenshot_scheduler_for_submission()
-    scheduler.config.vision.interval_minutes = 5
+    scheduler.config.screenshot.interval_minutes = 5
     scheduler._storage.count_screenshot_events_since.side_effect = [1, 1]
     scheduler._storage.get_latest_screenshot_event.return_value = {
         "timestamp": "2026-07-05T09:58:00+00:00"
@@ -249,7 +257,7 @@ def test_persisted_interval_survives_scheduler_restart():
 
 def test_persisted_interval_allows_capture_at_next_deadline():
     scheduler = _screenshot_scheduler_for_submission()
-    scheduler.config.vision.interval_minutes = 5
+    scheduler.config.screenshot.interval_minutes = 5
     scheduler._storage.count_screenshot_events_since.side_effect = [1, 1]
     scheduler._storage.get_latest_screenshot_event.return_value = {
         "timestamp": "2026-07-05T09:58:00+00:00"
@@ -269,9 +277,83 @@ def test_persisted_interval_allows_capture_at_next_deadline():
     scheduler._screenshot_executor.submit.assert_called_once()
 
 
-def test_daily_report_visual_events_load_all_rows_for_target_day():
+def test_screenshot_not_submitted_without_consent():
+    scheduler = _screenshot_scheduler_for_submission(consent_version=0)
+    state = SimpleNamespace(current_app="Code", current_title="main.py")
+    latest = SimpleNamespace(primary_app="Code", primary_title="main.py")
+    rule = SimpleNamespace(skip_screenshot=False)
+
+    scheduler._maybe_schedule_screenshot(
+        state,
+        latest,
+        rule,
+        datetime(2026, 7, 5, 10, 0, tzinfo=timezone.utc),
+    )
+
+    scheduler._screenshot_executor.submit.assert_not_called()
+
+
+def test_screenshot_not_submitted_with_outdated_consent_version():
+    scheduler = _screenshot_scheduler_for_submission()
+    state = SimpleNamespace(current_app="Code", current_title="main.py")
+    latest = SimpleNamespace(primary_app="Code", primary_title="main.py")
+    rule = SimpleNamespace(skip_screenshot=False)
+
+    # The accepted version no longer matches once the current version moves on.
+    with patch("aw_coach.config.CURRENT_SCREENSHOT_CONSENT_VERSION", 2):
+        scheduler._maybe_schedule_screenshot(
+            state,
+            latest,
+            rule,
+            datetime(2026, 7, 5, 10, 0, tzinfo=timezone.utc),
+        )
+
+    scheduler._screenshot_executor.submit.assert_not_called()
+
+
+def test_consent_hot_reload_stops_and_resumes_screenshot_scheduling():
+    scheduler = _screenshot_scheduler_for_submission()
+    scheduler._storage.count_screenshot_events_since.side_effect = [0, 0, 0, 0]
+    scheduler._screenshot_executor.submit.return_value = Mock()
+    state = SimpleNamespace(current_app="Code", current_title="main.py")
+    latest = SimpleNamespace(primary_app="Code", primary_title="main.py")
+    rule = SimpleNamespace(skip_screenshot=False)
+    now = datetime(2026, 7, 5, 10, 0, tzinfo=timezone.utc)
+    granted = Config(
+        screenshot=ScreenshotConfig(
+            enabled=True,
+            consent_version=CURRENT_SCREENSHOT_CONSENT_VERSION,
+        )
+    )
+    revoked = Config(screenshot=ScreenshotConfig(enabled=True, consent_version=0))
+
+    with patch.object(
+        CoachScheduler, "_config_file_mtime", side_effect=[1, 2, 3]
+    ), patch(
+        "aw_coach.scheduler.load_config",
+        side_effect=[granted, revoked, granted],
+    ):
+        scheduler._refresh_task_overrides()
+        scheduler._maybe_schedule_screenshot(state, latest, rule, now)
+        assert scheduler._screenshot_executor.submit.call_count == 1
+
+        # privacy revoke: the next cycle stops submitting captures.
+        scheduler._screenshot_future = None
+        scheduler._refresh_task_overrides()
+        scheduler._maybe_schedule_screenshot(state, latest, rule, now)
+        assert scheduler._screenshot_executor.submit.call_count == 1
+
+        # privacy accept: the following cycle resumes captures.
+        scheduler._refresh_task_overrides()
+        scheduler._maybe_schedule_screenshot(state, latest, rule, now)
+        assert scheduler._screenshot_executor.submit.call_count == 2
     scheduler = CoachScheduler.__new__(CoachScheduler)
-    scheduler.config = Config(screenshot=ScreenshotConfig(enabled=True))
+    scheduler.config = Config(
+        screenshot=ScreenshotConfig(
+            enabled=True,
+            consent_version=CURRENT_SCREENSHOT_CONSENT_VERSION,
+        )
+    )
     scheduler._storage = Mock()
     events = [{"id": 1, "vision_status": "ok", "vision": {"summary": "done"}}]
     scheduler._storage.get_screenshot_events.return_value = events
@@ -293,7 +375,12 @@ def test_daily_report_visual_events_distinguish_disabled_and_empty():
     scheduler.config = Config()
     assert scheduler._load_visual_events_for_report(date(2026, 7, 5)) is None
 
-    scheduler.config = Config(screenshot=ScreenshotConfig(enabled=True))
+    scheduler.config = Config(
+        screenshot=ScreenshotConfig(
+            enabled=True,
+            consent_version=CURRENT_SCREENSHOT_CONSENT_VERSION,
+        )
+    )
     assert scheduler._load_visual_events_for_report(date(2026, 7, 5)) == []
 
 

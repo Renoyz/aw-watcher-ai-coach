@@ -134,7 +134,7 @@ function renderDay(day) {
   $("#review-count").textContent = String(day.overview.review_count);
   $("#raw-count").textContent = String(day.counts.raw_events);
   $("#stage-count").textContent = `${day.counts.stages} 个阶段`;
-  $("#open-report").href = `reports/${encodeURIComponent(day.date)}.html`;
+  $("#open-report").href = `/report-editor.html?kind=daily&start=${encodeURIComponent(day.date)}`;
   renderPrivacy(day.status);
   renderVisionHealth(day.status?.visual || {}, day.visual_attempts || []);
   renderTimeMap(day.time_map);
@@ -150,6 +150,26 @@ function renderPrivacy(status) {
   const copy = status.state === "disabled" ? "视觉分析未开启" : status.state === "ready" ? "视觉分析已开启" : "视觉数据采集中";
   $("span:last-child", button).textContent = copy;
   button.dataset.message = `${copy}。原始截图不持久化；Kimi 返回 JSON 仅保存在本机并可在证据详情中展开。`;
+}
+
+async function reviewScreenshotPrivacy(promptOnlyWhenRequired = false) {
+  try {
+    const privacy = await api("/api/privacy");
+    const button = $("#privacy-status");
+    const active = privacy.screenshot_enabled;
+    const pending = privacy.review_required;
+    $("span:last-child", button).textContent = pending ? "需要隐私确认" : active ? "本地采样已开启" : "本地采样已关闭";
+    button.dataset.message = `本地采样${active ? "已开启" : "已关闭"}；原始截图不落盘；远程视觉${privacy.remote_vision_enabled ? "已单独开启" : "未开启"}。`;
+    if (promptOnlyWhenRequired && !pending) return;
+    const accepted = window.confirm(
+      "是否启用本地截图采样？\n\n默认最多每 10 分钟一帧；原始截图不会写入磁盘；本机可能保存少量 OCR 片段作为报告证据；远程视觉仍需单独开启。\n\n确定=同意启用，取消=拒绝并保持关闭。"
+    );
+    const updated = await api("/api/privacy/consent", {method: "POST", body: {accepted}});
+    $("span:last-child", button).textContent = updated.screenshot_enabled ? "本地采样已开启" : "本地采样已关闭";
+    showToast(updated.screenshot_enabled ? "已记录同意，本地采样将在下一周期生效。" : "已记录拒绝，本地采样保持关闭。");
+  } catch (error) {
+    showToast(error.message, true);
+  }
 }
 
 function renderVisionHealth(metrics, visual_attempts) {
@@ -677,7 +697,7 @@ $("#mark-key").addEventListener("click", () => state.selectedStage && toggleKey(
 $$("[data-close-modal]").forEach(button => button.addEventListener("click", () => closeLayer($("#correction-modal"))));
 $$("[data-close-feed]").forEach(button => button.addEventListener("click", () => closeLayer($("#feed-modal"))));
 $("#save-correction").addEventListener("click", saveCorrection); $("#toast-action").addEventListener("click", undoCorrection);
-$("#privacy-status").addEventListener("click", event => showToast(event.currentTarget.dataset.message)); $("#privacy-details").addEventListener("click", () => showToast("原始截图仅在内存中分析；本地只保存分类、摘要、置信度和来源计数。"));
+$("#privacy-status").addEventListener("click", () => reviewScreenshotPrivacy(false)); $("#privacy-details").addEventListener("click", () => reviewScreenshotPrivacy(false));
 $("#show-inbox").addEventListener("click", () => openFeed("inbox")); $("#show-messages").addEventListener("click", () => openFeed("messages"));
 $("#feed-list").addEventListener("click", event => { const button = event.target.closest("button[data-feed-action]"); if (button) handleFeedAction(button); });
 $("#generate-summary").addEventListener("click", async event => { const button = event.currentTarget; button.disabled = true; try { const payload = await api(`/api/v2/day/${encodeURIComponent(state.date)}/summary`, {method: "POST", body: {}}); $("#insight-title").textContent = "完整日报摘要"; $("#insight-body").textContent = payload.summary; showToast("日报摘要已生成"); } catch (error) { showToast(error.message, true); } finally { button.disabled = false; } });
@@ -689,3 +709,4 @@ document.addEventListener("keydown", event => { trapFocus(event); if (event.key 
 $(".segmented").addEventListener("keydown", event => { if (!["ArrowLeft", "ArrowRight"].includes(event.key)) return; event.preventDefault(); const visual = document.activeElement === $("#raw-tab"); const next = event.key === "ArrowRight" ? !visual : visual; const target = next ? $("#raw-tab") : $("#visual-tab"); target.focus(); target.click(); });
 
 loadDay();
+reviewScreenshotPrivacy(true);

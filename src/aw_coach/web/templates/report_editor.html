@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>AI Coach · 报告编辑器</title>
+  <style>
+    :root { color-scheme: light; font-family: Inter, ui-sans-serif, system-ui, sans-serif; color: #172033; background: #f5f7fb; }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    button, select, textarea { font: inherit; }
+    header { position: sticky; top: 0; z-index: 2; display: flex; align-items: center; gap: 12px; padding: 14px 22px; border-bottom: 1px solid #dce2ec; background: rgba(255,255,255,.96); }
+    header a { color: #3454d1; text-decoration: none; font-weight: 650; }
+    header h1 { margin: 0; font-size: 18px; flex: 1; }
+    .badge { border-radius: 999px; background: #eef2ff; color: #3048aa; padding: 5px 10px; font-size: 12px; }
+    .badge.warn { background: #fff3d6; color: #8a5700; }
+    button, .download { border: 1px solid #c9d1df; border-radius: 8px; background: white; padding: 8px 13px; color: #172033; cursor: pointer; text-decoration: none; }
+    button.primary { background: #3454d1; border-color: #3454d1; color: white; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    main { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 18px; max-width: 1320px; margin: 0 auto; padding: 20px; }
+    .card { background: white; border: 1px solid #dce2ec; border-radius: 12px; box-shadow: 0 4px 18px rgba(28,40,68,.05); }
+    .toolbar { display: flex; align-items: center; gap: 10px; padding: 12px 14px; border-bottom: 1px solid #e4e8f0; }
+    .toolbar .status { margin-left: auto; color: #667085; font-size: 13px; }
+    textarea { width: 100%; min-height: calc(100vh - 180px); resize: vertical; border: 0; outline: 0; padding: 20px; line-height: 1.65; color: #172033; background: #fff; font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    pre { margin: 0; white-space: pre-wrap; padding: 20px; line-height: 1.65; }
+    #preview { min-height: calc(100vh - 180px); }
+    #preview details { margin: 0 20px 20px; border: 1px solid #dce2ec; border-radius: 8px; }
+    #preview summary { cursor: pointer; padding: 12px 14px; font-weight: 650; }
+    #preview details pre { border-top: 1px solid #e4e8f0; }
+    aside { display: flex; flex-direction: column; gap: 14px; }
+    aside section { padding: 16px; }
+    aside h2 { margin: 0 0 12px; font-size: 15px; }
+    .meta { display: grid; gap: 8px; font-size: 13px; color: #596579; }
+    .revision { border-top: 1px solid #e4e8f0; padding: 11px 0; }
+    .revision:first-of-type { border-top: 0; }
+    .revision strong { display: block; font-size: 13px; }
+    .revision small { color: #667085; }
+    .revision button { width: 100%; margin-top: 8px; padding: 6px; font-size: 12px; }
+    .fact { margin: 0 0 10px; font-size: 12px; color: #4e5b70; }
+    .fact code { color: #3454d1; }
+    #message { min-height: 20px; padding: 0 20px 14px; color: #496070; font-size: 13px; }
+    #message.error { color: #b42318; }
+    [hidden] { display: none !important; }
+    @media (max-width: 850px) { main { grid-template-columns: 1fr; padding: 10px; } header { flex-wrap: wrap; padding: 12px; } aside { order: -1; } textarea, #preview { min-height: 65vh; } }
+  </style>
+  <script src="/assets/report-editor.js" defer></script>
+</head>
+<body>
+  <header>
+    <a href="/">← 工作回顾</a>
+    <h1 id="title">报告编辑器</h1>
+    <span class="badge" id="origin">加载中</span>
+    <span class="badge warn" id="candidate" hidden>有生成更新</span>
+    <a class="download" id="download" href="#">下载 Markdown</a>
+    <button class="primary" id="save" type="button" disabled>保存修订</button>
+  </header>
+  <main>
+    <section class="card">
+      <div class="toolbar">
+        <button id="edit-tab" type="button">编辑</button>
+        <button id="preview-tab" type="button">纯文本预览</button>
+        <span class="status" id="dirty-state">尚未修改</span>
+      </div>
+      <textarea id="editor" aria-label="Markdown 报告正文" spellcheck="false"></textarea>
+      <div id="preview" hidden>
+        <pre id="preview-main"></pre>
+        <details id="preview-audit" hidden>
+          <summary>审计详情</summary>
+          <pre id="preview-audit-content"></pre>
+        </details>
+      </div>
+      <div id="message" role="status" aria-live="polite"></div>
+    </section>
+    <aside>
+      <section class="card">
+        <h2>报告状态</h2>
+        <div class="meta" id="metadata"></div>
+      </section>
+      <section class="card">
+        <h2>修订历史</h2>
+        <div id="revisions">加载中…</div>
+      </section>
+      <section class="card">
+        <h2>事实来源</h2>
+        <div id="facts">加载中…</div>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>

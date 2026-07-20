@@ -8,7 +8,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from aw_coach.task_models import TaskSession, WorkContent
 
-SOURCE_VERSION = 1
+SOURCE_VERSION = 2
 MAX_CLUSTER_GAP_SECONDS = 15 * 60
 MAX_EVIDENCE_ITEMS = 10
 OCR_SNIPPET_LENGTH = 120
@@ -23,7 +23,7 @@ def extract_work_content_from_screenshot_events(
     parsed_events = []
     for row in events:
         timestamp = _parse_datetime(row.get("timestamp"))
-        if timestamp is not None:
+        if timestamp is not None and _reportable_event(row):
             parsed_events.append((timestamp, dict(row)))
     parsed_events.sort(key=lambda item: item[0])
     if not parsed_events:
@@ -117,7 +117,8 @@ def _from_session(
         ended_at=clipped_end.isoformat(),
         duration_sec=duration,
         intent=session.intent,
-        confidence=session.confidence or _average_confidence(rows),
+        outcome=session.outcome,
+        confidence=max(float(session.confidence or 0.0), _average_confidence(rows)),
         evidence=_evidence(rows),
         source_version=SOURCE_VERSION,
     )
@@ -144,15 +145,24 @@ def _from_unmatched(
 def _from_cluster(rows: List[Tuple[datetime, Dict[str, Any]]]) -> WorkContent:
     start, first = rows[0]
     end = rows[-1][0]
+    from aw_coach.reports.quality import visual_result
+
+    vision = visual_result(first)
     app = str(first.get("app") or "").strip()
-    title = str(first.get("title") or app or "Unnamed work block").strip()
+    title = str(
+        vision.get("task_label")
+        or vision.get("activity")
+        or first.get("title")
+        or app
+        or "Unnamed work block"
+    ).strip()
     raw_id = f"{start.date().isoformat()}|{_context_key(first)}|{start.isoformat()}"
     task_id = "work-content:" + hashlib.sha1(raw_id.encode("utf-8")).hexdigest()[:16]
     return WorkContent(
         date=start.date().isoformat(),
         task_id=task_id,
         title=title,
-        project=None,
+        project=(str(vision["project_hint"]) if vision.get("project_hint") else None),
         started_at=start.isoformat(),
         ended_at=end.isoformat(),
         duration_sec=max(0.0, (end - start).total_seconds()),
@@ -171,6 +181,8 @@ def _normalize(value: Any) -> str:
 
 
 def _evidence(rows: List[Tuple[datetime, Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    from aw_coach.reports.quality import visual_result, visual_screen_state
+
     output = []
     for timestamp, event in rows[:MAX_EVIDENCE_ITEMS]:
         item: Dict[str, Any] = {"time": timestamp.isoformat()}
@@ -181,6 +193,19 @@ def _evidence(rows: List[Tuple[datetime, Dict[str, Any]]]) -> List[Dict[str, Any
             value = event.get(key)
             if value not in (None, ""):
                 item[key] = value
+        vision = visual_result(event)
+        for key in (
+            "activity",
+            "summary",
+            "task_label",
+            "project_hint",
+            "category",
+            "confidence",
+        ):
+            value = vision.get(key)
+            if value not in (None, ""):
+                item[f"vision_{key}"] = value
+        item["screen_state"] = visual_screen_state(event)
         snippet = " ".join(str(event.get("ocr_text") or "").split())
         if snippet:
             item["ocr_snippet"] = (
@@ -192,9 +217,12 @@ def _evidence(rows: List[Tuple[datetime, Dict[str, Any]]]) -> List[Dict[str, Any
 
 
 def _average_confidence(rows: List[Tuple[datetime, Dict[str, Any]]]) -> float:
+    from aw_coach.reports.quality import visual_result
+
     values = []
     for _timestamp, event in rows:
-        raw_confidence = event.get("confidence")
+        vision = visual_result(event)
+        raw_confidence = vision.get("confidence", event.get("confidence"))
         if raw_confidence is None:
             continue
         try:
@@ -202,6 +230,16 @@ def _average_confidence(rows: List[Tuple[datetime, Dict[str, Any]]]) -> float:
         except (TypeError, ValueError):
             pass
     return sum(values) / len(values) if values else 0.0
+
+
+def _reportable_event(event: Dict[str, Any]) -> bool:
+    from aw_coach.reports.quality import visual_quality
+
+    return visual_quality(event) not in {
+        "unavailable",
+        "parse_failed",
+        "processing",
+    }
 
 
 def _parse_datetime(value: Any) -> Optional[datetime]:

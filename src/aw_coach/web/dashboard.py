@@ -178,7 +178,10 @@ def _load_visual_timeline(
     target: date,
 ) -> Tuple[List[Dict[str, Any]], str]:
     screenshot_config = getattr(config, "screenshot", None)
-    if not getattr(screenshot_config, "enabled", False):
+    if not (
+        getattr(screenshot_config, "enabled", False)
+        and getattr(screenshot_config, "consent_granted", True)
+    ):
         return [], "disabled"
     db_path = getattr(config, "db_path", None)
     if db_path is None:
@@ -245,11 +248,16 @@ def generate_html_dashboard(
 
 
 def generate_report_page(config: Config, target: date, markdown: str) -> Path:
+    from aw_coach.reports.presentation import split_report_audit
+
+    main_markdown, audit_markdown = split_report_audit(markdown)
     html = render_template(
         "report.html",
         {
             "target_date": target.isoformat(),
-            "report_markdown": html_lib.escape(markdown, quote=True),
+            "report_main": html_lib.escape(main_markdown, quote=True),
+            "report_audit": html_lib.escape(audit_markdown, quote=True),
+            "audit_hidden": "" if audit_markdown else "hidden",
         },
     )
     report_dir = config.reports_dir / "web" / "reports"

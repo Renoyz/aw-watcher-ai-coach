@@ -729,7 +729,12 @@ class CoachScheduler:
             self._record_component_error("semantic_state", error)
 
     def _maybe_schedule_screenshot(self, state, latest, rule, now: datetime) -> None:
-        if not self.config.screenshot.enabled or self._screenshot_future is not None:
+        capture_config = self.config.screenshot
+        if (
+            not capture_config.enabled
+            or not capture_config.consent_granted
+            or self._screenshot_future is not None
+        ):
             return
 
         from aw_coach.screenshot import ScreenshotTrigger
@@ -745,7 +750,6 @@ class CoachScheduler:
             latest.primary_title,
         )
 
-        vision_config = self.config.vision
         try:
             hour_count = self.storage.count_screenshot_events_since(
                 (now - timedelta(hours=1)).isoformat()
@@ -757,8 +761,8 @@ class CoachScheduler:
             logger.warning("Screenshot rate-limit lookup failed; skipping capture")
             return
         if (
-            hour_count >= vision_config.max_per_hour
-            or day_count >= vision_config.max_per_day
+            hour_count >= capture_config.max_per_hour
+            or day_count >= capture_config.max_per_day
         ):
             logger.debug(
                 "Screenshot skipped by persisted rate limit: hour=%s day=%s",
@@ -773,7 +777,7 @@ class CoachScheduler:
                 latest_at = parse_stored_timestamp(str(latest_event["timestamp"]))
                 current = now.astimezone() if now.tzinfo is None else now
                 elapsed = (current - latest_at.astimezone(current.tzinfo)).total_seconds()
-                if elapsed < vision_config.interval_minutes * 60:
+                if elapsed < capture_config.interval_minutes * 60:
                     logger.debug(
                         "Screenshot skipped by persisted interval: elapsed=%.1fs",
                         elapsed,
@@ -794,7 +798,7 @@ class CoachScheduler:
         from aw_coach.screenshot import capture_and_analyze
         from aw_coach.storage import Storage
 
-        vision_config = self.config.vision
+        capture_config = self.config.screenshot
         vision_client = self._get_vision_client()
         worker_storage = Storage(self.config.db_path)
         event_id: Optional[int] = None
@@ -818,9 +822,10 @@ class CoachScheduler:
                 self._screenshot_trigger,
                 previous_image,
                 scheduled=True,
-                interval_minutes=vision_config.interval_minutes,
-                max_per_hour=vision_config.max_per_hour,
-                max_per_day=vision_config.max_per_day,
+                interval_minutes=capture_config.interval_minutes,
+                max_per_hour=capture_config.max_per_hour,
+                max_per_day=capture_config.max_per_day,
+                min_diff_ratio=capture_config.min_diff_ratio,
                 vision_analyzer=vision_client,
                 on_local_result=persist_local_result,
                 rule_skip_screenshot=getattr(rule, "skip_screenshot", False),
@@ -997,7 +1002,7 @@ class CoachScheduler:
             return None
 
     def _refresh_task_overrides(self) -> None:
-        """Hot-reload only task set/clear fields at a scheduler cycle boundary."""
+        """Hot-reload task set/clear fields and screenshot consent at a cycle boundary."""
         current_mtime = self._config_file_mtime()
         if current_mtime == getattr(self, "_tasks_config_mtime", None):
             return
@@ -1020,6 +1025,7 @@ class CoachScheduler:
             getattr(incoming, "user_task_date", ""),
         )
         self._tasks_config_mtime = current_mtime
+        self._sync_screenshot_consent(fresh)
         if old_values == new_values:
             return
 
@@ -1030,6 +1036,21 @@ class CoachScheduler:
         self._task_fusion = None
         self._skip_task_tracker_restore_once = True
         logger.info("Task override hot-reloaded")
+
+    def _sync_screenshot_consent(self, fresh: Config) -> None:
+        """Pick up privacy accept/revoke so a running daemon follows within a cycle."""
+        current = getattr(self.config, "screenshot", None)
+        incoming = getattr(fresh, "screenshot", None)
+        if current is None or incoming is None:
+            return
+        if current.consent_version == incoming.consent_version:
+            return
+        current.consent_version = incoming.consent_version
+        logger.info(
+            "Screenshot consent hot-reloaded: version=%s granted=%s",
+            incoming.consent_version,
+            current.consent_granted,
+        )
 
     def _get_policy_engine(self) -> PolicyEngine:
         if self._policy_engine is None:
@@ -3074,7 +3095,9 @@ class CoachScheduler:
                 )
             except Exception:
                 logger.debug("Stable task replay persistence failed", exc_info=True)
-        task_breakdown = snapshot.task_breakdown if self.config.tasks.enabled else None
+        project_breakdown = (
+            snapshot.project_breakdown if self.config.tasks.enabled else None
+        )
         inbox_items = snapshot.inbox_items[:10]
         daily_insights = self._get_or_generate_daily_insights(
             report_date,
@@ -3094,23 +3117,40 @@ class CoachScheduler:
             )
         except Exception:
             logger.debug("Work content generation failed", exc_info=True)
-        report_text = self.reporter.generate_daily(
+        from aw_coach.reports.documents import build_daily_report
+        from aw_coach.reports.service import ReportService
+
+        report_text, facts = build_daily_report(
+            self.reporter,
             report_date,
             analysis,
-            use_ai=False,
-            project_breakdown=task_breakdown,
+            project_breakdown=project_breakdown,
             inbox_items=inbox_items,
             daily_insights=daily_insights,
             visual_events=visual_events,
             work_content_items=work_content_items,
+            use_ai=use_ai,
+            config=self.config,
+            storage=self.storage,
         )
-
-        # Save report to file
-        reports_dir = self.config.reports_dir / "daily"
-        reports_dir.mkdir(parents=True, exist_ok=True)
-        report_path = reports_dir / f"{report_date.isoformat()}.md"
-        report_path.write_text(report_text, encoding="utf-8")
-        logger.info(f"Daily report saved: {report_path}")
+        report_service = ReportService(self.config, self.storage)
+        # Import an older Markdown-only report before generating a replacement,
+        # so existing user content is protected by the same revision policy.
+        report_service.get("daily", report_date)
+        document = report_service.save_generated(
+            kind="daily",
+            period_start=report_date,
+            content_md=report_text,
+            facts=[fact.to_dict() for fact in facts],
+            source_fingerprint=snapshot.source_fingerprint,
+            status="final" if final else "provisional",
+        )
+        report_text = str(document.get("content_md") or report_text)
+        report_path = report_service.export_path("daily", report_date)
+        if document.get("update_available"):
+            logger.info("Daily report update retained as candidate: %s", report_path)
+        else:
+            logger.info("Daily report saved: %s", report_path)
 
         # Write report event to bucket
         self._ensure_bucket()
@@ -3174,12 +3214,6 @@ class CoachScheduler:
         )
         title = f"AI Coach 日报 - {report_date.isoformat()}"
         if use_ai:
-            def update_report(body: str, used_ai: bool) -> None:
-                if used_ai:
-                    report_path.write_text(
-                        report_text + f"\n\n## AI 总结\n\n{body}\n", encoding="utf-8"
-                    )
-
             return self._submit_background_summary(
                 analysis,
                 kind=(
@@ -3189,7 +3223,6 @@ class CoachScheduler:
                 fallback_body=fallback_body,
                 now=datetime.now(),
                 detail_url=detail_url,
-                on_result=update_report,
                 on_success=(
                     None
                     if final
@@ -3257,7 +3290,11 @@ class CoachScheduler:
             return None
         enabled = bool(
             getattr(getattr(self.config, "screenshot", None), "enabled", False)
-            or getattr(getattr(self.config, "vision", None), "enabled", False)
+            and getattr(
+                getattr(self.config, "screenshot", None),
+                "consent_granted",
+                True,
+            )
         )
         return events if events or enabled else None
 

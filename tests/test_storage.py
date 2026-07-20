@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from aw_coach.daily_insights import DailyInsight
-from aw_coach.storage import Storage
+from aw_coach.storage import SCHEMA_VERSION, Storage
 from aw_coach.task_models import TaskEvidence, TaskSession, stable_session_uid
 from aw_coach.time_utils import parse_stored_timestamp
 
@@ -271,7 +271,7 @@ class TestStorageInit:
 
         migrated = Storage(db_path)
 
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 19
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         backups = list(tmp_path.glob("legacy-v11.db.bak-v11-*"))
         assert len(backups) == 1
         if os.name != "nt":  # Windows chmod does not apply Unix permission bits
@@ -304,7 +304,7 @@ class TestStorageInit:
     def test_rejects_unknown_newer_schema_without_backup(self, tmp_path):
         db_path = tmp_path / "future.db"
         with closing(sqlite3.connect(db_path)) as conn:
-            conn.execute("PRAGMA user_version = 20")
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
 
         with pytest.raises(RuntimeError, match="newer than supported"):
             Storage(db_path)
@@ -320,7 +320,7 @@ class TestStorageInit:
 
         storage = Storage(db_path)
 
-        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 19
+        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         backups = list(tmp_path.glob("version-zero.db.bak-v0-*"))
         assert len(backups) == 1
         with closing(sqlite3.connect(backups[0])) as backup:
@@ -596,7 +596,7 @@ def test_v14_adds_message_feed_and_inbox_semantic_columns(tmp_path):
 
     migrated = Storage(db_path)
 
-    assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 19
+    assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
     assert migrated._table_exists("message_feed")
     item = migrated.get_inbox_item(item_id)
     assert item["occurrence_count"] == 1
@@ -619,7 +619,7 @@ def test_v16_adds_visual_request_diagnostics(tmp_path):
     storage.close()
 
     with Storage(db_path) as migrated:
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 19
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         columns = migrated._table_columns("screenshot_events")
 
     assert {
@@ -642,11 +642,165 @@ def test_v19_adds_work_content_source_fingerprint(tmp_path):
     storage.close()
 
     with Storage(db_path) as migrated:
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 19
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         columns = migrated._table_columns("work_content_items")
 
     assert "source_fingerprint" in columns
     assert len(list(tmp_path.glob("legacy-v18.db.bak-v18-*"))) == 1
+
+
+def test_v20_adds_report_documents_and_preserves_data(tmp_path):
+    db_path = tmp_path / "legacy-v19.db"
+    storage = Storage(db_path)
+    item_id = storage.add_inbox_item("stuck", 0.6)
+    storage._conn.execute("DROP TABLE IF EXISTS report_revisions")
+    storage._conn.execute("DROP TABLE IF EXISTS report_documents")
+    storage._conn.execute("PRAGMA user_version = 19")
+    storage._conn.commit()
+    storage.close()
+
+    with Storage(db_path) as migrated:
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        assert migrated._table_exists("report_documents")
+        assert migrated._table_exists("report_revisions")
+        item = migrated.get_inbox_item(item_id)
+        assert item is not None
+        assert item["signal_type"] == "stuck"
+        migrated.save_generated_report(
+            report_key="daily:2026-07-20",
+            kind="daily",
+            period_start="2026-07-20",
+            period_end="2026-07-20",
+            content_md="post-migration",
+            facts=[],
+            source_fingerprint="fp",
+        )
+
+    # Re-opening the migrated database must be a no-op.
+    with Storage(db_path) as reopened:
+        assert reopened._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        document = reopened.get_report_document(report_key="daily:2026-07-20")
+        assert document is not None
+        assert document["content_md"] == "post-migration"
+
+    assert len(list(tmp_path.glob("legacy-v19.db.bak-v19-*"))) == 1
+
+
+def _save_generated_report(storage, content="generated one", fingerprint="fp-one"):
+    return storage.save_generated_report(
+        report_key="daily:2026-07-20",
+        kind="daily",
+        period_start="2026-07-20",
+        period_end="2026-07-20",
+        content_md=content,
+        facts=[],
+        source_fingerprint=fingerprint,
+    )
+
+
+class TestReportDocuments:
+    def test_user_edit_routes_regeneration_to_candidate_without_version_bump(
+        self, storage
+    ):
+        generated = _save_generated_report(storage)
+        edited = storage.save_report_edit(
+            generated["id"], "my notes", expected_version=generated["version"]
+        )
+        candidate = _save_generated_report(storage, "generated two", "fp-two")
+
+        assert candidate["content_md"] == "my notes"
+        assert candidate["current_origin"] == "user"
+        assert candidate["update_available"] is True
+        assert candidate["candidate_revision"] is not None
+        assert candidate["version"] == edited["version"]
+
+        # No false 409: the editor still saves with its pre-candidate version.
+        saved = storage.save_report_edit(
+            generated["id"], "my notes v2", expected_version=edited["version"]
+        )
+        assert saved["content_md"] == "my notes v2"
+
+    def test_restore_current_revision_is_no_op(self, storage):
+        generated = _save_generated_report(storage)
+
+        restored = storage.restore_report_revision(
+            generated["id"],
+            generated["current_revision"],
+            expected_version=generated["version"],
+        )
+
+        assert restored["version"] == generated["version"]
+        assert restored["current_origin"] == "generated"
+        assert len(storage.get_report_revisions(generated["id"])) == 1
+
+    def test_restore_missing_revision_raises(self, storage):
+        generated = _save_generated_report(storage)
+
+        with pytest.raises(KeyError):
+            storage.restore_report_revision(generated["id"], 99)
+
+    def test_imported_regeneration_updates_current_and_keeps_history(self, storage):
+        imported = storage.import_report_if_missing(
+            report_key="daily:2026-07-19",
+            kind="daily",
+            period_start="2026-07-19",
+            period_end="2026-07-19",
+            content_md="legacy notes",
+        )
+        assert imported["current_origin"] == "imported"
+
+        regenerated = storage.save_generated_report(
+            report_key="daily:2026-07-19",
+            kind="daily",
+            period_start="2026-07-19",
+            period_end="2026-07-19",
+            content_md="fresh content",
+            facts=[],
+            source_fingerprint="fp-fresh",
+        )
+        assert regenerated["content_md"] == "fresh content"
+        assert regenerated["current_origin"] == "generated"
+        assert regenerated["update_available"] is False
+
+        restored = storage.restore_report_revision(
+            regenerated["id"], 1, expected_version=regenerated["version"]
+        )
+        assert restored["content_md"] == "legacy notes"
+        assert restored["current_origin"] == "restored"
+
+        # The restored revision is protected again: regeneration becomes a candidate.
+        candidate = storage.save_generated_report(
+            report_key="daily:2026-07-19",
+            kind="daily",
+            period_start="2026-07-19",
+            period_end="2026-07-19",
+            content_md="fresher content",
+            facts=[],
+            source_fingerprint="fp-fresher",
+        )
+        assert candidate["content_md"] == "legacy notes"
+        assert candidate["update_available"] is True
+
+    def test_accept_candidate_returns_origin_to_generated(self, storage):
+        generated = _save_generated_report(storage)
+        storage.save_report_edit(
+            generated["id"], "my notes", expected_version=generated["version"]
+        )
+        candidate = _save_generated_report(storage, "generated two", "fp-two")
+
+        accepted = storage.restore_report_revision(
+            generated["id"],
+            candidate["candidate_revision"],
+            expected_version=candidate["version"],
+        )
+        assert accepted["content_md"] == "generated two"
+        assert accepted["current_origin"] == "generated"
+        assert accepted["update_available"] is False
+
+        # After accepting machine content, regeneration updates current directly.
+        updated = _save_generated_report(storage, "generated three", "fp-three")
+        assert updated["content_md"] == "generated three"
+        assert updated["update_available"] is False
 
 
 class TestDeliveryLog:

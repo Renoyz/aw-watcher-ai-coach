@@ -82,13 +82,74 @@ def test_windows_install_uses_safe_quoting_for_spaces_and_apostrophes(tmp_path, 
 
 
 @pytest.mark.parametrize("method_name", ["install", "uninstall", "start", "stop", "status"])
-def test_non_windows_methods_raise_clear_error(tmp_path, monkeypatch, method_name):
-    monkeypatch.setattr("aw_coach.service_installer.platform.system", lambda: "Linux")
+def test_unsupported_platform_methods_raise_clear_error(tmp_path, monkeypatch, method_name):
+    monkeypatch.setattr("aw_coach.service_installer.platform.system", lambda: "Darwin")
     manager = ServiceManager(project_root=tmp_path, data_dir=tmp_path)
     method = getattr(manager, method_name)
 
     with pytest.raises(ServiceUnsupportedError, match="Windows Task Scheduler"):
         method()
+
+
+def test_linux_install_writes_user_unit_and_enables_it(tmp_path, monkeypatch):
+    runner = Mock(return_value=_completed())
+    monkeypatch.setattr("aw_coach.service_installer.platform.system", lambda: "Linux")
+    monkeypatch.setattr(
+        "aw_coach.service_installer.shutil.which",
+        lambda name: "/usr/bin/systemctl",
+    )
+    manager = ServiceManager(
+        project_root=tmp_path,
+        data_dir=tmp_path / "data",
+        unit_dir=tmp_path / "systemd",
+        runner=runner,
+    )
+
+    manager.install()
+
+    unit = manager.unit_path.read_text(encoding="utf-8")
+    assert "ExecStart=" in unit
+    assert "-m aw_coach.daemon" in unit
+    assert "NoNewPrivileges=true" in unit
+    commands = [call.args[0] for call in runner.call_args_list]
+    assert ["systemctl", "--user", "daemon-reload"] in commands
+    assert ["systemctl", "--user", "enable", "--now", "aw-coach.service"] in commands
+
+
+def test_linux_unit_uses_absolute_append_log_targets(tmp_path, monkeypatch):
+    project_root = tmp_path / "project with spaces"
+    (project_root / "src" / "aw_coach").mkdir(parents=True)
+    data_dir = tmp_path / "data with spaces"
+    monkeypatch.setattr("aw_coach.service_installer.platform.system", lambda: "Linux")
+    monkeypatch.setattr(
+        "aw_coach.service_installer.shutil.which",
+        lambda name: "/usr/bin/systemctl",
+    )
+    manager = ServiceManager(
+        project_root=project_root,
+        data_dir=data_dir,
+        unit_dir=tmp_path / "systemd",
+        runner=Mock(return_value=_completed()),
+    )
+
+    unit = manager._linux_unit()
+
+    assert f"StandardOutput=append:{data_dir}/aw-coach-daemon.log" in unit
+    assert f"StandardError=append:{data_dir}/aw-coach-daemon.err.log" in unit
+    assert 'append:"' not in unit
+
+
+@pytest.mark.parametrize("method_name", ["start", "stop"])
+def test_linux_start_stop_require_systemctl(tmp_path, monkeypatch, method_name):
+    monkeypatch.setattr("aw_coach.service_installer.platform.system", lambda: "Linux")
+    monkeypatch.setattr("aw_coach.service_installer.shutil.which", lambda name: None)
+    runner = Mock(return_value=_completed())
+    manager = ServiceManager(project_root=tmp_path, data_dir=tmp_path, runner=runner)
+
+    with pytest.raises(ServiceError, match="systemctl"):
+        getattr(manager, method_name)()
+
+    runner.assert_not_called()
 
 
 def test_status_parses_run_key_state_and_daemon_pids(tmp_path, monkeypatch):
@@ -172,15 +233,21 @@ def test_start_and_stop_cover_run_key_daemon_processes(tmp_path, monkeypatch):
     assert "-m aw_coach.daemon" in stop_script
 
 
-def test_service_status_cli_reports_non_windows_error(tmp_path, monkeypatch):
+def test_service_status_cli_supports_linux_status(tmp_path, monkeypatch):
     cfg = SimpleNamespace(data_dir=tmp_path)
-    monkeypatch.setattr("aw_coach.service_installer.platform.system", lambda: "Linux")
+    manager = Mock()
+    manager.status.return_value = ServiceStatus(
+        installed=True, state="Running", daemon_pids=(1234,)
+    )
 
-    with patch("aw_coach.cli.load_config", return_value=cfg):
+    with patch("aw_coach.cli.load_config", return_value=cfg), patch(
+        "aw_coach.cli._service_manager", return_value=manager
+    ):
         result = CliRunner().invoke(main, ["service", "status"])
 
-    assert result.exit_code != 0
-    assert "Windows Task Scheduler" in result.output
+    assert result.exit_code == 0
+    assert "state:     Running" in result.output
+    assert "pids:      1234" in result.output
 
 
 def test_service_logs_cli_tails_stdout_and_stderr(tmp_path):

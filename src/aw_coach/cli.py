@@ -27,7 +27,12 @@ else:
 import click
 
 from aw_coach import __version__
-from aw_coach.config import DEFAULT_CONFIG_PATH, Config, load_config
+from aw_coach.config import (
+    CURRENT_SCREENSHOT_CONSENT_VERSION,
+    DEFAULT_CONFIG_PATH,
+    Config,
+    load_config,
+)
 from aw_coach.time_utils import format_local_timestamp, parse_stored_timestamp
 
 logger = logging.getLogger(__name__)
@@ -254,8 +259,10 @@ def _redact_secrets(value: Any, key: str = "") -> Any:
     return value
 
 
-def _update_config_values(updates: Dict[str, Any]) -> Path:
-    path = Path(DEFAULT_CONFIG_PATH)
+def _update_config_values(
+    updates: Dict[str, Any], *, config_path: Optional[Path] = None
+) -> Path:
+    path = Path(config_path or DEFAULT_CONFIG_PATH)
     raw = _read_raw_config(path)
     for key, value in updates.items():
         _set_nested_value(raw, key, value)
@@ -288,7 +295,7 @@ def _format_service_state(status) -> str:
 def _service_state_for_health(config: Config) -> str:
     import platform as plat
 
-    if plat.system() == "Windows":
+    if plat.system() in {"Windows", "Linux"}:
         from aw_coach.service_installer import ServiceError
 
         try:
@@ -314,10 +321,10 @@ def _service_state_for_health(config: Config) -> str:
 def _service_autostart_health_line(config: Config) -> str:
     import platform as plat
 
-    if plat.system() != "Windows":
+    if plat.system() not in {"Windows", "Linux"}:
         return (
             click.style("ℹ️  autostart", fg="blue")
-            + " Windows Task Scheduler management available on Windows"
+            + " supported on Windows and Linux"
         )
 
     from aw_coach.service_installer import ServiceError
@@ -353,7 +360,7 @@ def _tail_file(path: Path, line_count: int) -> str:
 
 def _try_read_from_bucket(target_date: date_type, config: Config):
     """P0-2: Try to read pre-analyzed results from ai-coach bucket."""
-    from aw_coach.analyzer import AnalysisResult
+    from aw_coach.analyzer import AnalysisResult, HourlyFocusMetric
     from aw_coach.collector import DataCollector, _utc_to_local
 
     try:
@@ -423,6 +430,23 @@ def _try_read_from_bucket(target_date: date_type, config: Config):
             (_utc_to_local(e.timestamp).hour, e.data.get("focus_score", 0))
             for e in hourly_events
         ]
+        hourly_metrics = [
+            HourlyFocusMetric(
+                hour=_utc_to_local(event.timestamp).hour,
+                score=int(event.data.get("focus_score", 0) or 0),
+                total_hours=sum(
+                    float(value or 0.0)
+                    for value in (event.data.get("activity_breakdown", {}) or {}).values()
+                ),
+                effective_hours=float(event.data.get("effective_hours", 0.0) or 0.0),
+                task_coverage=float(event.data.get("task_coverage", 0.0) or 0.0),
+                confidence=str(event.data.get("focus_confidence", "low") or "low"),
+                switch_source=str(
+                    event.data.get("focus_switch_source", "activity") or "activity"
+                ),
+            )
+            for event in hourly_events
+        ]
         task_coverage = (
             sum(
                 float(e.data.get("task_coverage", 0.0) or 0.0)
@@ -461,6 +485,7 @@ def _try_read_from_bucket(target_date: date_type, config: Config):
                 if all(e.data.get("focus_switch_source") == "task" for e in hourly_events)
                 else "activity"
             ),
+            hourly_metrics=sorted(hourly_metrics, key=lambda item: item.hour),
         )
     except Exception:
         logger.debug(
@@ -542,15 +567,22 @@ def _get_analysis(target_date: date_type, config: Config):
     return _compute_live_analysis(target_date, config, rule_only=False)
 
 
-def _task_breakdown_from_sessions(storage, target: date_type) -> Optional[Dict[str, float]]:
-    rows = storage.get_task_session_summary(target.isoformat())
+def _project_breakdown_from_sessions(
+    storage, target: date_type, effective_hours: float
+) -> Optional[Dict[str, float]]:
+    from aw_coach.day_snapshot import _project_breakdown
+    from aw_coach.task_models import TaskSession
+
+    rows = storage.get_task_sessions_for_day(target.isoformat())
     if not rows:
         return None
-    return {
-        row["label"]: row["total_sec"] / 3600
-        for row in rows
-        if row.get("total_sec")
-    }
+    sessions = []
+    for row in rows:
+        try:
+            sessions.append(TaskSession.from_dict(row))
+        except (TypeError, ValueError):
+            continue
+    return _project_breakdown(sessions, effective_hours) if sessions else None
 
 
 def _get_or_generate_daily_insights(
@@ -754,13 +786,14 @@ def main(ctx: click.Context, verbose: bool, quiet: bool) -> None:
         click.echo("  report      View daily report")
         click.echo("  doctor      Diagnose system health")
         click.echo("  config      Show or update configuration")
+        click.echo("  privacy     Review or revoke screenshot sampling consent")
         click.echo("  purge       Delete local generated data")
         click.echo("  calibrate   Classify unknown apps interactively")
         click.echo("  rule-test   Test rule engine matching")
         click.echo("  cost         View AI API cost usage")
         click.echo("  notify-test  Send a test notification")
         click.echo("  serve       Start interactive local dashboard")
-        click.echo("  service     Manage Windows autostart service")
+        click.echo("  service     Manage Windows/Linux autostart service")
         click.echo()
         click.echo("Run `aw-coach --help` for all commands.")
 
@@ -795,6 +828,70 @@ def config_set(key: str, value: str) -> None:
         click.echo(f"Updated {path}: {key} = ***REDACTED***")
     else:
         click.echo(f"Updated {path}: {key} = {_toml_value(parsed_value)}")
+
+
+@main.group()
+def privacy() -> None:
+    """Review and control local screenshot sampling consent."""
+
+
+@privacy.command("status")
+def privacy_status() -> None:
+    """Show the effective screenshot and remote-vision privacy state."""
+    config = load_config()
+    screenshot = config.screenshot
+    if screenshot.consent_version == CURRENT_SCREENSHOT_CONSENT_VERSION:
+        consent = "accepted" if screenshot.enabled else "declined"
+    else:
+        consent = "review required"
+    sampling_state = "on" if screenshot.enabled and screenshot.consent_granted else "off"
+    click.echo(f"Local screenshot sampling: {sampling_state}")
+    click.echo(
+        f"Consent: {consent} (version {screenshot.consent_version}/"
+        f"{CURRENT_SCREENSHOT_CONSENT_VERSION})"
+    )
+    click.echo("Raw screenshot files: never persisted")
+    click.echo("Local OCR: opportunistic (only when Tesseract is available)")
+    remote_state = "on (explicit opt-in)" if config.vision.enabled else "off"
+    click.echo(f"Remote visual analysis: {remote_state}")
+
+
+@privacy.command("review")
+@click.option(
+    "--accept/--decline",
+    default=None,
+    help="Accept or decline without an interactive prompt.",
+)
+def privacy_review(accept: Optional[bool]) -> None:
+    """Review the current local screenshot sampling disclosure."""
+    click.echo("Local screenshot sampling privacy review")
+    click.echo("- A frame may be sampled at most every 10 minutes by default.")
+    click.echo("- Full-resolution screenshots are discarded and never written to disk.")
+    click.echo("- Short OCR fragments may be stored locally as report evidence.")
+    click.echo("- Remote visual analysis remains off unless separately enabled.")
+    if accept is None:
+        accept = click.confirm("Enable local screenshot sampling?", default=False)
+    updates: Dict[str, Any] = {
+        "screenshot.enabled": bool(accept),
+        "screenshot.consent_version": CURRENT_SCREENSHOT_CONSENT_VERSION,
+    }
+    path = _update_config_values(updates)
+    if accept:
+        click.echo(f"Consent recorded; local sampling is enabled. Config: {path}")
+    else:
+        click.echo(f"Preference recorded; local sampling remains disabled. Config: {path}")
+
+
+@privacy.command("revoke")
+def privacy_revoke() -> None:
+    """Revoke consent and stop future screenshot sampling."""
+    path = _update_config_values(
+        {
+            "screenshot.enabled": False,
+            "screenshot.consent_version": 0,
+        }
+    )
+    click.echo(f"Consent revoked; future screenshot sampling is disabled. Config: {path}")
 
 
 @main.command()
@@ -1155,10 +1252,11 @@ def state() -> None:
 
 
 @main.command()
-@click.option("--full", is_flag=True, help="Full report with AI suggestions")
+@click.option("--ai", "ai_polish", is_flag=True, help="Polish supplied facts with AI")
+@click.option("--full", is_flag=True, help="Deprecated alias for --ai")
 @click.option("--dry-run", is_flag=True, help="Show LLM prompt without calling API")
 @click.argument("date", default="today")
-def report(full: bool, dry_run: bool, date: str) -> None:
+def report(ai_polish: bool, full: bool, dry_run: bool, date: str) -> None:
     """View daily report."""
     from aw_coach.report import ReportGenerator
 
@@ -1171,9 +1269,9 @@ def report(full: bool, dry_run: bool, date: str) -> None:
         click.echo(f"{target.isoformat()} 暂无数据。")
         return
 
-    # --dry-run must NOT trigger any real LLM call.
-    # Decide whether AI suggestions are requested.
-    use_ai = full and not dry_run and config.ai.backend != "rule_only"
+    if full:
+        click.echo("[WARNING] --full is deprecated; use --ai.", err=True)
+    use_ai = (ai_polish or full) and not dry_run and config.ai.backend != "rule_only"
 
     # Task/project breakdown. The task ledger is authoritative when present;
     # live analysis remains the fallback for days before ledger data exists.
@@ -1186,26 +1284,26 @@ def report(full: bool, dry_run: bool, date: str) -> None:
         from aw_coach.storage import Storage
 
         with Storage(config.db_path) as storage:
-            inbox_items = storage.get_inbox_items(dismissed=False, limit=10)
+            from aw_coach.day_snapshot import _load_day_inbox
+
+            inbox_items = _load_day_inbox(storage, target)[:10]
             stored_visual_events = storage.get_screenshot_events(
                 target.isoformat(),
                 limit=1000,
             )
             visual_enabled = bool(
                 getattr(getattr(config, "screenshot", None), "enabled", False)
-                or getattr(getattr(config, "vision", None), "enabled", False)
+                and getattr(
+                    getattr(config, "screenshot", None),
+                    "consent_granted",
+                    True,
+                )
             )
             if stored_visual_events or visual_enabled:
                 visual_events = stored_visual_events
-            project_breakdown = _task_breakdown_from_sessions(storage, target)
-            if project_breakdown is None:
-                project_breakdown = analysis.task_breakdown or None
-            if project_breakdown is None:
-                task_rows = storage.get_task_daily_summary(target.isoformat())
-                if task_rows:
-                    project_breakdown = {
-                        row["label"]: row["total_sec"] / 3600 for row in task_rows
-                    }
+            project_breakdown = _project_breakdown_from_sessions(
+                storage, target, analysis.effective_hours
+            )
             try:
                 daily_insights = _get_or_generate_daily_insights(
                     storage, target, analysis
@@ -1248,40 +1346,79 @@ def report(full: bool, dry_run: bool, date: str) -> None:
                 if ctx.project:
                     proj_dur[ctx.project] += s.duration / 3600
             if proj_dur:
+                known = sum(proj_dur.values())
+                effective = max(0.0, analysis.effective_hours)
+                if known > effective and known > 0:
+                    scale = effective / known
+                    proj_dur = defaultdict(
+                        float,
+                        {key: value * scale for key, value in proj_dur.items()},
+                    )
+                    known = effective
+                proj_dur["未归属项目"] += max(0.0, effective - known)
                 project_breakdown = dict(proj_dur)
         except Exception:
             logger.debug("Live project breakdown failed", exc_info=True)
 
     reporter = ReportGenerator(config)
-    report_text = reporter.generate_daily(
-        target,
-        analysis,
-        use_ai=use_ai,
-        project_breakdown=project_breakdown,
-        inbox_items=inbox_items,
-        daily_insights=daily_insights,
-        visual_events=visual_events,
-        work_content_items=work_content_items,
+    from aw_coach.reports.documents import (
+        build_daily_facts,
+        build_daily_report,
     )
 
-    if dry_run and config.ai.backend != "rule_only":
-        from aw_coach.ai.suggestions import _build_prompt
-        prompt = _build_prompt(analysis, is_weekly=False)
-        click.echo("=== DRY RUN: LLM Prompt ===")
-        click.echo(prompt)
-        click.echo("=== END PROMPT ===")
+    facts = build_daily_facts(
+        analysis,
+        project_breakdown=project_breakdown,
+        work_content_items=work_content_items,
+        daily_insights=daily_insights,
+    )
+
+    if dry_run:
+        click.echo("=== DRY RUN: constrained report facts ===")
+        click.echo(
+            json.dumps([fact.to_dict() for fact in facts], ensure_ascii=False, indent=2)
+        )
+        click.echo("=== END FACTS ===")
         return
 
-    if full and config.ai.backend != "rule_only":
-        click.echo("[INFO] AI-enhanced suggestions enabled via DeepSeek.")
+    from aw_coach.reports.service import ReportService
+    from aw_coach.storage import Storage
 
-    click.echo(report_text)
-
-    # P1-5: Save report to file
-    reports_dir = config.reports_dir / "daily"
-    reports_dir.mkdir(parents=True, exist_ok=True)
-    report_path = reports_dir / f"{target.isoformat()}.md"
-    _atomic_write_text(report_path, report_text)
+    with Storage(config.db_path) as storage:
+        report_text, facts = build_daily_report(
+            reporter,
+            target,
+            analysis,
+            project_breakdown=project_breakdown,
+            inbox_items=inbox_items,
+            daily_insights=daily_insights,
+            visual_events=visual_events,
+            work_content_items=work_content_items,
+            use_ai=use_ai,
+            config=config,
+            storage=storage,
+        )
+        fact_payload = [fact.to_dict() for fact in facts]
+        fingerprint = hashlib.sha256(
+            json.dumps(fact_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        service = ReportService(config, storage)
+        service.get("daily", target)
+        document = service.save_generated(
+            kind="daily",
+            period_start=target,
+            content_md=report_text,
+            facts=fact_payload,
+            source_fingerprint=fingerprint,
+        )
+    if use_ai:
+        click.echo("[INFO] AI polish was constrained to the listed fact IDs.", err=True)
+    if document.get("update_available"):
+        click.echo(
+            "[INFO] A generated update is available; your edited report was preserved.",
+            err=True,
+        )
+    click.echo(str(document.get("content_md") or report_text))
 
 
 def _build_report_prompt(analysis) -> str:
@@ -1332,13 +1469,26 @@ def insights_command(rebuild: bool, as_json: bool, date: str) -> None:
 
 
 @main.command()
-def weekly() -> None:
+@click.option("--start", "start_date", help="First day (YYYY-MM-DD); defaults to 7-day window")
+@click.option("--ai", "ai_polish", is_flag=True, help="Polish supplied facts with AI")
+@click.option("--full", is_flag=True, help="Deprecated alias for --ai")
+def weekly(start_date: Optional[str], ai_polish: bool, full: bool) -> None:
     """View weekly report (last 7 days)."""
     from aw_coach.report import ReportGenerator
 
     config = load_config()
+    if full:
+        click.echo("[WARNING] --full is deprecated; use --ai.", err=True)
     today = date_type.today()
-    week_start = today - timedelta(days=6)
+    if start_date:
+        try:
+            week_start = date_type.fromisoformat(start_date)
+        except ValueError as error:
+            raise click.BadParameter(
+                "must be an ISO date (YYYY-MM-DD)", param_hint="--start"
+            ) from error
+    else:
+        week_start = today - timedelta(days=6)
 
     daily_results = []
     for i in range(7):
@@ -1352,14 +1502,43 @@ def weekly() -> None:
         return
 
     reporter = ReportGenerator(config)
-    report_text = reporter.generate_weekly(week_start, daily_results)
-    click.echo(report_text)
+    base_report = reporter.generate_weekly(week_start, daily_results, use_ai=False)
+    from aw_coach.reports.documents import (
+        build_weekly_facts,
+        compose_fact_backed_report,
+    )
+    from aw_coach.reports.service import ReportService
+    from aw_coach.storage import Storage
 
-    # Save
-    reports_dir = config.reports_dir / "weekly"
-    reports_dir.mkdir(parents=True, exist_ok=True)
-    report_path = reports_dir / f"{week_start.isoformat()}.md"
-    report_path.write_text(report_text, encoding="utf-8")
+    facts = build_weekly_facts(daily_results)
+    fact_payload = [fact.to_dict() for fact in facts]
+    fingerprint = hashlib.sha256(
+        json.dumps(fact_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    ).hexdigest()
+    use_ai = (ai_polish or full) and config.ai.backend != "rule_only"
+    with Storage(config.db_path) as storage:
+        report_text = compose_fact_backed_report(
+            base_report,
+            facts,
+            use_ai=use_ai,
+            config=config,
+            storage=storage,
+        )
+        service = ReportService(config, storage)
+        service.get("weekly", week_start)
+        document = service.save_generated(
+            kind="weekly",
+            period_start=week_start,
+            content_md=report_text,
+            facts=fact_payload,
+            source_fingerprint=fingerprint,
+        )
+    if document.get("update_available"):
+        click.echo(
+            "[INFO] A generated update is available; your edited report was preserved.",
+            err=True,
+        )
+    click.echo(str(document.get("content_md") or report_text))
 
 
 @main.command()
@@ -1739,12 +1918,20 @@ def health() -> None:
     vision = getattr(config, "vision", None)
     screenshot = getattr(config, "screenshot", None)
     vision_enabled = bool(
-        getattr(vision, "enabled", False) and getattr(screenshot, "enabled", False)
+        getattr(vision, "enabled", False)
+        and getattr(screenshot, "enabled", False)
+        and getattr(screenshot, "consent_granted", True)
     )
-    vision_interval = int(getattr(vision, "interval_minutes", 10))
+    vision_interval = int(
+        getattr(screenshot, "interval_minutes", getattr(vision, "interval_minutes", 10))
+    )
     vision_timeout = int(getattr(vision, "timeout_seconds", 90))
-    vision_hour_limit = int(getattr(vision, "max_per_hour", 6))
-    vision_day_limit = int(getattr(vision, "max_per_day", 72))
+    vision_hour_limit = int(
+        getattr(screenshot, "max_per_hour", getattr(vision, "max_per_hour", 6))
+    )
+    vision_day_limit = int(
+        getattr(screenshot, "max_per_day", getattr(vision, "max_per_day", 72))
+    )
     click.echo(
         "vision:         "
         f"{'enabled' if vision_enabled else 'disabled'} "
@@ -1879,12 +2066,12 @@ def _format_health_time(value: Optional[str]) -> str:
 
 @main.group()
 def service() -> None:
-    """Manage Windows autostart service."""
+    """Manage Windows Task Scheduler or Linux systemd autostart."""
 
 
 @service.command("install")
 def service_install() -> None:
-    """Install aw-coach as a Windows autostart service."""
+    """Install aw-coach as a per-user autostart service."""
     from aw_coach.service_installer import ServiceError
 
     config = load_config()
@@ -1898,7 +2085,7 @@ def service_install() -> None:
 
 @service.command("uninstall")
 def service_uninstall() -> None:
-    """Remove aw-coach Windows autostart service."""
+    """Remove the aw-coach per-user autostart service."""
     from aw_coach.service_installer import ServiceError
 
     config = load_config()
@@ -1912,7 +2099,7 @@ def service_uninstall() -> None:
 
 @service.command("start")
 def service_start() -> None:
-    """Start the aw-coach Windows autostart service."""
+    """Start the aw-coach background service."""
     from aw_coach.service_installer import ServiceError
 
     config = load_config()
@@ -1926,7 +2113,7 @@ def service_start() -> None:
 
 @service.command("stop")
 def service_stop() -> None:
-    """Stop the aw-coach Windows autostart service."""
+    """Stop the aw-coach background service."""
     from aw_coach.service_installer import ServiceError
 
     config = load_config()
@@ -1940,7 +2127,7 @@ def service_stop() -> None:
 
 @service.command("status")
 def service_status() -> None:
-    """Show aw-coach Windows autostart service status."""
+    """Show aw-coach background service status."""
     from aw_coach.service_installer import ServiceError
 
     config = load_config()
@@ -2438,7 +2625,10 @@ def reclassify(from_date: str, to_date: Optional[str]) -> None:
     from aw_coach.analyzer import PatternAnalyzer
     from aw_coach.collector import DataCollector
     from aw_coach.report import ReportGenerator
+    from aw_coach.reports.documents import build_daily_facts
+    from aw_coach.reports.service import ReportService
     from aw_coach.rules.engine import RuleEngine
+    from aw_coach.storage import Storage
 
     config = load_config()
     engine = RuleEngine.with_all_rules()
@@ -2459,35 +2649,79 @@ def reclassify(from_date: str, to_date: Optional[str]) -> None:
     total_days = 0
     total_slices = 0
 
-    current = start
-    while current <= end:
-        day_start = datetime.combine(current, datetime.min.time())
-        day_end = datetime.combine(current, datetime.max.time())
-        slices = collector.fetch_range(day_start, day_end)
+    try:
+        report_storage: Optional[Storage] = Storage(config.db_path)
+    except Exception as error:
+        # Older call sites allowed reclassify to run without a database; keep
+        # that fallback, but make it loud because disk exports then drift from
+        # the canonical report store and human-edit protection cannot apply.
+        logger.warning("Report store unavailable; falling back to file-only export")
+        click.echo(
+            f"[WARNING] report database unavailable ({error}); "
+            "reports are written to disk only.",
+            err=True,
+        )
+        report_storage = None
 
-        if slices:
-            rules = [engine.classify(s.primary_app, s.primary_title, s.web_url) for s in slices]
-            if config.tasks.enabled:
-                from aw_coach.task_signals import annotate_task_slices
-
-                annotate_task_slices(slices, rules, config.tasks)
-            analysis = analyzer.analyze(slices, rules)
-
-            # Save updated report
+    def _save_reclassified_report(current: date_type, analysis, report_text: str) -> None:
+        if report_storage is None:
             reports_dir = config.reports_dir / "daily"
             reports_dir.mkdir(parents=True, exist_ok=True)
-            report_text = reporter.generate_daily(current, analysis)
             report_path = reports_dir / f"{current.isoformat()}.md"
             report_path.write_text(report_text, encoding="utf-8")
-
-            total_days += 1
-            total_slices += len(slices)
+            return
+        service = ReportService(config, report_storage)
+        fact_payload = [fact.to_dict() for fact in build_daily_facts(analysis)]
+        fingerprint = hashlib.sha256(
+            json.dumps(fact_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
+        ).hexdigest()
+        # Import any legacy Markdown report first so edited content keeps its
+        # protection; the regenerated version then lands as a candidate.
+        service.get("daily", current)
+        document = service.save_generated(
+            kind="daily",
+            period_start=current,
+            content_md=report_text,
+            facts=fact_payload,
+            source_fingerprint=fingerprint,
+        )
+        if document.get("update_available"):
             click.echo(
-                f"  {current.isoformat()}: {len(slices)} slices, "
-                f"focus={analysis.focus_score}"
+                f"  {current.isoformat()}: edited report preserved; "
+                "regenerated version retained as candidate.",
+                err=True,
             )
 
-        current += timedelta(days=1)
+    try:
+        current = start
+        while current <= end:
+            day_start = datetime.combine(current, datetime.min.time())
+            day_end = datetime.combine(current, datetime.max.time())
+            slices = collector.fetch_range(day_start, day_end)
+
+            if slices:
+                rules = [engine.classify(s.primary_app, s.primary_title, s.web_url) for s in slices]
+                if config.tasks.enabled:
+                    from aw_coach.task_signals import annotate_task_slices
+
+                    annotate_task_slices(slices, rules, config.tasks)
+                analysis = analyzer.analyze(slices, rules)
+
+                # Save updated report
+                report_text = reporter.generate_daily(current, analysis)
+                _save_reclassified_report(current, analysis, report_text)
+
+                total_days += 1
+                total_slices += len(slices)
+                click.echo(
+                    f"  {current.isoformat()}: {len(slices)} slices, "
+                    f"focus={analysis.focus_score}"
+                )
+
+            current += timedelta(days=1)
+    finally:
+        if report_storage is not None:
+            report_storage.close()
 
     click.echo(f"\n✅ Reclassified {total_days} day(s), {total_slices} slices total.")
     click.echo("Reports updated in ~/.local/share/activitywatch/aw-watcher-ai-coach/reports/daily/")
@@ -2512,6 +2746,8 @@ def repair_history(
     from aw_coach.daily_insights import generate_daily_insights
     from aw_coach.day_snapshot import build_day_snapshot
     from aw_coach.report import ReportGenerator, generate_html_dashboard
+    from aw_coach.reports.documents import build_daily_facts
+    from aw_coach.reports.service import ReportService
     from aw_coach.storage import Storage
 
     start = _parse_date(from_date)
@@ -2587,7 +2823,7 @@ def repair_history(
         )
         click.echo(f"SQLite backup: {backup}")
         reporter = ReportGenerator(config)
-        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        report_service = ReportService(config, storage)
         for snapshot in snapshots:
             day = snapshot.target.isoformat()
             storage.replace_task_sessions_for_day(day, snapshot.task_sessions)
@@ -2607,18 +2843,36 @@ def repair_history(
                 snapshot.target,
                 snapshot.analysis,
                 use_ai=False,
-                project_breakdown=snapshot.task_breakdown,
+                project_breakdown=snapshot.project_breakdown,
                 inbox_items=snapshot.inbox_items[:10],
                 daily_insights=insight_rows,
                 visual_events=snapshot.visual_events,
             )
-            report_path = config.reports_dir / "daily" / f"{day}.md"
-            if report_path.exists():
-                report_backup = report_path.with_name(
-                    f"{report_path.name}.bak-repair-{stamp}"
+            # Save through the canonical report store so the database and the
+            # Markdown export stay in sync; human-edited reports keep their
+            # content and get the repaired version as a candidate revision.
+            report_service.get("daily", snapshot.target)
+            document = report_service.save_generated(
+                kind="daily",
+                period_start=snapshot.target,
+                content_md=report_text,
+                facts=[
+                    fact.to_dict()
+                    for fact in build_daily_facts(
+                        snapshot.analysis,
+                        project_breakdown=snapshot.project_breakdown,
+                        daily_insights=insight_rows,
+                    )
+                ],
+                source_fingerprint=snapshot.source_fingerprint,
+            )
+            report_path = report_service.export_path("daily", snapshot.target)
+            if document.get("update_available"):
+                click.echo(
+                    f"  {day}: edited report preserved; repaired version "
+                    "retained as candidate.",
+                    err=True,
                 )
-                shutil.copy2(report_path, report_backup)
-            _atomic_write_text(report_path, report_text)
             generate_html_dashboard(
                 config,
                 snapshot.target,

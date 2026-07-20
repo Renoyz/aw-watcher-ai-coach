@@ -55,6 +55,11 @@ def test_normalize_vision_result_fills_safe_defaults():
     assert result.to_dict()["summary"] == "正在编写代码"
 
 
+def test_normalize_vision_result_validates_screen_state():
+    assert normalize_vision_result({"screen_state": "locked"}).screen_state == "locked"
+    assert normalize_vision_result({"screen_state": "unexpected"}).screen_state == "unknown"
+
+
 def test_vision_key_never_falls_back_to_text_model_environment(monkeypatch):
     monkeypatch.setenv("OPENAI_API_KEY", "text-model-secret")
     monkeypatch.setenv("DEEPSEEK_API_KEY", "deepseek-secret")

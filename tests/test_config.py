@@ -6,6 +6,9 @@ import tempfile
 from pathlib import Path
 
 import pytest
+from click.testing import CliRunner
+
+from aw_coach.cli import main
 
 
 def test_default_config_no_file():
@@ -30,7 +33,12 @@ def test_default_config_no_file():
     assert config.report.hourly_backfill_hours == 168
     assert config.context_capture.enabled is True
     assert config.context_capture.command_args_mode == "summary"
-    assert config.screenshot.enabled is False
+    assert config.screenshot.enabled is True
+    assert config.screenshot.consent_granted is False
+    assert config.screenshot.interval_minutes == 10
+    assert config.screenshot.max_per_hour == 6
+    assert config.screenshot.max_per_day == 72
+    assert config.screenshot.min_diff_ratio == 0.02
     assert config.vision.enabled is False
     assert config.vision.api_key == ""
     assert config.vision.provider == "openai_compatible"
@@ -306,3 +314,40 @@ def test_config_load_continues_when_chmod_is_unsupported(
 
     assert config.ai.backend == "hybrid"
     assert "Could not set config permissions" in caplog.text
+
+
+def test_legacy_vision_cadence_moves_to_local_screenshot_config(tmp_path):
+    from aw_coach.config import load_config
+
+    path = tmp_path / "config.toml"
+    path.write_text(
+        "[vision]\ninterval_minutes = 5\nmax_per_hour = 9\nmax_per_day = 90\n",
+        encoding="utf-8",
+    )
+
+    config = load_config(path)
+
+    assert config.screenshot.interval_minutes == 5
+    assert config.screenshot.max_per_hour == 9
+    assert config.screenshot.max_per_day == 90
+    assert config.screenshot.consent_granted is False
+
+
+def test_privacy_cli_records_and_revokes_versioned_consent(tmp_path, monkeypatch):
+    from aw_coach.config import CURRENT_SCREENSHOT_CONSENT_VERSION, load_config
+
+    path = tmp_path / "config.toml"
+    monkeypatch.setattr("aw_coach.cli.DEFAULT_CONFIG_PATH", path)
+    runner = CliRunner()
+
+    accepted = runner.invoke(main, ["privacy", "review", "--accept"])
+    assert accepted.exit_code == 0
+    config = load_config(path)
+    assert config.screenshot.enabled is True
+    assert config.screenshot.consent_version == CURRENT_SCREENSHOT_CONSENT_VERSION
+
+    revoked = runner.invoke(main, ["privacy", "revoke"])
+    assert revoked.exit_code == 0
+    config = load_config(path)
+    assert config.screenshot.enabled is False
+    assert config.screenshot.consent_granted is False

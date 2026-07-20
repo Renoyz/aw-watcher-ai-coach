@@ -2,15 +2,15 @@
 
 **Language:** English | [简体中文](README.zh-CN.md)
 
-ActivityWatch AI Coach is a local-first work coach for ActivityWatch data. It combines
-rules, optional LLM classification, pattern analysis, proactive assistance, background
-summaries, and task perception.
+ActivityWatch AI Coach is a local AI work memory for technical knowledge workers. It
+reconstructs real work, produces traceable daily and weekly reports, and adds coaching
+only when useful.
 
 ## What It Does
 
 - Reads local ActivityWatch window, AFK, and optional browser events.
 - Classifies work activity with rule-only, hybrid, or OpenAI-compatible backends.
-- Generates status, daily, and weekly reports.
+- Generates fact-backed status, daily, and weekly reports with editing and revisions.
 - Runs an optional background daemon and web dashboard.
 - Tracks semantic context, process context, Git context, task signals, and optional screenshots.
 - Provides proactive assistance through an inbox and policy gate.
@@ -48,7 +48,9 @@ aw-coach health
 aw-coach status
 aw-coach state
 aw-coach report
-aw-coach report --full
+aw-coach report --ai
+aw-coach weekly --start 2026-07-14
+aw-coach privacy review
 aw-coach insights today
 aw-coach inbox list
 aw-coach messages list
@@ -82,7 +84,7 @@ project virtualenv:
 PYTHONPATH=src .venv/bin/python -m aw_coach.daemon
 ```
 
-On Windows, install and inspect autostart:
+On Linux or Windows, install and inspect per-user autostart:
 
 ```powershell
 aw-coach service install
@@ -93,8 +95,8 @@ aw-coach service stop
 aw-coach service uninstall
 ```
 
-The Windows installer first tries Task Scheduler. If normal user permissions cannot
-register the task, it falls back to the current-user Run key.
+Linux uses `systemd --user`. The Windows installer first tries Task Scheduler and falls
+back to the current-user Run key when registration is denied.
 
 ## Configuration
 
@@ -162,7 +164,12 @@ capture_cwd = true
 capture_git = true
 
 [screenshot]
-enabled = false
+enabled = true
+consent_version = 0 # use `aw-coach privacy review` to accept the current disclosure
+interval_minutes = 10
+max_per_hour = 6
+max_per_day = 72
+min_diff_ratio = 0.02
 
 [vision]
 enabled = false
@@ -173,9 +180,6 @@ model = "kimi-k2.7-code"
 timeout_seconds = 90
 max_tokens = 4096
 temperature = 0.1
-interval_minutes = 10
-max_per_hour = 6
-max_per_day = 72
 min_confidence = 0.55
 ```
 
@@ -202,12 +206,14 @@ classification instead of making external calls.
 | `aw-coach cost` | LLM cost statistics |
 | `aw-coach health` | Daemon, delivery, and schedule health |
 | `aw-coach config show/set/path` | Configuration management |
-| `aw-coach service install/start/stop/status/logs/uninstall` | Windows service management |
+| `aw-coach privacy status/review/revoke` | Review, record, or revoke local sampling consent |
+| `aw-coach service install/start/stop/status/logs/uninstall` | Linux/Windows user service management |
 
 `aw-coach serve` is the canonical interactive entry point and listens on
 `127.0.0.1:5601` by default. It uses fused work stages as its primary timeline,
 lazily paginates raw ActivityWatch events, and includes visual evidence, key markers,
-corrections, undo, the action center, and file reports. `legacy.html` remains
+corrections, undo, the action center, and an editable report with conflict-safe automatic
+revisions, generated candidates, restore, and Markdown download. `legacy.html` remains
 available in the same authenticated session as a rollback view.
 
 The daemon keeps its background report server for notification details. At startup,
@@ -221,8 +227,10 @@ This tool is local-first, but it can still process sensitive local activity meta
 - ActivityWatch event data stays in your local ActivityWatch database.
 - AI calls are controlled by the configured backend. Hybrid mode can send uncertain
   activity metadata when an API key is configured; rule-only stays local.
-- Work-content enrichment sends at most three OCR snippets of 120 characters each to the
-  configured remote LLM; raw screenshots, image paths, and full OCR text are excluded.
+- Tesseract is used opportunistically and retains at most three bounded OCR fragments.
+  Static duplicate frames are rejected before OCR or remote vision.
+- Reports start from a local fact skeleton. AI polish may only cite supplied fact IDs;
+  unknown facts and novel numbers are rejected with deterministic fallback.
 - Local report servers use a one-time bootstrap URL and a localhost session cookie.
 - Local coach state is stored under
   `~/.local/share/activitywatch/aw-watcher-ai-coach/` with user-only permissions.
@@ -235,8 +243,10 @@ This tool is local-first, but it can still process sensitive local activity meta
   Standalone OCR fields persisted by older releases are redacted.
 - Context capture stores local cwd, Git repo/branch, and a command summary only;
   it does not read file contents.
-- Screenshot analysis is optional and disabled by default.
-- When both screenshot capture and remote vision are explicitly enabled, the
+- Local screenshot sampling stays inactive until every new or upgraded user accepts the
+  current versioned disclosure. Consent can be revoked at any time.
+- Remote vision remains disabled by default as a separate opt-in. When both consented
+  local capture and remote vision are explicitly enabled, the
   screenshot is sent in memory to the configured vision endpoint. Raw images are
   not written to disk or SQLite. For evidence review, the endpoint's original
   `message.content` JSON and its normalized fields are stored in local SQLite and

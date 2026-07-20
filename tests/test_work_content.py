@@ -366,6 +366,53 @@ def test_malformed_llm_response_is_costed_then_falls_back() -> None:
     assert cost.calls and cost.calls[0][-1] == "work_content_summary"
 
 
+def test_rule_summary_merges_repeated_semantic_work_and_uses_visual_summary() -> None:
+    from aw_coach.work_content_summary import finalize_work_content_items
+
+    items = [
+        WorkContent(
+            date="2026-07-05",
+            task_id=f"repo:aw-coach:{index}",
+            title="aw-coach branch",
+            project="aw-coach",
+            started_at=f"2026-07-05T{9 + index:02d}:00:00+08:00",
+            ended_at=f"2026-07-05T{9 + index:02d}:20:00+08:00",
+            duration_sec=1200,
+            confidence=0.9,
+            evidence=[
+                {
+                    "vision_task_label": "日报聚合",
+                    "vision_summary": "合并日报中重复的工作片段",
+                    "vision_confidence": 0.9,
+                }
+            ],
+        )
+        for index in range(2)
+    ]
+
+    result = finalize_work_content_items(items, rule_only=True)
+
+    assert len(result) == 1
+    assert result[0].title == "日报聚合"
+    assert result[0].summary == "合并日报中重复的工作片段"
+    assert result[0].duration_sec == 2400
+    assert result[0].outcome == ""
+    assert result[0].next_step == ""
+
+
+def test_extractor_excludes_blank_screen_events() -> None:
+    from aw_coach.work_content_extractor import extract_work_content_from_screenshot_events
+
+    event = _event("2026-07-05T09:00:00+08:00")
+    event.update(
+        brightness=0.0,
+        vision_status="ok",
+        vision={"screen_state": "blank", "confidence": 0.9},
+    )
+
+    assert extract_work_content_from_screenshot_events([event]) == []
+
+
 def test_prompt_only_contains_bounded_ocr_snippet() -> None:
     from aw_coach.work_content_summary import build_work_content_prompt
 

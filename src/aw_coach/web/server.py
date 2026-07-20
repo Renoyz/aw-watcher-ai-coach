@@ -22,10 +22,11 @@ from aw_coach.ai.cost import CostController
 from aw_coach.ai.summary import generate_ai_summary
 from aw_coach.analyzer import PatternAnalyzer
 from aw_coach.collector import DataCollector
+from aw_coach.config import CURRENT_SCREENSHOT_CONSENT_VERSION
 from aw_coach.correction import VALID_ACTIVITY_TYPES
 from aw_coach.private_permissions import ensure_private_path
 from aw_coach.rules.engine import RuleEngine
-from aw_coach.storage import Storage
+from aw_coach.storage import ReportVersionConflict, Storage
 from aw_coach.time_utils import format_local_timestamp, parse_stored_timestamp
 from aw_coach.vision_timeline import build_visual_timeline
 from aw_coach.web.dashboard import dashboard_html, render_template
@@ -44,6 +45,30 @@ REJECT_DRAIN_TIMEOUT = 1.0
 SESSION_COOKIE = "aw_coach_session"
 
 
+def _positive_int(value: Any, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a positive integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a positive integer") from exc
+    if parsed <= 0:
+        raise ValueError(f"{label} must be a positive integer")
+    return parsed
+
+
+def _non_negative_int(value: Any, label: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{label} must be a non-negative integer")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label} must be a non-negative integer") from exc
+    if parsed < 0:
+        raise ValueError(f"{label} must be a non-negative integer")
+    return parsed
+
+
 class InteractiveReportServer:
     def __init__(self, config, target: date_type, port: int = 5601):
         self.config = config
@@ -54,6 +79,7 @@ class InteractiveReportServer:
         self._home_html = render_template(
             "dashboard_v2.html", {"target_date": target.isoformat()}
         )
+        self._report_editor_html = render_template("report_editor.html", {})
         self._legacy_html = ""
         static_dir = resources.files("aw_coach").joinpath("web").joinpath("static")
         self._assets = {
@@ -63,6 +89,10 @@ class InteractiveReportServer:
             ),
             "/assets/visual-timeline.js": (
                 static_dir.joinpath("visual-timeline.js").read_bytes(),
+                "text/javascript; charset=utf-8",
+            ),
+            "/assets/report-editor.js": (
+                static_dir.joinpath("report-editor.js").read_bytes(),
                 "text/javascript; charset=utf-8",
             ),
         }
@@ -161,6 +191,27 @@ class InteractiveReportServer:
                 if not self._authorize_request():
                     return
                 path = urlparse(self.path).path
+                if path == "/report-editor.html":
+                    self._send_html(server._report_editor_html)
+                    return
+                if path.startswith("/api/reports"):
+                    try:
+                        if path.endswith("/download"):
+                            body, filename = server.get_report_download(path)
+                            self._send_download(body, filename)
+                        else:
+                            self._send_json(server.get_report_api(self.path))
+                    except DashboardNotFoundError as e:
+                        self._send_json({"error": str(e)}, status=404)
+                    except (TypeError, ValueError) as e:
+                        self._send_json({"error": str(e)}, status=400)
+                    except Exception:
+                        logger.exception("Report API read failed")
+                        self._send_json({"error": "Report unavailable"}, status=500)
+                    return
+                if path == "/api/privacy":
+                    self._send_json(server.get_privacy_state())
+                    return
                 if path.startswith("/api/v2/"):
                     try:
                         self._send_json(server.get_dashboard_v2(self.path))
@@ -289,6 +340,32 @@ class InteractiveReportServer:
                 if payload is None:
                     return
                 path = urlparse(self.path).path
+                if path.startswith("/api/reports/"):
+                    try:
+                        self._send_json(server.update_report_api(path, payload))
+                    except ReportVersionConflict as e:
+                        self._send_json(
+                            {"error": str(e), "document": e.current}, status=409
+                        )
+                    except DashboardNotFoundError as e:
+                        self._send_json({"error": str(e)}, status=404)
+                    except (TypeError, ValueError) as e:
+                        self._send_json({"error": str(e)}, status=400)
+                    except Exception:
+                        logger.exception("Report API update failed")
+                        self._send_json({"error": "Report update failed"}, status=500)
+                    return
+                if path == "/api/privacy/consent":
+                    try:
+                        self._send_json(server.update_privacy_consent(payload))
+                    except (TypeError, ValueError) as e:
+                        self._send_json({"error": str(e)}, status=400)
+                    except Exception:
+                        logger.exception("Privacy preference update failed")
+                        self._send_json(
+                            {"error": "Privacy preference update failed"}, status=500
+                        )
+                    return
                 if path.startswith("/api/v2/"):
                     try:
                         self._send_json(server.update_dashboard_v2(path, payload))
@@ -587,6 +664,16 @@ class InteractiveReportServer:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def _send_download(self, body: bytes, filename: str) -> None:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header(
+                    "Content-Disposition", f'attachment; filename="{filename}"'
+                )
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
         start_port = self.port
         for port in range(start_port, start_port + 20):
             try:
@@ -640,6 +727,8 @@ class InteractiveReportServer:
         }
 
     def get_report_page(self, path: str) -> str:
+        from aw_coach.reports.presentation import split_report_audit
+
         prefix = "/reports/"
         suffix = ".html"
         if not path.startswith(prefix) or not path.endswith(suffix):
@@ -654,13 +743,146 @@ class InteractiveReportServer:
             markdown = report_path.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
             raise DashboardNotFoundError("Daily report not found") from exc
+        main_markdown, audit_markdown = split_report_audit(markdown)
         return render_template(
             "report.html",
             {
                 "target_date": target.isoformat(),
-                "report_markdown": html_lib.escape(markdown, quote=True),
+                "report_main": html_lib.escape(main_markdown, quote=True),
+                "report_audit": html_lib.escape(audit_markdown, quote=True),
+                "audit_hidden": "" if audit_markdown else "hidden",
             },
         )
+
+    def get_report_api(self, raw_path: str) -> dict:
+        from aw_coach.reports.service import ReportService
+
+        parsed = urlparse(raw_path)
+        parts = parsed.path.strip("/").split("/")
+        query = parse_qs(parsed.query)
+        with Storage(self.config.db_path) as storage:
+            service = ReportService(self.config, storage)
+            if parts == ["api", "reports"]:
+                kind = str(query.get("kind", ["daily"])[-1])
+                raw_start = str(
+                    query.get("start", [self.target.isoformat()])[-1]
+                )
+                try:
+                    period_start = date_type.fromisoformat(raw_start)
+                except ValueError as exc:
+                    raise ValueError("start must be an ISO date") from exc
+                document = service.get(kind, period_start)
+                if document is None:
+                    raise DashboardNotFoundError("Report not found")
+                return {"document": document}
+            if len(parts) == 3 and parts[:2] == ["api", "reports"]:
+                document = service.get_by_id(_positive_int(parts[2], "report id"))
+                if document is None:
+                    raise DashboardNotFoundError("Report not found")
+                return {"document": document}
+            if (
+                len(parts) == 4
+                and parts[:2] == ["api", "reports"]
+                and parts[3] == "revisions"
+            ):
+                report_id = _positive_int(parts[2], "report id")
+                if service.get_by_id(report_id) is None:
+                    raise DashboardNotFoundError("Report not found")
+                return {"items": service.revisions(report_id)}
+        raise DashboardNotFoundError("Report endpoint not found")
+
+    def get_report_download(self, path: str) -> tuple[bytes, str]:
+        from aw_coach.reports.service import ReportService
+
+        parts = path.strip("/").split("/")
+        if (
+            len(parts) != 4
+            or parts[:2] != ["api", "reports"]
+            or parts[3] != "download"
+        ):
+            raise DashboardNotFoundError("Report download not found")
+        report_id = _positive_int(parts[2], "report id")
+        with Storage(self.config.db_path) as storage:
+            document = ReportService(self.config, storage).get_by_id(report_id)
+        if document is None:
+            raise DashboardNotFoundError("Report not found")
+        filename = f"{document['kind']}-{document['period_start']}.md"
+        return str(document["content_md"]).encode("utf-8"), filename
+
+    def update_report_api(self, path: str, payload: dict) -> dict:
+        from aw_coach.reports.service import ReportService
+
+        parts = path.strip("/").split("/")
+        if len(parts) not in {3, 4} or parts[:2] != ["api", "reports"]:
+            raise DashboardNotFoundError("Report endpoint not found")
+        report_id = _positive_int(parts[2], "report id")
+        version = _non_negative_int(payload.get("version"), "version")
+        with Storage(self.config.db_path) as storage:
+            service = ReportService(self.config, storage)
+            if service.get_by_id(report_id) is None:
+                raise DashboardNotFoundError("Report not found")
+            if len(parts) == 3:
+                content = payload.get("content_md")
+                if not isinstance(content, str) or not content.strip():
+                    raise ValueError("content_md must be a non-empty string")
+                if len(content.encode("utf-8")) > MAX_REQUEST_BODY:
+                    raise ValueError("content_md is too large")
+                document = service.save_edit(
+                    report_id, content, expected_version=version
+                )
+                return {"ok": True, "document": document}
+            if parts[3] == "restore":
+                revision = _positive_int(payload.get("revision"), "revision")
+                try:
+                    document = service.restore(
+                        report_id, revision, expected_version=version
+                    )
+                except KeyError as exc:
+                    raise DashboardNotFoundError("Report revision not found") from exc
+                return {"ok": True, "document": document}
+        raise DashboardNotFoundError("Report endpoint not found")
+
+    def get_privacy_state(self) -> dict:
+        screenshot = self.config.screenshot
+        consent_granted = bool(getattr(screenshot, "consent_granted", True))
+        consent_version = int(
+            getattr(
+                screenshot,
+                "consent_version",
+                CURRENT_SCREENSHOT_CONSENT_VERSION if consent_granted else 0,
+            )
+        )
+        return {
+            "screenshot_enabled": bool(
+                screenshot.enabled and consent_granted
+            ),
+            "configured_enabled": bool(screenshot.enabled),
+            "consent_version": consent_version,
+            "current_consent_version": CURRENT_SCREENSHOT_CONSENT_VERSION,
+            "review_required": not consent_granted,
+            "remote_vision_enabled": bool(self.config.vision.enabled),
+            "raw_images_persisted": False,
+            "local_ocr": "opportunistic",
+        }
+
+    def update_privacy_consent(self, payload: dict) -> dict:
+        from aw_coach.cli import _update_config_values
+        accepted = payload.get("accepted")
+        if not isinstance(accepted, bool):
+            raise ValueError("accepted must be a boolean")
+        source_path = self.config.source_path
+        if source_path is None:
+            raise ValueError("Config source is unavailable; use aw-coach privacy review")
+        _update_config_values(
+            {
+                "screenshot.enabled": accepted,
+                "screenshot.consent_version": CURRENT_SCREENSHOT_CONSENT_VERSION,
+            },
+            config_path=source_path,
+        )
+        self.config.screenshot.enabled = accepted
+        self.config.screenshot.consent_version = CURRENT_SCREENSHOT_CONSENT_VERSION
+        return {"ok": True, **self.get_privacy_state()}
 
     def get_dashboard_v2(self, raw_path: str) -> dict:
         parsed = urlparse(raw_path)
@@ -802,7 +1024,10 @@ class InteractiveReportServer:
                 storage.get_screenshot_events(day),
                 min_confidence=min_confidence,
             )
-            screenshot_enabled = bool(self.config.screenshot.enabled)
+            screenshot_enabled = bool(
+                self.config.screenshot.enabled
+                and getattr(self.config.screenshot, "consent_granted", True)
+            )
             return {
                 "items": items,
                 "status": (

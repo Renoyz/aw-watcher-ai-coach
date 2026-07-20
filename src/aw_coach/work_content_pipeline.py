@@ -26,7 +26,12 @@ SCREENSHOT_FINGERPRINT_FIELDS = (
     "trigger_reason",
     "diff_ratio",
     "content_type",
+    "brightness",
     "ocr_text",
+    "vision_status",
+    "vision_error_code",
+    "vision_json",
+    "vision",
 )
 TASK_SESSION_FINGERPRINT_FIELDS = (
     "session_uid",
