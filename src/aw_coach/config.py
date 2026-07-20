@@ -335,7 +335,7 @@ class VisionConfig(BaseModel):
     base_url: str = "https://api.moonshot.cn/v1"
     model: str = "kimi-k2.7-code"
     timeout_seconds: int = 90
-    max_tokens: int = 1600
+    max_tokens: int = 4096
     temperature: float = 0.1
     interval_minutes: int = 10
     max_per_hour: int = 6

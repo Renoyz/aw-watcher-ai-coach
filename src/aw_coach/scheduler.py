@@ -328,6 +328,7 @@ class CoachScheduler:
 
     def _record_component_error(self, component: str, error: Exception) -> None:
         now = datetime.now().astimezone()
+        error_detail = " ".join(str(error).split())[:200]
         state = self._component_error_state.setdefault(
             component, {"count": 0, "last_warning": None}
         )
@@ -336,16 +337,21 @@ class CoachScheduler:
         if not isinstance(last_warning, datetime) or (
             now - last_warning
         ).total_seconds() >= 600:
-            logger.warning("%s failed: %s", component, type(error).__name__)
+            logger.warning(
+                "%s failed: %s%s",
+                component,
+                type(error).__name__,
+                f": {error_detail}" if error_detail else "",
+            )
             state["last_warning"] = now
-        self._record_scheduler_diagnostic(
-            "last_error",
-            {
-                "failed_component": component,
-                "error_type": type(error).__name__,
-                "consecutive_failures": state["count"],
-            },
-        )
+        payload = {
+            "failed_component": component,
+            "error_type": type(error).__name__,
+            "consecutive_failures": state["count"],
+        }
+        if error_detail:
+            payload["error_detail"] = error_detail
+        self._record_scheduler_diagnostic("last_error", payload)
 
     def _record_component_success(self, component: str) -> None:
         state = self._component_error_state.get(component)
@@ -914,7 +920,7 @@ class CoachScheduler:
                 base_url=getattr(vision_config, "base_url", "https://api.moonshot.cn/v1"),
                 model=getattr(vision_config, "model", "kimi-k2.7-code"),
                 timeout_seconds=getattr(vision_config, "timeout_seconds", 30),
-                max_tokens=getattr(vision_config, "max_tokens", 1600),
+                max_tokens=getattr(vision_config, "max_tokens", 4096),
                 temperature=getattr(vision_config, "temperature", 0.1),
             )
         return self._vision_client

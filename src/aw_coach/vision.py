@@ -23,6 +23,12 @@ JSON 字段：
 - summary: 可直接放入日报活动时间线的一段中文总结
 - confidence: 0 到 1 的数字
 - concerns: 识别不确定或隐私相关风险数组
+
+严格约束：
+- activity 和 summary 各不超过 60 个字
+- visible_text 和 ui_entities 各最多 8 项，每项不超过 40 个字
+- concerns 最多 3 项，不要转录大段屏幕文字
+- 输出必须是单个紧凑 JSON 对象，总长度不超过 1200 个字符
 """
 
 DEFAULT_USER_AGENT = "aw-watcher-ai-coach-vision/0.1"
@@ -261,6 +267,14 @@ def extract_message_content(response: Dict[str, Any]) -> str:
     return content
 
 
+def extract_finish_reason(response: Dict[str, Any]) -> str:
+    try:
+        reason = response["choices"][0].get("finish_reason")
+    except (KeyError, IndexError, TypeError, AttributeError):
+        return ""
+    return str(reason or "")
+
+
 def resolve_api_key(explicit: str = "") -> Optional[str]:
     """Return only the explicitly configured vision credential.
 
@@ -279,7 +293,7 @@ class OpenAICompatibleVisionClient:
         base_url: str = "https://api.moonshot.cn/v1",
         model: str = "kimi-k2.7-code",
         timeout_seconds: float = 30.0,
-        max_tokens: int = 1600,
+        max_tokens: int = 4096,
         temperature: float = 0.1,
         prompt: str = DEFAULT_PROMPT,
     ) -> None:
@@ -330,8 +344,16 @@ class OpenAICompatibleVisionClient:
         try:
             result = normalize_vision_result(parse_vision_json(raw_response))
         except (json.JSONDecodeError, ValueError) as exc:
+            finish_reason = extract_finish_reason(response)
+            error_code = (
+                "model_output_truncated"
+                if finish_reason == "length"
+                else "empty_model_response"
+                if not raw_response.strip()
+                else "invalid_model_json"
+            )
             raise VisionRequestError(
-                "invalid_model_json",
+                error_code,
                 http_status=http_status,
                 latency_ms=latency_ms,
                 request_id=request_id,

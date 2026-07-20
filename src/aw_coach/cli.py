@@ -1835,11 +1835,13 @@ def health() -> None:
     )
     click.echo(f"daily_insights: {insight_count}")
     if error_diag:
+        error_detail = str(error_diag.get("error_detail") or "")
         click.echo(
             "scheduler_error: "
             f"{error_diag.get('failed_component', 'unknown')}/"
             f"{error_diag.get('error_type', 'unknown')} "
             f"count={error_diag.get('consecutive_failures', 0)}"
+            f"{f' detail={error_detail}' if error_detail else ''}"
         )
     else:
         click.echo("scheduler_error: none")

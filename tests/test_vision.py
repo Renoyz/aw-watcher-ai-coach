@@ -150,3 +150,53 @@ def test_vision_client_preserves_invalid_model_json_on_error():
     assert caught.value.code == "invalid_model_json"
     assert caught.value.request_id == "request-123"
     assert caught.value.raw_response == raw
+
+
+def test_vision_client_classifies_truncated_model_output():
+    class FakeImage:
+        def save(self, buffer, format):
+            assert format == "PNG"
+            buffer.write(b"png")
+
+    response = {
+        "id": "request-length",
+        "choices": [
+            {
+                "finish_reason": "length",
+                "message": {"content": '{"activity":"coding"'},
+            }
+        ],
+    }
+    with patch("aw_coach.vision.call_chat_completions", return_value=response):
+        with pytest.raises(VisionRequestError) as caught:
+            OpenAICompatibleVisionClient(api_key="vision-key").analyze_image(
+                FakeImage()
+            )
+
+    assert caught.value.code == "model_output_truncated"
+    assert caught.value.request_id == "request-length"
+
+
+def test_vision_client_classifies_empty_model_output():
+    class FakeImage:
+        def save(self, buffer, format):
+            assert format == "PNG"
+            buffer.write(b"png")
+
+    response = {
+        "id": "request-empty",
+        "choices": [
+            {
+                "finish_reason": "stop",
+                "message": {"content": ""},
+            }
+        ],
+    }
+    with patch("aw_coach.vision.call_chat_completions", return_value=response):
+        with pytest.raises(VisionRequestError) as caught:
+            OpenAICompatibleVisionClient(api_key="vision-key").analyze_image(
+                FakeImage()
+            )
+
+    assert caught.value.code == "empty_model_response"
+    assert caught.value.request_id == "request-empty"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -10,6 +11,26 @@ from aw_coach.collector import ActivitySlice
 from aw_coach.config import Config, ScreenshotConfig
 from aw_coach.scheduler import CoachScheduler
 from aw_coach.screenshot import ScreenshotAnalysisResult, VisionActivityResult
+
+
+def test_component_error_diagnostic_keeps_bounded_error_detail():
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler._storage = Mock()
+    scheduler._component_error_state = {}
+
+    scheduler._record_component_error(
+        "screenshot",
+        RuntimeError("Database schema 19 is newer than supported schema 17"),
+    )
+
+    key, raw = scheduler._storage.set_scheduler_state.call_args.args
+    payload = json.loads(raw)
+    assert key == "diagnostic:last_error"
+    assert payload["failed_component"] == "screenshot"
+    assert payload["error_type"] == "RuntimeError"
+    assert payload["error_detail"] == (
+        "Database schema 19 is newer than supported schema 17"
+    )
 
 
 def test_persist_screenshot_event_writes_expected_metadata():
