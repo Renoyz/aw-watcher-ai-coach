@@ -355,7 +355,21 @@ class CoachScheduler:
 
     def _record_component_success(self, component: str) -> None:
         state = self._component_error_state.get(component)
-        if state and int(state.get("count", 0)) > 0:
+        recovered = bool(state and int(state.get("count", 0)) > 0)
+        if not recovered:
+            try:
+                raw = self.storage.get_scheduler_state("diagnostic:last_error", "{}")
+                persisted = json.loads(raw or "{}")
+                recovered = bool(
+                    isinstance(persisted, dict)
+                    and persisted.get("failed_component") == component
+                )
+            except Exception:
+                logger.debug(
+                    "Failed to read persisted scheduler error diagnostics",
+                    exc_info=True,
+                )
+        if recovered:
             logger.info("%s recovered", component)
             try:
                 self.storage.set_scheduler_state("diagnostic:last_error", "{}")

@@ -33,6 +33,26 @@ def test_component_error_diagnostic_keeps_bounded_error_detail():
     )
 
 
+def test_component_success_clears_persisted_error_after_restart():
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler._storage = Mock()
+    scheduler._component_error_state = {}
+    scheduler._storage.get_scheduler_state.return_value = json.dumps(
+        {
+            "failed_component": "screenshot",
+            "error_type": "RuntimeError",
+            "consecutive_failures": 67,
+        }
+    )
+
+    scheduler._record_component_success("screenshot")
+
+    scheduler._storage.set_scheduler_state.assert_called_once_with(
+        "diagnostic:last_error",
+        "{}",
+    )
+
+
 def test_persist_screenshot_event_writes_expected_metadata():
     scheduler = CoachScheduler.__new__(CoachScheduler)
     scheduler._storage = Mock()
