@@ -9,22 +9,41 @@
   <script src="assets/visual-timeline.js" defer></script>
 </head>
 <body data-default-date="{{ target_date }}">
+  <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+    <defs>
+      <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="M12 3.5l1.8 5.3 5.3 1.8-5.3 1.8L12 17.7l-1.8-5.3-5.3-1.8 5.3-1.8z"/></symbol>
+      <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3l7 2.8v5.4c0 4.3-2.9 7.4-7 9.3-4.1-1.9-7-5-7-9.3V5.8z"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.2"/><path d="M20.2 20.2l-4.5-4.5"/></symbol>
+      <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6.5h11M9 12h11M9 17.5h11"/><circle cx="4.6" cy="6.5" r="1.3" fill="currentColor" stroke="none"/><circle cx="4.6" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="4.6" cy="17.5" r="1.3" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.6l4.4 4.4L19 7.4"/></symbol>
+      <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+      <symbol id="i-chevron-left" viewBox="0 0 24 24"><path d="M14.5 5.5L8 12l6.5 6.5"/></symbol>
+      <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="M9.5 5.5L16 12l-6.5 6.5"/></symbol>
+      <symbol id="i-ellipsis" viewBox="0 0 24 24"><circle cx="5.5" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="18.5" cy="12" r="1.4" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-circle-dot" viewBox="0 0 24 24"><circle cx="12" cy="12" r="7.2"/><circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-square" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2.5"/></symbol>
+      <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M4 12h15M13.5 6l6 6-6 6"/></symbol>
+      <symbol id="i-alert" viewBox="0 0 24 24"><path d="M12 4.2L20.8 19H3.2z"/><path d="M12 9.8v4.2"/><circle cx="12" cy="16.6" r=".9" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.6l2.5 5.2 5.7.7-4.2 4 1.1 5.6-5.1-2.8-5.1 2.8 1.1-5.6-4.2-4 5.7-.7z"/></symbol>
+    </defs>
+  </svg>
   <a class="skip-link" href="#main-content">跳到主要内容</a>
   <header class="topbar">
-    <button class="mobile-menu icon-button" id="mobile-menu" type="button" aria-label="打开筛选">☰</button>
+    <button class="mobile-menu icon-button" id="mobile-menu" type="button" aria-label="打开筛选"><svg class="icon" aria-hidden="true"><use href="#i-menu"/></svg></button>
     <a class="brand" href="#main-content" aria-label="AI Coach 首页">
-      <span class="brand-mark" aria-hidden="true">✦</span>
+      <span class="brand-mark" aria-hidden="true"><svg class="icon"><use href="#i-sparkle"/></svg></span>
       <span><strong>AI Coach</strong><small>视觉工作回顾</small></span>
     </a>
     <div class="date-switcher" aria-label="日期切换">
-      <button id="previous-day" type="button" aria-label="前一天">‹</button>
+      <button id="previous-day" type="button" aria-label="前一天"><svg class="icon" aria-hidden="true"><use href="#i-chevron-left"/></svg></button>
       <button id="date-button" type="button"><strong id="current-date">—</strong><small id="current-weekday">—</small></button>
-      <button id="next-day" type="button" aria-label="后一天">›</button>
+      <button id="next-day" type="button" aria-label="后一天"><svg class="icon" aria-hidden="true"><use href="#i-chevron-right"/></svg></button>
       <input id="date-picker" type="date" aria-label="选择日期">
     </div>
     <div class="top-actions">
       <span class="updated"><i aria-hidden="true"></i><span id="updated-at">加载中</span></span>
-      <button class="privacy-pill" id="privacy-status" type="button"><span aria-hidden="true">♢</span><span>视觉状态</span></button>
+      <button class="privacy-pill" id="privacy-status" type="button"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span>视觉状态</span></button>
       <button class="avatar" type="button" aria-label="本地用户">YZ</button>
     </div>
   </header>
@@ -57,12 +76,12 @@
       <section>
         <span class="rail-label">信息来源</span>
         <ul class="source-legend">
-          <li><span>◉</span>视觉识别</li><li><span>▣</span>窗口活动</li><li><span>✦</span>融合推断</li>
+          <li><span><svg class="icon" aria-hidden="true"><use href="#i-circle-dot"/></svg></span>视觉识别</li><li><span><svg class="icon" aria-hidden="true"><use href="#i-square"/></svg></span>窗口活动</li><li><span><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg></span>融合推断</li>
         </ul>
       </section>
       <section class="privacy-note">
-        <span aria-hidden="true">♢</span>
-        <div><strong>本地优先</strong><p>原始截图不持久化；Kimi 返回 JSON 保存在本机，可在证据详情中展开。</p><button id="privacy-details" type="button">了解隐私策略 →</button></div>
+        <span aria-hidden="true"><svg class="icon"><use href="#i-shield"/></svg></span>
+        <div><strong>本地优先</strong><p>原始截图不持久化；Kimi 返回 JSON 保存在本机，可在证据详情中展开。</p><button id="privacy-details" type="button">了解隐私策略 <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg></button></div>
       </section>
     </aside>
 
@@ -85,8 +104,8 @@
 
       <div class="view-toolbar">
         <div class="segmented" role="tablist" aria-label="回顾视图">
-          <button id="visual-tab" class="active" type="button" role="tab" aria-selected="true" aria-controls="visual-panel">✦ 视觉回顾</button>
-          <button id="raw-tab" type="button" role="tab" aria-selected="false" aria-controls="raw-panel">☷ 原始记录 <span id="raw-count">0</span></button>
+          <button id="visual-tab" class="active" type="button" role="tab" aria-selected="true" aria-controls="visual-panel"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg> 视觉回顾</button>
+          <button id="raw-tab" type="button" role="tab" aria-selected="false" aria-controls="raw-panel"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg> 原始记录 <span id="raw-count">0</span></button>
         </div>
         <button class="secondary-button" id="filter-button" type="button">筛选</button>
       </div>
@@ -99,11 +118,11 @@
         </section>
         <div class="loading-state" id="timeline-loading"><span></span><p>正在融合活动与视觉证据…</p></div>
         <div class="timeline" id="stage-list"></div>
-        <div class="empty-state" id="stage-empty" hidden><strong>没有符合条件的工作阶段</strong><p>调整筛选条件，或查看原始记录。</p><button id="empty-reset" type="button">重置筛选</button></div>
+        <div class="empty-state" id="stage-empty" hidden><strong>没有符合条件的工作阶段</strong><p>调整筛选条件，或查看原始记录。</p><button class="primary-button" id="empty-reset" type="button">重置筛选</button></div>
       </section>
 
       <section class="raw-panel card" id="raw-panel" role="tabpanel" aria-labelledby="raw-tab" hidden>
-        <div class="raw-heading"><div><span class="eyebrow">技术视图</span><h2>ActivityWatch 原始记录</h2><p>按需分页加载，不会一次渲染全天数据。</p></div><label class="raw-search"><span aria-hidden="true">⌕</span><input id="raw-search" type="search" placeholder="搜索应用或标题"></label></div>
+        <div class="raw-heading"><div><span class="eyebrow">技术视图</span><h2>ActivityWatch 原始记录</h2><p>按需分页加载，不会一次渲染全天数据。</p></div><label class="raw-search"><span aria-hidden="true"><svg class="icon"><use href="#i-search"/></svg></span><input id="raw-search" type="search" placeholder="搜索应用或标题"></label></div>
         <div class="raw-notice">这些记录用于核验工作阶段，视觉原图从未在此保存。</div>
         <div class="raw-table" id="raw-table" role="table" aria-label="原始活动记录"></div>
         <button class="secondary-button load-more" id="load-more" type="button" hidden>加载更多</button>
@@ -112,14 +131,14 @@
 
     <aside class="insight-rail" id="insight-rail" aria-label="每日洞察">
       <section class="insight-card ai-insight">
-        <div class="insight-heading"><span class="mini-mark">✦</span><div><strong>AI 洞察</strong><small>基于今日工作阶段</small></div></div>
+        <div class="insight-heading"><span class="mini-mark"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg></span><div><strong>AI 洞察</strong><small>基于今日工作阶段</small></div></div>
         <h2 id="insight-title">等待真实数据</h2><p id="insight-body">加载后将展示当天已有的本地洞察。</p>
         <ul id="insight-list"></ul>
-        <button class="text-link" id="generate-summary" type="button">生成完整日报摘要 →</button>
+        <button class="text-link" id="generate-summary" type="button">生成完整日报摘要 <svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg></button>
       </section>
       <section class="insight-card focus-card">
         <div class="card-title"><strong>专注质量</strong><small>当天</small></div>
-        <div class="focus-content"><div class="focus-ring" id="focus-ring"><strong id="focus-score">0</strong><span>良好</span></div><div><strong id="focus-copy">等待统计</strong><p id="focus-detail">深度工作占比</p></div></div>
+        <div class="focus-content"><div class="focus-ring" id="focus-ring"><strong id="focus-score">0</strong><span>—</span></div><div><strong id="focus-copy">等待统计</strong><p id="focus-detail">深度工作占比</p></div></div>
         <div class="hour-bars" id="hour-bars"></div>
       </section>
       <section class="insight-card action-card">
@@ -131,30 +150,30 @@
         <div class="card-title"><strong>活动分布</strong><small id="distribution-total">0h</small></div>
         <div class="stacked-bar" id="distribution-bar"></div><ul id="distribution-list"></ul>
       </section>
-      <a class="report-link" id="open-report" href="reports/{{ target_date }}.html">打开文件日报 →</a>
+      <a class="report-link" id="open-report" href="reports/{{ target_date }}.html"><span>打开文件日报</span><svg class="icon" aria-hidden="true"><use href="#i-arrow-right"/></svg></a>
     </aside>
   </div>
 
   <nav class="mobile-bottom-nav" aria-label="移动端导航">
-    <button class="active" type="button" data-mobile-target="main-content">✦<span>回顾</span></button>
-    <button type="button" data-mobile-target="insight-rail">☷<span>洞察</span></button>
-    <button type="button" id="mobile-more">•••<span>更多</span></button>
+    <button class="active" type="button" data-mobile-target="main-content"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg><span>回顾</span></button>
+    <button type="button" data-mobile-target="insight-rail"><svg class="icon" aria-hidden="true"><use href="#i-list"/></svg><span>洞察</span></button>
+    <button type="button" id="mobile-more"><svg class="icon" aria-hidden="true"><use href="#i-ellipsis"/></svg><span>更多</span></button>
   </nav>
 
   <div class="overlay" id="overlay" hidden></div>
   <aside class="detail-drawer" id="detail-drawer" aria-hidden="true" aria-labelledby="drawer-title">
-    <header><div><span class="eyebrow">事件证据</span><h2 id="drawer-title">工作阶段详情</h2></div><button class="icon-button" id="close-drawer" type="button" aria-label="关闭详情">×</button></header>
+    <header><div><span class="eyebrow">事件证据</span><h2 id="drawer-title">工作阶段详情</h2></div><button class="icon-button" id="close-drawer" type="button" aria-label="关闭详情"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
     <div class="drawer-body">
       <section class="drawer-summary"><span class="stage-badge" id="drawer-category">—</span><h3 id="drawer-event-title">—</h3><p id="drawer-description">—</p><small id="drawer-time">—</small></section>
       <section><div class="section-title"><h3>判断依据</h3><span>融合推断</span></div><div class="evidence-grid" id="evidence-grid"></div></section>
       <section><div class="section-title"><h3>底层窗口记录</h3></div><div class="evidence-list" id="window-evidence"></div></section>
-      <section class="privacy-inline"><span aria-hidden="true">♢</span><p><strong>隐私说明</strong><span>原始截图已在分析后释放；模型原始 JSON 仅保存在本机数据库中。</span></p></section>
+      <section class="privacy-inline"><span aria-hidden="true"><svg class="icon"><use href="#i-shield"/></svg></span><p><strong>隐私说明</strong><span>原始截图已在分析后释放；模型原始 JSON 仅保存在本机数据库中。</span></p></section>
     </div>
     <footer><button class="secondary-button" id="drawer-correct" type="button">纠正分类</button><button class="primary-button" id="mark-key" type="button">标记为关键事件</button></footer>
   </aside>
 
   <div class="modal" id="correction-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="correction-title">
-    <header><div><span class="eyebrow">分类纠正</span><h2 id="correction-title">确认这个工作阶段</h2></div><button class="icon-button" data-close-modal type="button" aria-label="关闭">×</button></header>
+    <header><div><span class="eyebrow">分类纠正</span><h2 id="correction-title">确认这个工作阶段</h2></div><button class="icon-button" data-close-modal type="button" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
     <div class="modal-body">
       <div class="current-classification"><span>当前分类</span><strong id="current-category">—</strong></div>
       <fieldset><legend>更正为</legend><div class="category-options" id="correction-types">
@@ -168,11 +187,11 @@
   </div>
 
   <div class="modal feed-modal" id="feed-modal" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="feed-title">
-    <header><div><span class="eyebrow">行动中心</span><h2 id="feed-title">待处理</h2></div><button class="icon-button" data-close-feed type="button" aria-label="关闭">×</button></header>
+    <header><div><span class="eyebrow">行动中心</span><h2 id="feed-title">待处理</h2></div><button class="icon-button" data-close-feed type="button" aria-label="关闭"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button></header>
     <div class="feed-list" id="feed-list"></div>
     <footer><button class="secondary-button" data-close-feed type="button">关闭</button></footer>
   </div>
 
-  <div class="toast" id="toast" role="status" aria-live="polite"><span aria-hidden="true">✓</span><span id="toast-message">操作已保存</span><button id="toast-action" type="button" hidden>撤销</button></div>
+  <div class="toast" id="toast" role="status" aria-live="polite"><span aria-hidden="true"><svg class="icon"><use href="#i-check"/></svg></span><span id="toast-message">操作已保存</span><button id="toast-action" type="button" hidden>撤销</button></div>
 </body>
 </html>

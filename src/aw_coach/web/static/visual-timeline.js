@@ -33,6 +33,16 @@ function node(tag, className, text) {
   return value;
 }
 
+function icon(name) {
+  const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  svg.setAttribute("class", "icon");
+  svg.setAttribute("aria-hidden", "true");
+  const use = document.createElementNS("http://www.w3.org/2000/svg", "use");
+  use.setAttribute("href", `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
 async function api(path, options = {}) {
   const init = {headers: {Accept: "application/json"}, ...options};
   if (Object.prototype.hasOwnProperty.call(options, "body")) {
@@ -152,11 +162,12 @@ function renderVisionHealth(metrics, visual_attempts) {
   const list = $("#vision-attempts");
   list.replaceChildren();
   visual_attempts.slice(-16).forEach(item => {
-    const button = node("button", `vision-attempt status-${item.status || "unknown"}`, item.time || "--:--");
+    const button = node("button", `vision-attempt status-${item.status || "unknown"}`);
     button.type = "button";
     button.dataset.attemptId = item.id;
     const latency = item.latency_ms ? ` · ${(Number(item.latency_ms) / 1000).toFixed(1)}s` : "";
     button.title = `${item.time || ""} · ${visualStatusLabel(item.status, item.error_code)}${latency}`;
+    button.setAttribute("aria-label", button.title);
     button.addEventListener("click", () => openVisualAttempt(item.id));
     list.append(button);
   });
@@ -218,6 +229,13 @@ function renderTimeMap(items) {
     block.title = `${item.start}–${item.end} · ${labels[item.activity_type] || "其他"}`;
     track.append(block);
   });
+  const now = new Date();
+  const today = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  if (state.date === today) {
+    const marker = node("i", "time-now");
+    marker.style.left = `${(now.getHours() * 60 + now.getMinutes()) / 1440 * 100}%`;
+    track.append(marker);
+  }
 }
 
 function timeMinutes(value) {
@@ -304,9 +322,9 @@ function buildStage(stage) {
   const top = node("div", "stage-top");
   const badges = node("div", "stage-labels");
   badges.append(node("span", "stage-badge", labels[stage.activity_type] || stage.category || "其他"));
-  if (stage.confidence >= .8 && !stage.needs_review) badges.append(node("span", "confidence-badge", "高置信度"));
-  if (stage.needs_review) badges.append(node("span", "stage-badge review-badge", "待确认"));
-  if (stage.is_key) badges.append(node("span", "confidence-badge", "关键事件"));
+  if (stage.confidence >= .8 && !stage.needs_review) { const badge = node("span", "confidence-badge", "高置信度"); badge.prepend(icon("check")); badges.append(badge); }
+  if (stage.needs_review) { const badge = node("span", "review-badge", "待确认"); badge.prepend(icon("alert")); badges.append(badge); }
+  if (stage.is_key) { const badge = node("span", "key-badge", "关键事件"); badge.prepend(icon("star")); badges.append(badge); }
   top.append(badges, node("time", "", `${stage.start}–${stage.end} · ${stageDurationLabel(stage)}`));
   card.append(
     top,
@@ -336,7 +354,8 @@ function buildStage(stage) {
 function buildVisualAnalysis(observations) {
   const section = node("section", "visual-analysis");
   const heading = node("div", "visual-analysis-heading");
-  heading.append(node("strong", "", "✦ Kimi 视觉分析"), node("span", "", `${observations.length} 次识别`));
+  const headingTitle = node("strong"); headingTitle.append(icon("sparkle"), "Kimi 视觉分析");
+  heading.append(headingTitle, node("span", "", `${observations.length} 次识别`));
   section.append(heading);
   observations.forEach((item, index) => {
     const row = node("div", "visual-observation");
@@ -353,7 +372,7 @@ function buildVisualAnalysis(observations) {
 
 function renderInsights(day) {
   const insights = day.insights || [];
-  $("#insight-title").textContent = insights[0]?.title || day.headline;
+  $("#insight-title").textContent = insights[0]?.title || "今日洞察待生成";
   $("#insight-body").textContent = insights[0]?.body || "当前洞察来自本地活动分析，完整摘要可按需生成。";
   const list = $("#insight-list"); list.replaceChildren();
   insights.slice(0, 3).forEach(item => list.append(node("li", "", item.suggestion || item.title)));
@@ -361,12 +380,19 @@ function renderInsights(day) {
   const score = Math.max(0, Math.min(100, Number(day.overview.focus_score) || 0));
   $("#focus-score").textContent = String(score);
   $("#focus-ring").style.background = `conic-gradient(var(--brand) ${score}%, #e7eeeb ${score}%)`;
-  $("#focus-copy").textContent = score >= 80 ? "专注表现稳定" : score >= 60 ? "专注表现良好" : "仍有优化空间";
+  $("#focus-ring span").textContent = score >= 80 ? "优秀" : score >= 60 ? "良好" : score >= 40 ? "一般" : "待提升";
+  $("#focus-copy").textContent = score >= 80 ? "专注表现稳定" : score >= 60 ? "专注表现良好" : score >= 40 ? "专注有待加深" : "仍有优化空间";
   const effective = Number(day.overview.effective_seconds) || 0;
   const deep = Number(day.overview.deep_work_seconds) || 0;
   $("#focus-detail").textContent = `深度工作占有效时间 ${effective ? Math.round(deep / effective * 100) : 0}%`;
   const bars = $("#hour-bars"); bars.replaceChildren();
-  (day.hourly_scores || []).forEach(item => { const bar = node("span", "hour-bar"); bar.style.setProperty("--score", String(item.score)); bar.title = `${item.hour}:00 · ${item.score}`; bars.append(bar); });
+  const scoresByHour = new Map((day.hourly_scores || []).map(item => [Number(item.hour), Number(item.score) || 0]));
+  for (let hour = 0; hour < 24; hour += 1) {
+    const value = scoresByHour.get(hour);
+    const bar = node("span", value === undefined ? "hour-bar empty" : "hour-bar");
+    if (value === undefined) { bar.title = `${hour}:00 · 无数据`; } else { bar.style.setProperty("--score", String(value)); bar.title = `${hour}:00 · ${value}`; }
+    bars.append(bar);
+  }
   const inbox = day.action_center?.inbox?.open || 0;
   const messages = day.action_center?.messages?.unread || 0;
   $("#inbox-count").textContent = String(inbox); $("#message-count").textContent = String(messages); $("#action-count").textContent = String(inbox + messages);
@@ -398,6 +424,7 @@ async function openStage(stageId, thenCorrect = false) {
 function renderDrawer(payload) {
   const stage = payload.stage;
   $("#drawer-category").textContent = labels[stage.activity_type] || stage.category || "其他";
+  $("#drawer-category").className = `stage-badge ${typeClass(stage.activity_type)}`;
   $("#drawer-event-title").textContent = stage.task_label || "工作阶段";
   $("#drawer-description").textContent = stage.summary || "暂无摘要";
   $("#drawer-time").textContent = `${stage.start}–${stage.end} · ${stageDurationLabel(stage)}`;
@@ -526,7 +553,7 @@ async function loadRaw(reset = false) {
 function buildRawRow(item) {
   const row = node("div", "raw-row"); row.setAttribute("role", "row");
   const copy = node("span"); copy.append(node("strong", "", item.app), node("small", "", item.title || "无标题"));
-  row.append(node("time", "", item.start), copy, node("span", "", item.activity_label), node("span", "", formatDuration(item.duration_sec)));
+  row.append(node("time", "", item.start), copy, node("span", `raw-activity ${typeClass(item.activity_type)}`, item.activity_label), node("span", "", formatDuration(item.duration_sec)));
   if (item.stage_id) {
     const jump = node("button", "raw-jump", "定位阶段");
     jump.type = "button";
