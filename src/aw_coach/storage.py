@@ -19,7 +19,7 @@ from aw_coach.private_permissions import (
 from aw_coach.task_models import TaskSession, WorkContent, stable_session_uid, task_local_date
 from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
 
-SCHEMA_VERSION = 18
+SCHEMA_VERSION = 19
 
 INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
 MESSAGE_STATUSES = frozenset({"unread", "read"})
@@ -376,6 +376,29 @@ class Storage:
             except Exception:
                 self._conn.rollback()
                 raise
+
+        if version < 19:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 19:
+                    self._add_column_if_missing(
+                        "work_content_items",
+                        "source_fingerprint",
+                        "TEXT NOT NULL DEFAULT ''",
+                    )
+                    self._conn.execute("PRAGMA user_version = 19")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         self._conn.commit()
 
     def _migrate_work_content(self) -> None:
@@ -398,6 +421,7 @@ class Storage:
                 source_version INTEGER NOT NULL DEFAULT 1,
                 source_event_count INTEGER NOT NULL DEFAULT 0,
                 source_event_max_id INTEGER NOT NULL DEFAULT 0,
+                source_fingerprint TEXT NOT NULL DEFAULT '',
                 created_at TEXT NOT NULL DEFAULT (datetime('now')),
                 UNIQUE(date, task_id, started_at)
             );
@@ -412,6 +436,9 @@ class Storage:
         )
         self._add_column_if_missing(
             "work_content_items", "source_event_max_id", "INTEGER NOT NULL DEFAULT 0"
+        )
+        self._add_column_if_missing(
+            "work_content_items", "source_fingerprint", "TEXT NOT NULL DEFAULT ''"
         )
 
     def _backup_before_migration(self, version: int) -> None:
@@ -2340,6 +2367,7 @@ class Storage:
         *,
         source_event_count: int,
         source_event_max_id: int,
+        source_fingerprint: str = "",
     ) -> None:
         try:
             self._conn.execute("BEGIN")
@@ -2348,8 +2376,9 @@ class Storage:
                 "INSERT INTO work_content_items "
                 "(date, task_id, title, project, started_at, ended_at, duration_sec, "
                 "intent, summary, outcome, next_step, confidence, evidence_json, "
-                "source_version, source_event_count, source_event_max_id) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "source_version, source_event_count, source_event_max_id, "
+                "source_fingerprint) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 [
                     (
                         item.date,
@@ -2368,6 +2397,7 @@ class Storage:
                         item.source_version,
                         max(0, int(source_event_count)),
                         max(0, int(source_event_max_id)),
+                        str(source_fingerprint or ""),
                     )
                     for item in items
                 ],
@@ -2392,15 +2422,21 @@ class Storage:
             output.append(item)
         return output
 
-    def get_work_content_source_state(self, day: str) -> Optional[Dict[str, int]]:
+    def get_work_content_source_state(self, day: str) -> Optional[Dict[str, Any]]:
         row = self._conn.execute(
-            "SELECT source_version, source_event_count, source_event_max_id "
+            "SELECT source_version, source_event_count, source_event_max_id, "
+            "source_fingerprint "
             "FROM work_content_items WHERE date = ? ORDER BY id ASC LIMIT 1",
             (day,),
         ).fetchone()
         if row is None:
             return None
-        return {key: int(row[key] or 0) for key in row.keys()}
+        return {
+            "source_version": int(row["source_version"] or 0),
+            "source_event_count": int(row["source_event_count"] or 0),
+            "source_event_max_id": int(row["source_event_max_id"] or 0),
+            "source_fingerprint": str(row["source_fingerprint"] or ""),
+        }
 
     def delete_work_content_items_for_day(self, day: str) -> None:
         self._conn.execute("DELETE FROM work_content_items WHERE date = ?", (day,))

@@ -160,7 +160,8 @@ def test_interactive_server_rotates_discovery_file(tmp_path):
                 request.build_opener(
                     request.HTTPCookieProcessor(CookieJar())
                 ).open(first_url, timeout=5)
-            assert denied.value.code == 401
+            with closing(denied.value) as response:
+                assert response.code == 401
 
             # The rotated URL works for a new browser session.
             new_opener = request.build_opener(request.HTTPCookieProcessor(CookieJar()))
@@ -191,6 +192,8 @@ def test_dashboard_templates_are_package_data():
     assert "vision-health-summary" in script
     assert "visual_attempts" in script
     assert "vision-health" in script
+    assert "payload.content_version" in script
+    assert "payload.generated_at !== state.day.generated_at" not in script
     stylesheet = static_dir.joinpath("visual-timeline.css").read_text(encoding="utf-8")
     assert ".visual-analysis" in stylesheet
     assert ".raw-response pre" in stylesheet

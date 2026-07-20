@@ -271,7 +271,7 @@ class TestStorageInit:
 
         migrated = Storage(db_path)
 
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 18
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 19
         backups = list(tmp_path.glob("legacy-v11.db.bak-v11-*"))
         assert len(backups) == 1
         if os.name != "nt":  # Windows chmod does not apply Unix permission bits
@@ -304,7 +304,7 @@ class TestStorageInit:
     def test_rejects_unknown_newer_schema_without_backup(self, tmp_path):
         db_path = tmp_path / "future.db"
         with closing(sqlite3.connect(db_path)) as conn:
-            conn.execute("PRAGMA user_version = 19")
+            conn.execute("PRAGMA user_version = 20")
 
         with pytest.raises(RuntimeError, match="newer than supported"):
             Storage(db_path)
@@ -320,7 +320,7 @@ class TestStorageInit:
 
         storage = Storage(db_path)
 
-        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 18
+        assert storage._conn.execute("PRAGMA user_version").fetchone()[0] == 19
         backups = list(tmp_path.glob("version-zero.db.bak-v0-*"))
         assert len(backups) == 1
         with closing(sqlite3.connect(backups[0])) as backup:
@@ -596,7 +596,7 @@ def test_v14_adds_message_feed_and_inbox_semantic_columns(tmp_path):
 
     migrated = Storage(db_path)
 
-    assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 18
+    assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 19
     assert migrated._table_exists("message_feed")
     item = migrated.get_inbox_item(item_id)
     assert item["occurrence_count"] == 1
@@ -619,7 +619,7 @@ def test_v16_adds_visual_request_diagnostics(tmp_path):
     storage.close()
 
     with Storage(db_path) as migrated:
-        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 18
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 19
         columns = migrated._table_columns("screenshot_events")
 
     assert {
@@ -629,6 +629,24 @@ def test_v16_adds_visual_request_diagnostics(tmp_path):
         "vision_request_id",
     } <= columns
     assert len(list(tmp_path.glob("legacy-v15.db.bak-v15-*"))) == 1
+
+
+def test_v19_adds_work_content_source_fingerprint(tmp_path):
+    db_path = tmp_path / "legacy-v18.db"
+    storage = Storage(db_path)
+    storage._conn.execute(
+        "ALTER TABLE work_content_items DROP COLUMN source_fingerprint"
+    )
+    storage._conn.execute("PRAGMA user_version = 18")
+    storage._conn.commit()
+    storage.close()
+
+    with Storage(db_path) as migrated:
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == 19
+        columns = migrated._table_columns("work_content_items")
+
+    assert "source_fingerprint" in columns
+    assert len(list(tmp_path.glob("legacy-v18.db.bak-v18-*"))) == 1
 
 
 class TestDeliveryLog:

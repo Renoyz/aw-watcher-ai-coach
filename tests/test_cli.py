@@ -9,11 +9,16 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
 import yaml
 from click.testing import CliRunner
 
 from aw_coach.analyzer import AnalysisResult
-from aw_coach.cli import _dedupe_hourly_analysis_events, main
+from aw_coach.cli import (
+    _dedupe_hourly_analysis_events,
+    _try_read_from_bucket,
+    main,
+)
 from aw_coach.collector import ActivitySlice, DataCollector
 from aw_coach.config import (
     AIConfig,
@@ -193,6 +198,45 @@ def test_dedupe_hourly_analysis_events_prefers_newer_schema():
     assert result == [new_schema]
 
 
+def test_bucket_daily_task_coverage_is_weighted_by_effective_hours():
+    timestamp = datetime(2026, 6, 23, 9, 0)
+
+    def hourly_event(hour: int, effective_hours: float, task_coverage: float):
+        return SimpleNamespace(
+            timestamp=timestamp + timedelta(hours=hour),
+            duration=timedelta(hours=1),
+            data={
+                "type": "hourly_analysis",
+                "period_start": f"2026-06-23T{9 + hour:02d}:00:00",
+                "analysis_version": 2,
+                "effective_hours": effective_hours,
+                "deep_work_hours": 0.0,
+                "switch_count": 0,
+                "task_switch_count": 0,
+                "focus_score": 70,
+                "productivity_score": 70,
+                "activity_breakdown": {"programming": effective_hours},
+                "task_breakdown": {},
+                "task_deep_work_breakdown": {},
+                "task_coverage": task_coverage,
+                "focus_confidence": "high",
+                "focus_switch_source": "task",
+            },
+        )
+
+    events = [hourly_event(0, 1.0, 1.0), hourly_event(1, 1 / 60, 0.0)]
+    collector = SimpleNamespace(
+        hostname="test-host",
+        client=SimpleNamespace(get_events=lambda *_args, **_kwargs: events),
+    )
+
+    with patch("aw_coach.collector.DataCollector", return_value=collector):
+        result = _try_read_from_bucket(date(2026, 6, 23), SimpleNamespace())
+
+    assert result is not None
+    assert result.task_coverage == pytest.approx(60 / 61)
+
+
 def test_rule_test_command():
     runner = CliRunner()
     result = runner.invoke(main, ["rule-test", "--app", "Code", "--title", "main.py"])
@@ -282,6 +326,58 @@ def test_report_prefers_live_task_breakdown_over_stale_storage(tmp_path):
     assert result.exit_code == 0
     assert "fresh-task" in result.output
     assert "stale-task" not in result.output
+
+
+@pytest.mark.parametrize(
+    ("arguments", "expects_ai_config"),
+    [
+        (["report", "2026-06-23"], False),
+        (["report", "--full", "2026-06-23"], True),
+    ],
+)
+def test_report_work_content_respects_full_ai_boundary(
+    tmp_path,
+    arguments,
+    expects_ai_config,
+):
+    cfg = SimpleNamespace(
+        db_path=tmp_path / "coach.db",
+        reports_dir=tmp_path / "reports",
+        ai=AIConfig(
+            backend="openai",
+            openai=OpenAIConfig(api_key="test-key"),
+        ),
+    )
+    analysis = AnalysisResult(
+        total_hours=1.0,
+        effective_hours=1.0,
+        deep_work_hours=0.0,
+        focus_score=50,
+        switch_count=1,
+        activity_breakdown={"programming": 1.0},
+        hourly_scores=[],
+    )
+    seen_configs = []
+
+    def capture_work_content(_storage, _target, *, config=None, **_kwargs):
+        seen_configs.append(config)
+        return []
+
+    with patch("aw_coach.cli.load_config", return_value=cfg), patch(
+        "aw_coach.cli._get_analysis", return_value=analysis
+    ), patch(
+        "aw_coach.cli._get_or_generate_daily_insights", return_value=[]
+    ), patch(
+        "aw_coach.work_content_pipeline.get_or_generate_work_content",
+        side_effect=capture_work_content,
+    ), patch(
+        "aw_coach.report.ReportGenerator.generate_daily",
+        return_value="# report",
+    ):
+        result = CliRunner().invoke(main, arguments)
+
+    assert result.exit_code == 0, result.output
+    assert seen_configs == ([cfg] if expects_ai_config else [None])
 
 
 def test_report_atomically_overwrites_existing_daily_file(tmp_path):

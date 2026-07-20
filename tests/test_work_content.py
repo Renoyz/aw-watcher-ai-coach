@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from types import SimpleNamespace
+from unittest.mock import patch
 
 from aw_coach.storage import Storage
 from aw_coach.task_models import TaskSession, WorkContent
@@ -137,7 +139,11 @@ def test_storage_persists_work_content_and_source_state(tmp_path) -> None:
 
     with Storage(tmp_path / "coach.db") as storage:
         storage.replace_work_content_items_for_day(
-            "2026-07-05", [item], source_event_count=2, source_event_max_id=7
+            "2026-07-05",
+            [item],
+            source_event_count=2,
+            source_event_max_id=7,
+            source_fingerprint="fingerprint-1",
         )
         rows = storage.get_work_content_items_for_day("2026-07-05")
         assert rows[0]["summary"] == "Implemented report output"
@@ -146,6 +152,7 @@ def test_storage_persists_work_content_and_source_state(tmp_path) -> None:
             "source_version": 1,
             "source_event_count": 2,
             "source_event_max_id": 7,
+            "source_fingerprint": "fingerprint-1",
         }
         storage.delete_work_content_items_for_day("2026-07-05")
         assert storage.get_work_content_items_for_day("2026-07-05") == []
@@ -184,6 +191,95 @@ def test_pipeline_invalidates_cache_when_screenshot_source_changes() -> None:
 
     assert rows[0]["summary"] == "main.py"
     assert storage.replaced
+
+
+def test_pipeline_invalidates_cache_when_task_sessions_change(tmp_path) -> None:
+    from aw_coach.work_content_pipeline import get_or_generate_work_content
+
+    with Storage(tmp_path / "coach.db") as storage:
+        storage.save_screenshot_event(
+            timestamp="2026-07-05T09:05:00+08:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.8,
+            trigger_reason="interval",
+            diff_ratio=0.2,
+            content_type="editing",
+            brightness=0.5,
+            ocr_text="pytest",
+            state_snapshot_id=None,
+        )
+        initial = get_or_generate_work_content(storage, date(2026, 7, 5))
+        storage.replace_task_sessions_for_day(
+            "2026-07-05",
+            [
+                TaskSession(
+                    task_id="repo:aw-coach",
+                    label="New task session",
+                    project="aw-coach",
+                    intent="implement",
+                    started_at=datetime.fromisoformat(
+                        "2026-07-05T09:00:00+08:00"
+                    ),
+                    ended_at=datetime.fromisoformat(
+                        "2026-07-05T10:00:00+08:00"
+                    ),
+                    accumulated_sec=3600,
+                    confidence=0.9,
+                )
+            ],
+        )
+        refreshed = get_or_generate_work_content(storage, date(2026, 7, 5))
+
+    assert initial[0]["title"] == "main.py"
+    assert refreshed[0]["title"] == "New task session"
+
+
+def test_pipeline_invalidates_cache_when_enrichment_profile_changes(tmp_path) -> None:
+    from aw_coach.work_content_pipeline import get_or_generate_work_content
+
+    config = SimpleNamespace(
+        ai=SimpleNamespace(
+            backend="openai",
+            openai=SimpleNamespace(
+                api_key="test-key",
+                base_url="https://example.invalid/v1",
+                model="test-model",
+            ),
+        )
+    )
+    with Storage(tmp_path / "coach.db") as storage:
+        storage.save_screenshot_event(
+            timestamp="2026-07-05T09:05:00+08:00",
+            app="Code",
+            title="main.py",
+            activity_type="programming",
+            confidence=0.8,
+            trigger_reason="interval",
+            diff_ratio=0.2,
+            content_type="editing",
+            brightness=0.5,
+            ocr_text="pytest",
+            state_snapshot_id=None,
+        )
+        get_or_generate_work_content(storage, date(2026, 7, 5))
+        with patch(
+            "aw_coach.work_content_pipeline._backend_and_cost",
+            return_value=(None, None, True),
+        ) as backend_factory:
+            get_or_generate_work_content(
+                storage,
+                date(2026, 7, 5),
+                config=config,
+            )
+            get_or_generate_work_content(
+                storage,
+                date(2026, 7, 5),
+                config=config,
+            )
+
+    assert backend_factory.call_count == 1
 
 
 def test_llm_summary_tracks_cost_and_preserves_stable_fields() -> None:

@@ -284,7 +284,7 @@ async function checkForUpdates() {
   state.refreshing = true;
   try {
     const payload = await api(`/api/v2/day?date=${encodeURIComponent(state.date)}`);
-    if (payload.generated_at && payload.generated_at !== state.day.generated_at) {
+    if (payload.content_version && payload.content_version !== state.day.content_version) {
       state.day = payload;
       renderDay(payload);
       showToast("数据已更新");

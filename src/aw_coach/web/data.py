@@ -75,9 +75,8 @@ class DashboardDataService:
             loaded["screenshot_events"],
             day,
         )
-        return {
+        payload = {
             "date": day,
-            "generated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
             "headline": self._headline(primary_type, len(stages), review_count),
             "overview": {
                 "effective_seconds": effective_seconds,
@@ -121,6 +120,18 @@ class DashboardDataService:
             "insights": loaded["insights"],
             "action_center": loaded["action_center"],
         }
+        encoded = json.dumps(
+            payload,
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+            default=str,
+        ).encode("utf-8")
+        payload["content_version"] = hashlib.sha256(encoded).hexdigest()
+        payload["generated_at"] = datetime.now().astimezone().isoformat(
+            timespec="seconds"
+        )
+        return payload
 
     def get_stage(self, stage_id: str, day_value: str) -> Dict[str, Any]:
         loaded = self._load(self._validate_day(day_value))

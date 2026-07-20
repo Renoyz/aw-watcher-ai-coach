@@ -111,6 +111,7 @@ def test_dashboard_data_exposes_overview_stage_evidence_and_pagination(tmp_path)
 
     assert day["counts"]["stages"] == 2
     assert day["counts"]["raw_events"] == 2
+    assert len(day["content_version"]) == 64
     assert day["status"]["state"] == "ready"
     assert day["status"]["raw_images_persisted"] is False
     assert day["status"]["visual"] == {
@@ -183,6 +184,34 @@ def test_dashboard_data_raw_rows_link_to_stages(tmp_path):
     assert rows[0]["stage_id"] in stage_ids
     assert rows[1]["app"] == "Chrome"
     assert rows[1]["stage_id"] in stage_ids
+
+
+def test_dashboard_content_version_changes_only_with_content(tmp_path):
+    service = _service(tmp_path)
+
+    first = service.get_day("2026-07-15")
+    same_content = service.get_day("2026-07-15")
+    assert first["content_version"] == same_content["content_version"]
+
+    with Storage(service.config.db_path) as storage:
+        storage.save_screenshot_event(
+            timestamp="2026-07-15T09:18:00+08:00",
+            app="Code",
+            title="changed.py",
+            activity_type="programming",
+            confidence=0.8,
+            trigger_reason="interval",
+            diff_ratio=0.2,
+            content_type="editing",
+            brightness=0.5,
+            ocr_text=None,
+            vision_json=None,
+            vision_status="failed",
+            state_snapshot_id=None,
+        )
+
+    changed = service.get_day("2026-07-15")
+    assert changed["content_version"] != first["content_version"]
 
 
 def test_dashboard_data_key_correction_and_undo_round_trip(tmp_path):

@@ -423,6 +423,16 @@ def _try_read_from_bucket(target_date: date_type, config: Config):
             (_utc_to_local(e.timestamp).hour, e.data.get("focus_score", 0))
             for e in hourly_events
         ]
+        task_coverage = (
+            sum(
+                float(e.data.get("task_coverage", 0.0) or 0.0)
+                * float(e.data.get("effective_hours", 0.0) or 0.0)
+                for e in hourly_events
+            )
+            / total_effective
+            if total_effective > 0
+            else 0.0
+        )
 
         return AnalysisResult(
             total_hours=total_hours,
@@ -438,10 +448,7 @@ def _try_read_from_bucket(target_date: date_type, config: Config):
             task_breakdown=dict(task_breakdown),
             task_deep_work_breakdown=dict(task_deep_breakdown),
             analysis_version=newest_analysis_version,
-            task_coverage=(
-                sum(float(e.data.get("task_coverage", 0.0) or 0.0) for e in hourly_events)
-                / len(hourly_events)
-            ),
+            task_coverage=task_coverage,
             focus_confidence=(
                 "low"
                 if any(e.data.get("focus_confidence", "low") == "low" for e in hourly_events)
@@ -1211,7 +1218,7 @@ def report(full: bool, dry_run: bool, date: str) -> None:
                 work_content_items = get_or_generate_work_content(
                     storage,
                     target,
-                    config=None if dry_run else config,
+                    config=config if use_ai else None,
                     analysis=analysis,
                 )
             except Exception:
