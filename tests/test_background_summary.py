@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import Future, ThreadPoolExecutor
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from threading import Lock
 from types import SimpleNamespace
 from typing import Optional
@@ -499,6 +499,75 @@ class TestBackgroundSummary:
         assert inserted[0][0] == "aw-coach-context_host"
         assert inserted[0][1].data["type"] == "context_snapshot"
         assert inserted[0][1].data["git_repo"] == "aw-coach"
+
+    def test_context_snapshot_is_forward_looking_with_source(self, monkeypatch):
+        scheduler = CoachScheduler.__new__(CoachScheduler)
+        scheduler.config = SimpleNamespace(
+            context_capture=ContextCaptureConfig(interval_seconds=60)
+        )
+        scheduler._context_bucket_created = False
+        scheduler._last_context_capture = None
+        inserted = []
+
+        class Client:
+            def create_bucket(self, bucket_id, event_type, queued=False):
+                pass
+
+            def insert_event(self, bucket_id, event):
+                inserted.append(event)
+
+        scheduler._collector = SimpleNamespace(hostname="host", client=Client())
+        snapshot = SimpleNamespace(
+            process_name="pytest",
+            process_cwd="/repo",
+            git_repo="aw-coach",
+            git_branch="feat/context",
+            terminal_command_summary="pytest tests",
+            terminal_action="testing",
+        )
+        monkeypatch.setattr(
+            "aw_coach.process_context.capture_process_context",
+            lambda **kwargs: snapshot,
+        )
+        now = datetime(2026, 6, 17, 10, 0)
+        latest = SimpleNamespace(
+            primary_app="gnome-terminal",
+            primary_title="pytest tests",
+            is_afk=False,
+        )
+
+        scheduler._capture_context_snapshot(now, latest)
+
+        event = inserted[0]
+        assert event.timestamp == now.astimezone(timezone.utc)
+        assert event.duration == timedelta(seconds=60)
+        assert event.data["schema_version"] == 2
+        assert event.data["source_app"] == "gnome-terminal"
+        assert event.data["source_title"] == "pytest tests"
+        assert event.data["captured_at"] == now.isoformat()
+
+    def test_context_snapshot_skipped_while_afk(self, monkeypatch):
+        scheduler = CoachScheduler.__new__(CoachScheduler)
+        scheduler.config = SimpleNamespace(
+            context_capture=ContextCaptureConfig(interval_seconds=60)
+        )
+        scheduler._context_bucket_created = False
+        scheduler._last_context_capture = None
+
+        def fail_capture(**kwargs):
+            raise AssertionError("capture should not run while AFK")
+
+        monkeypatch.setattr(
+            "aw_coach.process_context.capture_process_context", fail_capture
+        )
+        latest = SimpleNamespace(primary_app="gnome-terminal", is_afk=True)
+
+        result = scheduler._capture_context_snapshot(
+            datetime(2026, 6, 17, 10, 0), latest
+        )
+
+        assert result is None
+        assert scheduler._last_context_capture is None
 
     def test_task_tracker_state_persists_through_scheduler_state(self, tmp_path):
         scheduler = CoachScheduler.__new__(CoachScheduler)

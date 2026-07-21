@@ -264,6 +264,76 @@ class TestMergeEvents:
         assert slices[0].git_repo == "historical-repo"
         assert slices[0].git_branch == "historical-branch"
 
+    def test_context_not_attached_to_browser_or_im_slices(self):
+        t0 = datetime(2026, 5, 30, 9, 0)
+        windows = [
+            _make_window_event(t0, 60, "gnome-terminal", "pytest"),
+            _make_window_event(t0 + timedelta(seconds=60), 60, "firefox", "GitLab"),
+            _make_window_event(t0 + timedelta(seconds=120), 60, "Bytedance-feishu", "飞书"),
+        ]
+        afk = [_make_afk_event(t0, 180, "not-afk")]
+        context = [{
+            "timestamp": t0,
+            "duration": timedelta(seconds=180),
+            "data": {
+                "type": "context_snapshot",
+                "git_repo": "x_system",
+                "git_branch": "feature/2.7.1",
+            },
+        }]
+
+        slices = merge_events(windows, afk, context_events=context)
+
+        by_app = {s.primary_app: s for s in slices}
+        assert by_app["gnome-terminal"].git_repo == "x_system"
+        assert by_app["firefox"].git_repo is None
+        assert by_app["Bytedance-feishu"].git_repo is None
+
+    def test_context_not_attached_to_afk_slices(self):
+        t0 = datetime(2026, 5, 30, 9, 0)
+        windows = [_make_window_event(t0, 120, "gnome-terminal", "vim")]
+        afk = [
+            _make_afk_event(t0, 60, "not-afk"),
+            _make_afk_event(t0 + timedelta(seconds=60), 60, "afk"),
+        ]
+        context = [{
+            "timestamp": t0,
+            "duration": timedelta(seconds=120),
+            "data": {"type": "context_snapshot", "git_repo": "x_system"},
+        }]
+
+        slices = merge_events(windows, afk, context_events=context)
+
+        active = [s for s in slices if not s.is_afk]
+        idle = [s for s in slices if s.is_afk]
+        assert active and active[0].git_repo == "x_system"
+        assert idle and idle[0].git_repo is None
+
+    def test_context_v2_requires_source_app_match(self):
+        t0 = datetime(2026, 5, 30, 9, 0)
+        windows = [
+            _make_window_event(t0, 60, "gnome-terminal", "make"),
+            _make_window_event(t0 + timedelta(seconds=60), 60, "kitty", "ssh drobot"),
+        ]
+        afk = [_make_afk_event(t0, 120, "not-afk")]
+        context = [{
+            "timestamp": t0,
+            "duration": timedelta(seconds=120),
+            "data": {
+                "schema_version": 2,
+                "type": "context_snapshot",
+                "source_app": "gnome-terminal",
+                "source_title": "make",
+                "git_repo": "x_system",
+            },
+        }]
+
+        slices = merge_events(windows, afk, context_events=context)
+
+        by_app = {s.primary_app: s for s in slices}
+        assert by_app["gnome-terminal"].git_repo == "x_system"
+        assert by_app["kitty"].git_repo is None
+
     def test_missing_context_bucket_does_not_fetch_events(self):
         class FakeClient:
             def __init__(self):

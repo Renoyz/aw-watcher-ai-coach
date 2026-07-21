@@ -150,6 +150,8 @@ class ProcessContextSnapshot:
     git_branch: Optional[str] = None
     terminal_command_summary: Optional[str] = None
     terminal_action: Optional[str] = None
+    source_app: Optional[str] = None
+    source_title: Optional[str] = None
 
 
 def _parse_ps_output(stdout: str) -> List[Tuple[int, int, str, str]]:
@@ -341,6 +343,7 @@ def summarize_command(
 def capture_process_context(
     *,
     active_app: Optional[str] = None,
+    active_title: Optional[str] = None,
     command_args_mode: str = "summary",
     capture_cwd: bool = True,
     capture_git: bool = True,
@@ -378,6 +381,8 @@ def capture_process_context(
         git_branch=git_branch,
         terminal_command_summary=summarize_command(comm, args, command_args_mode),
         terminal_action=infer_action_from_command(comm, args),
+        source_app=active_app,
+        source_title=active_title,
     )
 
 

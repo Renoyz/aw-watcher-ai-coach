@@ -2004,6 +2004,8 @@ class CoachScheduler:
         cfg = getattr(self.config, "context_capture", None)
         if cfg is None or not cfg.enabled:
             return None
+        if getattr(latest, "is_afk", False):
+            return None
 
         interval = max(10, int(cfg.interval_seconds))
         if (
@@ -2018,6 +2020,7 @@ class CoachScheduler:
 
             snapshot = capture_process_context(
                 active_app=latest.primary_app,
+                active_title=getattr(latest, "primary_title", None),
                 command_args_mode=cfg.command_args_mode,
                 capture_cwd=cfg.capture_cwd,
                 capture_git=cfg.capture_git,
@@ -2043,12 +2046,19 @@ class CoachScheduler:
             from aw_core.models import Event
 
             self._ensure_context_bucket()
+            # Forward-looking interval: the snapshot describes the moment of
+            # capture, so it may only enrich slices at/after ``now``.  The old
+            # backdated [now-interval, now] form retroactively polluted windows
+            # that were active before the terminal gained focus.
             event = Event(
-                timestamp=_local_to_utc(now - timedelta(seconds=interval)),
+                timestamp=_local_to_utc(now),
                 duration=timedelta(seconds=interval),
                 data={
-                    "schema_version": 1,
+                    "schema_version": 2,
                     "type": "context_snapshot",
+                    "captured_at": now.isoformat(),
+                    "source_app": latest.primary_app,
+                    "source_title": getattr(latest, "primary_title", "") or "",
                     "process_name": snapshot.process_name,
                     "process_cwd": snapshot.process_cwd,
                     "git_repo": snapshot.git_repo,

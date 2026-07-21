@@ -122,7 +122,7 @@ def merge_events(
             primary_title=str(win_data.get("title") or ""),
             web_url=str(url) if url else None,
         )
-        if context is not None:
+        if context is not None and _context_applies(item, context["data"]):
             _apply_context_data(item, context["data"])
         _enrich_slice_from_url(item)
         _enrich_slice_from_git(item)
@@ -240,6 +240,23 @@ def _browser_family(app: str) -> Optional[str]:
     if normalized in {"edge", "msedge", "microsoft-edge"}:
         return "edge"
     return normalized
+
+
+def _context_applies(s: ActivitySlice, data: Dict[str, Any]) -> bool:
+    """Gate context attachment to the window the snapshot came from.
+
+    Snapshots are captured from the active terminal window, so they may only
+    enrich non-AFK slices of that same terminal app.  schema_version >= 2
+    events additionally carry ``source_app`` and must match it exactly.
+    """
+    from aw_coach.process_context import is_terminal_app
+
+    if s.is_afk or not is_terminal_app(s.primary_app):
+        return False
+    source_app = data.get("source_app")
+    if source_app and s.primary_app != source_app:
+        return False
+    return True
 
 
 def _apply_context_data(s: ActivitySlice, data: Dict[str, Any]) -> None:
