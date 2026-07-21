@@ -274,11 +274,26 @@ def annotate_task_slices(slices, rules, config: TasksConfig) -> None:
     from aw_coach.task_fusion import TaskFusionEngine
 
     extractor = TaskSignalExtractor(config)
-    fusion = TaskFusionEngine()
+    fusion = TaskFusionEngine(
+        confirm_seconds=float(getattr(config, "switch_confirm_seconds", 75))
+    )
     parser = TitleParser()
 
     paired = sorted(zip(slices, rules), key=lambda item: item[0].start)
+    previous_end = None
     for s, r in paired:
+        # AFK or a long gap breaks any pending switch confirmation.
+        if s.is_afk or (
+            previous_end is not None
+            and (s.start - previous_end).total_seconds() > 300
+        ):
+            fusion.reset_pending()
+        previous_end = s.end
+        if s.is_afk:
+            # AFK slices are excluded from session building; their titles are
+            # too noisy to feed the fusion engine.
+            continue
+
         ctx = parser.parse(s.primary_app, s.primary_title, s.web_url)
         git_ctx = None
         if getattr(s, "git_repo", None) or getattr(s, "git_branch", None):
@@ -306,7 +321,7 @@ def annotate_task_slices(slices, rules, config: TasksConfig) -> None:
             filename=ctx.filename,
             project=project,
         )
-        task = fusion.resolve(candidate)
+        task = fusion.resolve(candidate, duration_sec=s.duration)
         s.semantic_project = task.project
         s.task_id = task.task_id
         s.task_label = task.label

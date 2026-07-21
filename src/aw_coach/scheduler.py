@@ -480,6 +480,8 @@ class CoachScheduler:
                         if latest_observation.is_afk
                         else latest_observation.end
                     )
+                if self._task_fusion is not None:
+                    self._task_fusion.reset_pending()
                 self._pause_live_activity(activity_status, observed_at)
                 return
 
@@ -1110,7 +1112,11 @@ class CoachScheduler:
         if self._task_signal_extractor is None:
             self._task_signal_extractor = TaskSignalExtractor(self.config.tasks)
         if self._task_fusion is None:
-            self._task_fusion = TaskFusionEngine()
+            self._task_fusion = TaskFusionEngine(
+                confirm_seconds=float(
+                    getattr(self.config.tasks, "switch_confirm_seconds", 75)
+                )
+            )
         if self._task_tracker is None:
             self._task_tracker = self._restore_task_tracker()
         current = self._task_tracker.current_session
@@ -1156,7 +1162,10 @@ class CoachScheduler:
             filename=state.semantic_filename,
             project=state.semantic_project,
         )
-        task = self._task_fusion.resolve(candidate)
+        task = self._task_fusion.resolve(
+            candidate,
+            duration_sec=float(observation_duration_sec or 0),
+        )
         evidence = self._task_session_evidence(
             candidate,
             task,

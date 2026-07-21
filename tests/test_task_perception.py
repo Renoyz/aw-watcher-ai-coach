@@ -330,16 +330,140 @@ class TestTaskFusion:
         from aw_coach.task_models import WorkTask
 
         engine = TaskFusionEngine()
-        t1 = WorkTask("aw-coach:main.py", "main.py", "aw-coach", "implement", 0.65)
-        r1 = engine.resolve(t1)
-        assert r1.task_id == "aw-coach:main.py"
+        t1 = WorkTask("aw-coach", "aw-coach", "aw-coach", "implement", 0.65)
+        r1 = engine.resolve(t1, 30)
+        assert r1.task_id == "aw-coach"
 
-        t2 = WorkTask("other-repo:api", "other-repo API", "other-repo", "implement", 0.8)
-        r2 = engine.resolve(t2)
-        assert r2.task_id == "aw-coach:main.py"  # kept due to hysteresis
+        t2 = WorkTask("other-repo", "other-repo", "other-repo", "implement", 0.8)
+        r2 = engine.resolve(t2, 0.5)
+        assert r2.task_id == "aw-coach"  # sub-second slices cannot confirm
 
-        r3 = engine.resolve(t2)
-        assert r3.task_id == "other-repo:api"  # second cycle confirms switch
+        r3 = engine.resolve(t2, 30)
+        assert r3.task_id == "aw-coach"  # 30.5s < 75s default
+
+        r4 = engine.resolve(t2, 50)
+        assert r4.task_id == "other-repo"  # 80.5s >= 75s confirms switch
+
+    def test_strong_signal_switches_immediately(self):
+        from aw_coach.task_models import WorkTask
+
+        engine = TaskFusionEngine()
+        engine.resolve(WorkTask("aw-coach", "aw-coach", "aw-coach", "implement", 0.65), 30)
+
+        issue = WorkTask("github:repo#42", "GitHub issue #42", None, "research", 0.92)
+        result = engine.resolve(issue, 0.5)
+        assert result.task_id == "github:repo#42"
+
+    def test_weak_signal_never_switches(self):
+        from aw_coach.task_models import WorkTask
+
+        engine = TaskFusionEngine()
+        engine.resolve(WorkTask("x_system", "x_system", "x_system", "implement", 0.7), 30)
+
+        weak = WorkTask("unknown:programming", "programming", None, "unknown", 0.2)
+        for _ in range(10):
+            result = engine.resolve(weak, 60)
+        assert result.task_id == "x_system"
+
+    def test_reset_pending_discards_accumulated_time(self):
+        from aw_coach.task_models import WorkTask
+
+        engine = TaskFusionEngine()
+        engine.resolve(WorkTask("a", "a", "a", "implement", 0.6), 30)
+        candidate = WorkTask("b", "b", "b", "implement", 0.7)
+        engine.resolve(candidate, 60)
+        engine.reset_pending()  # AFK gap
+        result = engine.resolve(candidate, 30)
+        assert result.task_id == "a"  # 30s < 75s after reset
+
+    def test_same_project_weaker_candidate_keeps_confirmed(self):
+        from aw_coach.task_models import WorkTask
+
+        engine = TaskFusionEngine()
+        engine.resolve(
+            WorkTask("x_system:feature/2.7.1", "x_system (feature/2.7.1)", "x_system", "implement", 0.82),
+            30,
+        )
+        weaker = WorkTask("x_system", "x_system", "x_system", "research", 0.5)
+        for _ in range(5):
+            result = engine.resolve(weaker, 60)
+        assert result.task_id == "x_system:feature/2.7.1"
+
+    def test_spinner_title_changes_do_not_switch_task(self):
+        start = datetime(2026, 6, 11, 10, 0)
+        slices = [
+            ActivitySlice(
+                start=start + timedelta(seconds=30 * i),
+                end=start + timedelta(seconds=30 * (i + 1)),
+                duration=30,
+                is_afk=False,
+                primary_app="gnome-terminal",
+                primary_title=f"{spinner} x_system",
+                git_repo="x_system",
+                git_branch="main",
+            )
+            for i, spinner in enumerate("⠇⠧⠴⠇")
+        ]
+        rules = [RuleResult("programming", 0.9, "rule") for _ in slices]
+
+        annotate_task_slices(slices, rules, TasksConfig())
+
+        assert {s.task_id for s in slices} == {"x_system"}
+
+    def test_replay_respects_slice_durations(self):
+        start = datetime(2026, 6, 11, 10, 0)
+
+        def make_slice(offset_sec, duration, project):
+            return ActivitySlice(
+                start=start + timedelta(seconds=offset_sec),
+                end=start + timedelta(seconds=offset_sec + duration),
+                duration=duration,
+                is_afk=False,
+                primary_app="Code",
+                primary_title=f"{project} work",
+                git_repo=project,
+                git_branch="main",
+            )
+
+        slices = [
+            make_slice(0, 60, "proj-a"),
+            make_slice(60, 2, "proj-b"),   # brief flicker
+            make_slice(62, 2, "proj-b"),
+            make_slice(64, 120, "proj-a"),
+        ]
+        rules = [RuleResult("programming", 0.9, "rule") for _ in slices]
+
+        annotate_task_slices(slices, rules, TasksConfig())
+
+        assert [s.task_id for s in slices] == ["proj-a", "proj-a", "proj-a", "proj-a"]
+
+    def test_afk_slice_resets_pending_in_replay(self):
+        start = datetime(2026, 6, 11, 10, 0)
+
+        def make_slice(offset_sec, duration, project, afk=False):
+            return ActivitySlice(
+                start=start + timedelta(seconds=offset_sec),
+                end=start + timedelta(seconds=offset_sec + duration),
+                duration=duration,
+                is_afk=afk,
+                primary_app="Code",
+                primary_title=f"{project} work",
+                git_repo=None if afk else project,
+                git_branch=None if afk else "main",
+            )
+
+        slices = [
+            make_slice(0, 60, "proj-a"),
+            make_slice(60, 60, "proj-b"),      # pending 60s
+            make_slice(120, 300, "proj-a", afk=True),  # AFK resets pending
+            make_slice(420, 30, "proj-b"),     # only 30s after reset
+        ]
+        rules = [RuleResult("programming", 0.9, "rule") for _ in slices]
+
+        annotate_task_slices(slices, rules, TasksConfig())
+
+        assert slices[1].task_id == "proj-a"
+        assert slices[3].task_id == "proj-a"
 
 
 class TestTaskTracker:

@@ -1,4 +1,4 @@
-"""Fuse task signals with hysteresis to avoid session fragmentation."""
+"""Fuse task signals with duration-based hysteresis to avoid session fragmentation."""
 
 from __future__ import annotations
 
@@ -16,13 +16,23 @@ class TaskFusionState:
     confirmed_intent: str = "unknown"
     confirmed_confidence: float = 0.0
     pending_task_id: Optional[str] = None
-    pending_count: int = 0
+    pending_sec: float = 0.0
 
 
 class TaskFusionEngine:
-    HYSTERESIS_CYCLES = 2
+    """Confirm task switches only after a candidate persists long enough.
 
-    def __init__(self) -> None:
+    Strong signals (confidence >= 0.9: user confirmation, issue/MR URLs)
+    switch immediately.  Medium signals (branch/project moves) must
+    accumulate ``confirm_seconds`` of *slice time* — two sub-second slices
+    no longer confirm anything.  Weak signals never drive a switch.
+    """
+
+    STRONG_CONFIDENCE = 0.9
+    MEDIUM_CONFIDENCE = 0.5
+
+    def __init__(self, confirm_seconds: float = 75.0) -> None:
+        self.confirm_seconds = confirm_seconds
         self._state = TaskFusionState()
 
     @property
@@ -43,41 +53,56 @@ class TaskFusionEngine:
         self._state.confirmed_project = project
         self._state.confirmed_intent = intent
         self._state.confirmed_confidence = confidence
-        self._state.pending_task_id = None
-        self._state.pending_count = 0
+        self.reset_pending()
 
-    def resolve(self, candidate: WorkTask) -> WorkTask:
+    def reset_pending(self) -> None:
+        """Drop the pending candidate (AFK gaps, long pauses)."""
+        self._state.pending_task_id = None
+        self._state.pending_sec = 0.0
+
+    def resolve(self, candidate: WorkTask, duration_sec: float = 0.0) -> WorkTask:
         if self._state.confirmed_task_id is None:
             self._confirm(candidate)
             return candidate
 
         if candidate.task_id == self._state.confirmed_task_id:
-            self._state.pending_task_id = None
-            self._state.pending_count = 0
+            self.reset_pending()
             if candidate.confidence > self._state.confirmed_confidence:
                 self._confirm(candidate)
-            else:
-                return self._confirmed_task()
-            return candidate
+                return candidate
+            return self._confirmed_task()
 
-        # Same project, lower confidence jitter — keep confirmed task
+        # Same project, weaker candidate — keep the confirmed task (jitter).
         if (
             candidate.project
             and candidate.project == self._state.confirmed_project
             and candidate.confidence < self._state.confirmed_confidence
         ):
+            self.reset_pending()
             return self._confirmed_task()
 
+        # Weak signals never drive a switch on their own.
+        if candidate.confidence < self.MEDIUM_CONFIDENCE:
+            self.reset_pending()
+            return self._confirmed_task()
+
+        # Strong signals (user_declared, issue/MR) switch immediately.
+        if candidate.confidence >= self.STRONG_CONFIDENCE:
+            self._confirm(candidate)
+            self.reset_pending()
+            return candidate
+
+        # Medium signals must persist for confirm_seconds of slice time.
+        duration = max(0.0, duration_sec)
         if candidate.task_id == self._state.pending_task_id:
-            self._state.pending_count += 1
+            self._state.pending_sec += duration
         else:
             self._state.pending_task_id = candidate.task_id
-            self._state.pending_count = 1
+            self._state.pending_sec = duration
 
-        if self._state.pending_count >= self.HYSTERESIS_CYCLES:
+        if self._state.pending_sec >= self.confirm_seconds:
             self._confirm(candidate)
-            self._state.pending_task_id = None
-            self._state.pending_count = 0
+            self.reset_pending()
             return candidate
 
         return self._confirmed_task()

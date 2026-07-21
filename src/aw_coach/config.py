@@ -210,6 +210,9 @@ class TasksConfig(BaseModel):
     generic_dirs: List[str] = [
         "build", "src", "doc", "docs", "log", "logs", "out", "dist", "tmp",
     ]
+    # Medium-strength candidates must persist this long (slice seconds)
+    # before a task switch is confirmed.
+    switch_confirm_seconds: int = 75
     user_task_label: str = ""
     user_task_id: str = ""
     # Set by ``aw-coach task set``. Empty keeps backwards-compatible persistent
