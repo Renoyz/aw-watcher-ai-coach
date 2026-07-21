@@ -331,6 +331,40 @@ def test_llm_summary_tracks_cost_and_preserves_stable_fields() -> None:
     assert cost.calls == [("test-model", 20, 10, "work_content_summary")]
 
 
+def test_llm_max_tokens_scales_with_item_count() -> None:
+    from aw_coach.work_content_summary import finalize_work_content_items
+
+    def make_item(index: int) -> WorkContent:
+        return WorkContent(
+            date="2026-07-05",
+            task_id=f"repo:task-{index}",
+            title=f"task {index}",
+            project="aw-coach",
+            started_at=f"2026-07-05T09:{index:02d}:00+08:00",
+            ended_at=f"2026-07-05T09:{index:02d}:30+08:00",
+            duration_sec=30,
+            intent="implement",
+        )
+
+    class Backend:
+        model = "test-model"
+
+        def __init__(self):
+            self.kwargs_seen = {}
+
+        def chat_completion(self, **kwargs):
+            self.kwargs_seen.update(kwargs)
+            return '{"items":[]}'
+
+    single = Backend()
+    finalize_work_content_items([make_item(0)], single)
+    assert single.kwargs_seen["max_tokens"] == 700
+
+    many = Backend()
+    finalize_work_content_items([make_item(i) for i in range(20)], many)
+    assert many.kwargs_seen["max_tokens"] == 3200
+
+
 def test_malformed_llm_response_is_costed_then_falls_back() -> None:
     from aw_coach.work_content_summary import finalize_work_content_items
 

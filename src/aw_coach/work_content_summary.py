@@ -63,7 +63,7 @@ def finalize_work_content_items(
 
     try:
         prompt = build_work_content_prompt(normalized)
-        response = _invoke_backend(backend, prompt)
+        response = _invoke_backend(backend, prompt, len(normalized))
         raw = _extract_response_content(response)
         try:
             _track_llm_cost(
@@ -192,7 +192,7 @@ def _cost_allows(count: int, backend: Any, cost_controller: Optional[Any]) -> bo
     return bool(cost_controller.can_use_llm(estimated))
 
 
-def _invoke_backend(backend: Any, prompt: str) -> Any:
+def _invoke_backend(backend: Any, prompt: str, item_count: int = 1) -> Any:
     if callable(backend) and not hasattr(backend, "chat_completion"):
         return backend(prompt)
     chat_completion = getattr(backend, "chat_completion", None)
@@ -202,8 +202,14 @@ def _invoke_backend(backend: Any, prompt: str) -> Any:
         messages=[{"role": "user", "content": prompt}],
         response_format={"type": "json_object"},
         temperature=0.2,
-        max_tokens=700,
+        max_tokens=_max_output_tokens(item_count),
     )
+
+
+def _max_output_tokens(item_count: int) -> int:
+    # Each returned item carries ~6 short fields; a flat 700-token cap truncated
+    # larger days mid-JSON and forced the rule-based fallback.
+    return min(8000, max(700, 160 * max(1, item_count)))
 
 
 def _extract_response_content(response: Any) -> str:
