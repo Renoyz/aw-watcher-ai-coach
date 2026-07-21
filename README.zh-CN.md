@@ -166,6 +166,14 @@ max_per_hour = 6
 max_per_day = 72
 min_diff_ratio = 0.02
 
+[screenshot.environment]
+# auto 优先使用 daemon 环境，缺失时从 systemd 用户管理器自动恢复。
+# 只有多 seat 等特殊场景才需要 explicit 和下面两个覆盖值。
+source = "auto" # auto | process | systemd | explicit
+display = ""
+xauthority = ""
+refresh_seconds = 30
+
 [vision]
 enabled = false
 provider = "openai_compatible"
@@ -180,7 +188,9 @@ min_confidence = 0.55
 
 调度间隔会以 SQLite 中最后一次实际尝试为基准，daemon 重启不会触发提前调用。
 `aw-coach health` 和视觉工作台会展示调用数、耗时、Request ID 与脱敏错误分类，
-但仍不保存原始截图。
+但仍不保存原始截图。Linux 用户服务会跟随 `graphical-session.target`
+启停；`source = "auto"` 也会从 systemd 用户环境修复缺失或过期的 X11 变量，
+无需写死 `DISPLAY=:1`。
 
 默认 `hybrid` 后端在未配置 `ai.openai.api_key` 时仍保持本地优先：不会发起外部 AI 调用，而是回退到纯规则分类。
 

@@ -171,6 +171,14 @@ max_per_hour = 6
 max_per_day = 72
 min_diff_ratio = 0.02
 
+[screenshot.environment]
+# `auto` uses the daemon environment first, then the systemd user manager.
+# Use `explicit` with the two overrides only for unusual multi-seat setups.
+source = "auto" # auto | process | systemd | explicit
+display = ""
+xauthority = ""
+refresh_seconds = 30
+
 [vision]
 enabled = false
 provider = "openai_compatible"
@@ -186,7 +194,9 @@ min_confidence = 0.55
 The interval is enforced against the latest persisted attempt, so daemon restarts
 do not trigger an early request. `aw-coach health` and the visual workbench report
 attempt counts, latency, request IDs, and safe error categories without storing
-the source screenshot.
+the source screenshot. On Linux, the user service is tied to
+`graphical-session.target`; `source = "auto"` also repairs a missing or stale X11
+environment from the systemd user manager without hard-coding a display number.
 
 With the default `hybrid` backend, the classifier stays local-only until
 `ai.openai.api_key` is configured. Without an API key it falls back to rule-only

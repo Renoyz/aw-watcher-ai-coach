@@ -1600,14 +1600,31 @@ def doctor(run_calibrate: bool) -> None:
     # 4. Platform/screenshot check
     system = plat.system()
     if system == "Linux":
-        import os
-        if os.environ.get("WAYLAND_DISPLAY"):
+        from aw_coach.screenshot import prepare_screenshot_environment
+
+        environment_config = config.screenshot.environment
+        environment_status = prepare_screenshot_environment(
+            source=environment_config.source,
+            display=environment_config.display,
+            xauthority=environment_config.xauthority,
+            refresh_seconds=environment_config.refresh_seconds,
+            apply=False,
+        )
+        if environment_status.ready:
             click.echo(
-                click.style("⚠️  platform", fg="yellow")
-                + "    Wayland detected, screenshot requires xdg-desktop-portal"
+                click.style("✅ screenshot environment", fg="green")
+                + f"  X11 ready (source: {environment_status.source})"
+            )
+        elif environment_status.error_code == "wayland_backend_unsupported":
+            click.echo(
+                click.style("⚠️  screenshot environment", fg="yellow")
+                + "  Wayland detected; current capture backend needs X11"
             )
         else:
-            click.echo(click.style("✅ platform", fg="green") + "    X11 (screenshot OK)")
+            click.echo(
+                click.style("🔴 screenshot environment", fg="red")
+                + f"  {environment_status.error_code or 'capture environment unavailable'}"
+            )
     elif system == "Darwin":
         click.echo(
             click.style("ℹ️  platform", fg="blue")
@@ -1938,6 +1955,27 @@ def health() -> None:
         f"cadence={vision_interval}m timeout={vision_timeout}s "
         f"limit={vision_hour_limit}/h,{vision_day_limit}/24h"
     )
+    environment_config = getattr(screenshot, "environment", None)
+    if environment_config is not None:
+        from aw_coach.screenshot import prepare_screenshot_environment
+
+        environment_status = prepare_screenshot_environment(
+            source=environment_config.source,
+            display=environment_config.display,
+            xauthority=environment_config.xauthority,
+            refresh_seconds=environment_config.refresh_seconds,
+            apply=False,
+        )
+        environment_state = (
+            "ready" if environment_status.ready else environment_status.error_code
+        )
+        click.echo(
+            "screenshot_env: "
+            f"{environment_state or 'unavailable'} "
+            f"source={environment_status.source} "
+            f"display={'set' if environment_status.display else 'missing'} "
+            f"xauthority={'set' if environment_status.xauthority else 'missing'}"
+        )
     remote_visual = [
         item
         for item in visual_today

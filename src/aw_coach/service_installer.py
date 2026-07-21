@@ -137,7 +137,13 @@ class ServiceManager:
         self.unit_dir.mkdir(parents=True, exist_ok=True)
         self.unit_path.write_text(self._linux_unit(), encoding="utf-8")
         self._run_systemctl("daemon-reload")
-        self._run_systemctl("enable", "--now", f"{TASK_NAME}.service")
+        # Remove legacy default.target symlinks before enabling the current
+        # graphical-session target.  A restart is required because an already
+        # running process never receives environment variables imported later
+        # by the desktop session.
+        self._run_systemctl("disable", f"{TASK_NAME}.service", check=False)
+        self._run_systemctl("enable", f"{TASK_NAME}.service")
+        self._run_systemctl("restart", f"{TASK_NAME}.service")
 
     def _uninstall_linux(self) -> None:
         if shutil.which("systemctl") is None:
@@ -192,7 +198,7 @@ class ServiceManager:
         return (
             "[Unit]\n"
             f"Description={TASK_DESCRIPTION}\n"
-            "After=graphical-session.target\n\n"
+            "PartOf=graphical-session.target\n\n"
             "[Service]\n"
             "Type=simple\n"
             f"{environment}"
@@ -204,7 +210,7 @@ class ServiceManager:
             "NoNewPrivileges=true\n"
             "PrivateTmp=true\n\n"
             "[Install]\n"
-            "WantedBy=default.target\n"
+            "WantedBy=graphical-session.target\n"
         )
 
     def _run_systemctl(

@@ -111,9 +111,14 @@ def test_linux_install_writes_user_unit_and_enables_it(tmp_path, monkeypatch):
     assert "ExecStart=" in unit
     assert "-m aw_coach.daemon" in unit
     assert "NoNewPrivileges=true" in unit
+    assert "PartOf=graphical-session.target" in unit
+    assert "WantedBy=graphical-session.target" in unit
+    assert "WantedBy=default.target" not in unit
     commands = [call.args[0] for call in runner.call_args_list]
     assert ["systemctl", "--user", "daemon-reload"] in commands
-    assert ["systemctl", "--user", "enable", "--now", "aw-coach.service"] in commands
+    assert ["systemctl", "--user", "disable", "aw-coach.service"] in commands
+    assert ["systemctl", "--user", "enable", "aw-coach.service"] in commands
+    assert ["systemctl", "--user", "restart", "aw-coach.service"] in commands
 
 
 def test_linux_unit_uses_absolute_append_log_targets(tmp_path, monkeypatch):

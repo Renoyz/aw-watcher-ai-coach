@@ -27,6 +27,12 @@ VALID_BACKENDS = ("rule_only", "openai", "hybrid")
 VALID_DELIVERY_CHANNELS = ("notify", "inbox", "both", "off")
 VALID_COMMAND_ARGS_MODES = ("off", "summary", "full")
 VALID_NOTIFICATION_METHODS = ("both", "desktop", "cli_only")
+VALID_SCREENSHOT_ENVIRONMENT_SOURCES = (
+    "auto",
+    "process",
+    "systemd",
+    "explicit",
+)
 CURRENT_SCREENSHOT_CONSENT_VERSION = 1
 
 logger = logging.getLogger(__name__)
@@ -323,6 +329,40 @@ class CostConfig(BaseModel):
         return v
 
 
+class ScreenshotEnvironmentConfig(BaseModel):
+    """How the screenshot worker obtains its graphical-session environment."""
+
+    source: str = "auto"
+    display: str = ""
+    xauthority: str = ""
+    refresh_seconds: int = 30
+
+    @field_validator("source")
+    @classmethod
+    def validate_source(cls, value: str) -> str:
+        normalized = value.strip().lower()
+        if normalized not in VALID_SCREENSHOT_ENVIRONMENT_SOURCES:
+            allowed = ", ".join(VALID_SCREENSHOT_ENVIRONMENT_SOURCES)
+            raise ValueError(f"screenshot.environment.source must be one of: {allowed}")
+        return normalized
+
+    @field_validator("display", "xauthority")
+    @classmethod
+    def validate_environment_value(cls, value: str) -> str:
+        if "\x00" in value or "\n" in value or "\r" in value:
+            raise ValueError("screenshot environment values must be single-line strings")
+        return value.strip()
+
+    @field_validator("refresh_seconds")
+    @classmethod
+    def validate_refresh_seconds(cls, value: int) -> int:
+        if value < 5 or value > 600:
+            raise ValueError(
+                "screenshot.environment.refresh_seconds must be between 5 and 600"
+            )
+        return value
+
+
 class ScreenshotConfig(BaseModel):
     # Capture is a useful local signal, but it is always additionally gated by
     # an explicit, versioned privacy consent.  New defaults therefore never
@@ -335,6 +375,7 @@ class ScreenshotConfig(BaseModel):
     max_per_day: int = 72
     min_diff_ratio: float = 0.02
     blocklist_apps: List[str] = ["1password", "keepass", "bank", "password"]
+    environment: ScreenshotEnvironmentConfig = ScreenshotEnvironmentConfig()
 
     @field_validator("retention_hours")
     @classmethod

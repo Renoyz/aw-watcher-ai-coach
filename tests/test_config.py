@@ -39,6 +39,10 @@ def test_default_config_no_file():
     assert config.screenshot.max_per_hour == 6
     assert config.screenshot.max_per_day == 72
     assert config.screenshot.min_diff_ratio == 0.02
+    assert config.screenshot.environment.source == "auto"
+    assert config.screenshot.environment.display == ""
+    assert config.screenshot.environment.xauthority == ""
+    assert config.screenshot.environment.refresh_seconds == 30
     assert config.vision.enabled is False
     assert config.vision.api_key == ""
     assert config.vision.provider == "openai_compatible"
@@ -71,6 +75,46 @@ monthly_budget_usd = 10.0
     # Defaults preserved
     assert config.analysis.deep_work_threshold_minutes == 15
     assert config.report.daily_report_time == "21:00"
+
+
+def test_screenshot_environment_config_loads(tmp_path):
+    from aw_coach.config import load_config
+
+    path = tmp_path / "config.toml"
+    path.write_text(
+        """
+[screenshot.environment]
+source = "explicit"
+display = ":7"
+xauthority = "/run/user/1000/custom.Xauthority"
+refresh_seconds = 45
+""",
+        encoding="utf-8",
+    )
+
+    environment = load_config(path).screenshot.environment
+
+    assert environment.source == "explicit"
+    assert environment.display == ":7"
+    assert environment.xauthority == "/run/user/1000/custom.Xauthority"
+    assert environment.refresh_seconds == 45
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        '[screenshot.environment]\nsource = "unknown"\n',
+        "[screenshot.environment]\nrefresh_seconds = 1\n",
+    ],
+)
+def test_invalid_screenshot_environment_config_raises(tmp_path, body):
+    from aw_coach.config import load_config
+
+    path = tmp_path / "config.toml"
+    path.write_text(body, encoding="utf-8")
+
+    with pytest.raises(ValueError):
+        load_config(path)
 
 
 def test_full_config_loads():

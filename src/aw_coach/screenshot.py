@@ -24,6 +24,10 @@ from __future__ import annotations
 
 import logging
 import os
+import shutil
+import subprocess
+import threading
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -110,6 +114,213 @@ class ScreenshotAnalysisResult:
 
 class ScreenshotCaptureError(Exception):
     pass
+
+
+@dataclass(frozen=True)
+class ScreenshotEnvironmentStatus:
+    """Safe diagnostic summary for the graphical-session environment."""
+
+    source: str
+    ready: bool
+    display: str
+    xauthority: str
+    wayland_display: str
+    error_code: str = ""
+    changed: bool = False
+
+
+_GRAPHICAL_ENV_KEYS = ("DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY")
+_SYSTEMD_ENV_CACHE: dict[str, str] = {}
+_SYSTEMD_ENV_CACHE_AT = 0.0
+_SYSTEMD_ENV_CACHE_LOCK = threading.Lock()
+_CAPTURE_WARNING_AT: dict[str, float] = {}
+_CAPTURE_WARNING_INTERVAL_SECONDS = 300
+
+
+def _parse_systemd_environment(output: str) -> dict[str, str]:
+    """Parse only the graphical keys from ``systemctl show-environment``."""
+    values: dict[str, str] = {}
+    for line in output.splitlines():
+        key, separator, value = line.partition("=")
+        if separator and key in _GRAPHICAL_ENV_KEYS and "\x00" not in value:
+            values[key] = value
+    return values
+
+
+def _systemd_user_environment(
+    refresh_seconds: int,
+    *,
+    force_refresh: bool = False,
+) -> dict[str, str]:
+    """Read a small allowlist from the systemd user manager, with a short cache."""
+    global _SYSTEMD_ENV_CACHE_AT
+
+    now = time.monotonic()
+    with _SYSTEMD_ENV_CACHE_LOCK:
+        if (
+            not force_refresh
+            and _SYSTEMD_ENV_CACHE_AT
+            and now - _SYSTEMD_ENV_CACHE_AT < refresh_seconds
+        ):
+            return dict(_SYSTEMD_ENV_CACHE)
+
+    if os.name != "posix" or shutil.which("systemctl") is None:
+        return {}
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "show-environment"],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        logger.debug("Could not read systemd user environment", exc_info=True)
+        return {}
+
+    values = _parse_systemd_environment(result.stdout or "") if result.returncode == 0 else {}
+    with _SYSTEMD_ENV_CACHE_LOCK:
+        _SYSTEMD_ENV_CACHE.clear()
+        _SYSTEMD_ENV_CACHE.update(values)
+        _SYSTEMD_ENV_CACHE_AT = now
+    return dict(values)
+
+
+def _reset_screenshot_environment_cache() -> None:
+    """Reset module caches; primarily useful for deterministic diagnostics/tests."""
+    global _SYSTEMD_ENV_CACHE_AT
+    with _SYSTEMD_ENV_CACHE_LOCK:
+        _SYSTEMD_ENV_CACHE.clear()
+        _SYSTEMD_ENV_CACHE_AT = 0.0
+    _CAPTURE_WARNING_AT.clear()
+
+
+def prepare_screenshot_environment(
+    *,
+    source: str = "auto",
+    display: str = "",
+    xauthority: str = "",
+    refresh_seconds: int = 30,
+    force_refresh: bool = False,
+    apply: bool = True,
+) -> ScreenshotEnvironmentStatus:
+    """Resolve and optionally apply the environment used by X11 capture.
+
+    ``auto`` keeps valid process values and fills missing values from the systemd
+    user manager.  A forced refresh lets manager values replace stale process
+    values after a failed capture.  Explicit values always take precedence.
+    """
+    normalized_source = (source or "auto").strip().lower()
+    if normalized_source not in {"auto", "process", "systemd", "explicit"}:
+        normalized_source = "auto"
+
+    process_values = {
+        key: value for key in _GRAPHICAL_ENV_KEYS if (value := os.environ.get(key))
+    }
+    manager_values: dict[str, str] = {}
+    should_read_manager = normalized_source == "systemd" or (
+        normalized_source == "auto"
+        and (
+            force_refresh
+            or not process_values.get("DISPLAY")
+            or not process_values.get("XAUTHORITY")
+        )
+    )
+    if should_read_manager:
+        manager_values = _systemd_user_environment(
+            max(5, min(int(refresh_seconds), 600)),
+            force_refresh=force_refresh,
+        )
+
+    if normalized_source == "explicit":
+        effective: dict[str, str] = {}
+    elif normalized_source == "systemd":
+        effective = dict(manager_values)
+    else:
+        effective = dict(process_values)
+        for key, value in manager_values.items():
+            if force_refresh or not effective.get(key):
+                effective[key] = value
+
+    explicit_values = {
+        "DISPLAY": display.strip(),
+        "XAUTHORITY": xauthority.strip(),
+    }
+    for key, value in explicit_values.items():
+        if value:
+            effective[key] = value
+
+    before = {key: os.environ.get(key, "") for key in _GRAPHICAL_ENV_KEYS}
+    if apply:
+        for key in _GRAPHICAL_ENV_KEYS:
+            value = effective.get(key, "")
+            if value:
+                os.environ[key] = value
+            elif normalized_source in {"systemd", "explicit"}:
+                os.environ.pop(key, None)
+    after = (
+        {key: os.environ.get(key, "") for key in _GRAPHICAL_ENV_KEYS}
+        if apply
+        else {key: effective.get(key, "") for key in _GRAPHICAL_ENV_KEYS}
+    )
+    changed = apply and before != after
+
+    resolved_display = after["DISPLAY"]
+    resolved_xauthority = after["XAUTHORITY"]
+    resolved_wayland = after["WAYLAND_DISPLAY"]
+    error_code = ""
+    ready = bool(resolved_display)
+    if not resolved_display:
+        error_code = (
+            "wayland_backend_unsupported" if resolved_wayland else "display_missing"
+        )
+    elif resolved_xauthority:
+        authority_path = Path(resolved_xauthority).expanduser()
+        if not authority_path.is_file():
+            ready = False
+            error_code = "xauthority_missing"
+        elif not os.access(authority_path, os.R_OK):
+            ready = False
+            error_code = "xauthority_unreadable"
+
+    sources: list[str] = []
+    if process_values and normalized_source in {"auto", "process"}:
+        sources.append("process")
+    if manager_values:
+        sources.append("systemd")
+    if any(explicit_values.values()):
+        sources.append("explicit")
+    resolved_source = "+".join(dict.fromkeys(sources)) or normalized_source
+    return ScreenshotEnvironmentStatus(
+        source=resolved_source,
+        ready=ready,
+        display=resolved_display,
+        xauthority=resolved_xauthority,
+        wayland_display=resolved_wayland,
+        error_code=error_code,
+        changed=changed,
+    )
+
+
+def _warn_capture_failure(status: ScreenshotEnvironmentStatus) -> None:
+    error_code = status.error_code or "capture_backend_failed"
+    now = time.monotonic()
+    last_warning = _CAPTURE_WARNING_AT.get(error_code, 0.0)
+    message = (
+        "Screenshot capture failed: error=%s env_source=%s "
+        "display=%s xauthority=%s"
+    )
+    args = (
+        error_code,
+        status.source,
+        "set" if status.display else "missing",
+        "set" if status.xauthority else "missing",
+    )
+    if now - last_warning >= _CAPTURE_WARNING_INTERVAL_SECONDS:
+        _CAPTURE_WARNING_AT[error_code] = now
+        logger.warning(message, *args)
+    else:
+        logger.debug(message, *args)
 
 
 def _capture_screen_mss() -> Optional["Image.Image"]:
@@ -473,6 +684,10 @@ def capture_and_analyze(
     vision_analyzer=None,
     on_local_result: Optional[Callable[[ScreenshotAnalysisResult], None]] = None,
     consent_granted: Optional[bool] = None,
+    environment_source: str = "process",
+    environment_display: str = "",
+    environment_xauthority: str = "",
+    environment_refresh_seconds: int = 30,
 ) -> Tuple[Optional[ScreenshotAnalysisResult], Optional["Image.Image"]]:
     """One-shot: decide, capture, analyze, return result (or None if skipped).
 
@@ -484,6 +699,9 @@ def capture_and_analyze(
         consent_granted: Privacy consent gate. ``None`` re-reads the persisted
             consent from the config file (fail closed); callers that already
             checked may pass the value explicitly.
+        environment_source: Graphical environment source used for capture.
+        environment_display: Optional explicit ``DISPLAY`` override.
+        environment_xauthority: Optional explicit ``XAUTHORITY`` override.
 
     Returns:
         Tuple of (ScreenshotAnalysisResult or None, captured Image or None)
@@ -515,10 +733,39 @@ def capture_and_analyze(
         logger.debug(f"Screenshot skipped: {reason}")
         return None, None
 
+    environment_status = prepare_screenshot_environment(
+        source=environment_source,
+        display=environment_display,
+        xauthority=environment_xauthority,
+        refresh_seconds=environment_refresh_seconds,
+    )
+    if environment_status.changed:
+        logger.info(
+            "Screenshot environment restored: source=%s display=%s xauthority=%s",
+            environment_status.source,
+            "set" if environment_status.display else "missing",
+            "set" if environment_status.xauthority else "missing",
+        )
+
     img = capture_screen()
+    if img is None and (environment_source or "").strip().lower() in {
+        "auto",
+        "systemd",
+    }:
+        refreshed_status = prepare_screenshot_environment(
+            source=environment_source,
+            display=environment_display,
+            xauthority=environment_xauthority,
+            refresh_seconds=environment_refresh_seconds,
+            force_refresh=True,
+        )
+        if refreshed_status.changed:
+            environment_status = refreshed_status
+            img = capture_screen()
     if img is None:
-        logger.warning("Screenshot capture failed")
+        _warn_capture_failure(environment_status)
         return None, None
+    _CAPTURE_WARNING_AT.clear()
 
     # Difference detection
     diff_ratio = 1.0

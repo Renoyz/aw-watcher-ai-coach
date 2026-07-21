@@ -819,6 +819,7 @@ class CoachScheduler:
             )
 
         try:
+            environment_config = getattr(capture_config, "environment", None)
             result, diff_reference = capture_and_analyze(
                 state,
                 self._screenshot_trigger,
@@ -831,6 +832,14 @@ class CoachScheduler:
                 vision_analyzer=vision_client,
                 on_local_result=persist_local_result,
                 rule_skip_screenshot=getattr(rule, "skip_screenshot", False),
+                environment_source=getattr(environment_config, "source", "auto"),
+                environment_display=getattr(environment_config, "display", ""),
+                environment_xauthority=getattr(
+                    environment_config, "xauthority", ""
+                ),
+                environment_refresh_seconds=getattr(
+                    environment_config, "refresh_seconds", 30
+                ),
             )
             if result is not None and event_id is not None:
                 worker_storage.update_screenshot_event_vision(
@@ -1040,11 +1049,17 @@ class CoachScheduler:
         logger.info("Task override hot-reloaded")
 
     def _sync_screenshot_consent(self, fresh: Config) -> None:
-        """Pick up privacy accept/revoke so a running daemon follows within a cycle."""
+        """Hot-reload screenshot consent and graphical environment settings."""
         current = getattr(self.config, "screenshot", None)
         incoming = getattr(fresh, "screenshot", None)
         if current is None or incoming is None:
             return
+        if current.environment != incoming.environment:
+            current.environment = incoming.environment
+            logger.info(
+                "Screenshot environment config hot-reloaded: source=%s",
+                incoming.environment.source,
+            )
         if current.consent_version == incoming.consent_version:
             return
         current.consent_version = incoming.consent_version

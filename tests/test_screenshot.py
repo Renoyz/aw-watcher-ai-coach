@@ -5,16 +5,19 @@ These tests mock image capture to avoid actually taking screenshots.
 
 from __future__ import annotations
 
+import os
 from datetime import datetime, timedelta, timezone
 from unittest.mock import Mock, patch
 
 from aw_coach.screenshot import (
     ScreenshotTrigger,
     VisionActivityResult,
+    _reset_screenshot_environment_cache,
     capture_and_analyze,
     classify_content_type,
     compute_brightness,
     compute_diff_ratio,
+    prepare_screenshot_environment,
 )
 from aw_coach.vision import VisionRequestError
 
@@ -80,6 +83,93 @@ class TestComputeDiffRatio:
         img2 = Image.new("RGB", (100, 100), color=(130, 130, 130))
         diff = compute_diff_ratio(img1, img2)
         assert 0.0 < diff < 0.1
+
+
+class TestScreenshotEnvironment:
+    def test_auto_restores_missing_process_environment_from_systemd(
+        self, tmp_path, monkeypatch
+    ):
+        authority = tmp_path / "Xauthority"
+        authority.write_text("cookie", encoding="utf-8")
+        monkeypatch.delenv("DISPLAY", raising=False)
+        monkeypatch.delenv("XAUTHORITY", raising=False)
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+        monkeypatch.setattr("aw_coach.screenshot.shutil.which", lambda name: "/bin/systemctl")
+        runner = Mock(
+            returncode=0,
+            stdout=f"IGNORED=secret\nDISPLAY=:9\nXAUTHORITY={authority}\n",
+            stderr="",
+        )
+        monkeypatch.setattr("aw_coach.screenshot.subprocess.run", Mock(return_value=runner))
+        _reset_screenshot_environment_cache()
+
+        status = prepare_screenshot_environment(source="auto")
+
+        assert status.ready is True
+        assert status.source == "systemd"
+        assert status.display == ":9"
+        assert status.xauthority == str(authority)
+        assert status.changed is True
+        assert os.environ["DISPLAY"] == ":9"
+        assert os.environ["XAUTHORITY"] == str(authority)
+
+    def test_process_source_does_not_query_systemd(self, tmp_path, monkeypatch):
+        authority = tmp_path / "Xauthority"
+        authority.write_text("cookie", encoding="utf-8")
+        monkeypatch.setenv("DISPLAY", ":2")
+        monkeypatch.setenv("XAUTHORITY", str(authority))
+        run = Mock()
+        monkeypatch.setattr("aw_coach.screenshot.subprocess.run", run)
+        _reset_screenshot_environment_cache()
+
+        status = prepare_screenshot_environment(source="process")
+
+        assert status.ready is True
+        assert status.source == "process"
+        assert status.changed is False
+        run.assert_not_called()
+
+    def test_forced_auto_refresh_replaces_stale_process_values(
+        self, tmp_path, monkeypatch
+    ):
+        old_authority = tmp_path / "old.Xauthority"
+        new_authority = tmp_path / "new.Xauthority"
+        old_authority.write_text("old", encoding="utf-8")
+        new_authority.write_text("new", encoding="utf-8")
+        monkeypatch.setenv("DISPLAY", ":1")
+        monkeypatch.setenv("XAUTHORITY", str(old_authority))
+        monkeypatch.setattr("aw_coach.screenshot.shutil.which", lambda name: "/bin/systemctl")
+        result = Mock(
+            returncode=0,
+            stdout=f"DISPLAY=:0\nXAUTHORITY={new_authority}\n",
+            stderr="",
+        )
+        monkeypatch.setattr(
+            "aw_coach.screenshot.subprocess.run", Mock(return_value=result)
+        )
+        _reset_screenshot_environment_cache()
+
+        status = prepare_screenshot_environment(
+            source="auto", force_refresh=True
+        )
+
+        assert status.ready is True
+        assert status.display == ":0"
+        assert status.xauthority == str(new_authority)
+        assert status.changed is True
+
+    def test_explicit_source_reports_missing_authority(self, tmp_path, monkeypatch):
+        monkeypatch.delenv("WAYLAND_DISPLAY", raising=False)
+
+        status = prepare_screenshot_environment(
+            source="explicit",
+            display=":7",
+            xauthority=str(tmp_path / "missing.Xauthority"),
+            apply=False,
+        )
+
+        assert status.ready is False
+        assert status.error_code == "xauthority_missing"
 
 
 class TestScreenshotTrigger:
