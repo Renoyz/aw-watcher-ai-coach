@@ -1143,6 +1143,14 @@ class CoachScheduler:
         git_ctx = None
         if state.git_repo:
             git_ctx = GitContext(repo_name=state.git_repo, branch=state.git_branch)
+            from aw_coach.task_signals import resolve_slice_project
+
+            _project, git_trusted = resolve_slice_project(
+                state.semantic_project, state.git_repo, self.config.tasks
+            )
+            if not git_trusted:
+                # The attached snapshot describes another terminal window.
+                git_ctx = None
         elif state.semantic_project:
             try:
                 git_ctx = get_git_context_for_project(

@@ -73,12 +73,14 @@ class TaskFusionEngine:
             return self._confirmed_task()
 
         # Same project, weaker candidate — keep the confirmed task (jitter).
+        # Pending is left untouched: a title-less window is neutral evidence
+        # and must not kill an in-progress upgrade; a *different* candidate
+        # resets pending_sec on arrival anyway.
         if (
             candidate.project
             and candidate.project == self._state.confirmed_project
             and candidate.confidence < self._state.confirmed_confidence
         ):
-            self.reset_pending()
             return self._confirmed_task()
 
         # Weak signals never drive a switch on their own.

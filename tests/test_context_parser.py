@@ -115,6 +115,21 @@ class TestTitleParserBrowser:
         assert ctx.project is None
         assert ctx.site is None
 
+    def test_hyphenated_project_name_not_shredded(self):
+        p = TitleParser()
+        ctx = p.parse("Gnome-terminal", "aw-watcher-ai-coach")
+        assert ctx.project == "aw-watcher-ai-coach"
+
+    def test_spinner_prefix_stripped_from_bare_project_title(self):
+        p = TitleParser()
+        assert p.parse("Gnome-terminal", "⠼ aw-watcher-ai-coach").project == "aw-watcher-ai-coach"
+        assert p.parse("Gnome-terminal", "⠇ x_system").project == "x_system"
+
+    def test_plain_command_word_is_not_a_project(self):
+        p = TitleParser()
+        assert p.parse("Gnome-terminal", "pytest").project is None
+        assert p.parse("Gnome-terminal", "飞书").project is None
+
     def test_browser_webmail_title_not_ssh_prompt(self):
         """user@mail.com: subject in a browser is not a terminal prompt."""
         p = TitleParser()

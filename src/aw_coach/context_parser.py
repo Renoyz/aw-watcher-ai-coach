@@ -26,8 +26,10 @@ class WindowContext:
 class TitleParser:
     """Parse window titles and URLs into structured WindowContext."""
 
-    # IDE/editor title separators: "file - project" or "file — project"
-    _IDE_SEPARATORS = re.compile(r"[-—|·•]")
+    # IDE/editor title separators: "file - project" or "file — project".
+    # The ASCII hyphen needs surrounding whitespace so project names like
+    # "aw-watcher-ai-coach" are not shredded into fragments.
+    _IDE_SEPARATORS = re.compile(r"\s+-\s+|[—|·•]")
 
     # File extension → programming language
     _EXT_LANG = {
@@ -382,6 +384,17 @@ class TitleParser:
         lower_title = title_stripped.lower()
         if any(lower_title.startswith(prefix) for prefix in cls._TERMINAL_COMMAND_PREFIXES):
             return None
+
+        # Strategy C++: bare repo-like title, e.g. a terminal spinner line
+        # "⠇ x_system" or a plain directory name "aw-watcher-ai-coach".
+        bare = re.sub(r"^[^0-9A-Za-z_\-一-鿿]+", "", title_stripped)
+        if (
+            bare
+            and " " not in bare
+            and ("-" in bare or "_" in bare)
+            and not cls._is_noise_word(bare)
+        ):
+            return bare
 
         # Strategy D: fallback to naive split
         parts = cls._IDE_SEPARATORS.split(title)

@@ -260,6 +260,26 @@ class TaskSignalExtractor:
         )
 
 
+def resolve_slice_project(
+    ctx_project: Optional[str],
+    git_repo: Optional[str],
+    config: TasksConfig,
+) -> Tuple[Optional[str], bool]:
+    """Pick the project identity for a slice.
+
+    Returns ``(project, git_trusted)``.  When the focused window's own title
+    and the attached context snapshot disagree, the title wins: snapshots
+    may describe a *different* terminal window (multi-terminal setups have
+    no window-level PID matching), so the attached git data — including its
+    branch — must not be trusted either.
+    """
+    ctx_norm = _normalize_project(ctx_project, config)
+    git_norm = _normalize_project(git_repo, config)
+    if ctx_norm and git_norm and ctx_norm != git_norm:
+        return ctx_norm, False
+    return git_norm or ctx_norm, True
+
+
 def _mode_for_slice(activity_type: str, action_hint: Optional[str]) -> str:
     if action_hint:
         return action_hint
@@ -295,11 +315,11 @@ def annotate_task_slices(slices, rules, config: TasksConfig) -> None:
             continue
 
         ctx = parser.parse(s.primary_app, s.primary_title, s.web_url)
+        project, git_trusted = resolve_slice_project(ctx.project, s.git_repo, config)
         git_ctx = None
-        if getattr(s, "git_repo", None) or getattr(s, "git_branch", None):
+        if git_trusted and (getattr(s, "git_repo", None) or getattr(s, "git_branch", None)):
             git_ctx = GitContext(repo_name=s.git_repo, branch=s.git_branch)
 
-        project = s.git_repo or ctx.project
         if (
             not project
             and r.activity_type in _SUPPORT_ACTIVITY_TYPES

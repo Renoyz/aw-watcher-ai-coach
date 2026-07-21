@@ -259,6 +259,49 @@ class TestTaskSignals:
         assert task.project == "x_system"
         assert task.intent == "implement"
 
+    def test_conflicting_git_context_is_dropped_in_favor_of_title(self):
+        start = datetime(2026, 6, 11, 10, 0)
+        slices = [
+            ActivitySlice(
+                start=start,
+                end=start + timedelta(minutes=2),
+                duration=120,
+                is_afk=False,
+                primary_app="gnome-terminal",
+                primary_title="aw-watcher-ai-coach",
+                git_repo="x_system",
+                git_branch="feature/yangzhe/pose_validate",
+            )
+        ]
+        rules = [RuleResult("programming", 0.9, "rule")]
+
+        annotate_task_slices(slices, rules, TasksConfig())
+
+        # The context snapshot described another terminal window; the focused
+        # window's title wins and the foreign branch must not leak in.
+        assert slices[0].semantic_project == "aw-watcher-ai-coach"
+        assert slices[0].task_id == "aw-watcher-ai-coach"
+
+    def test_consistent_git_context_still_drives_work_item(self):
+        start = datetime(2026, 6, 11, 10, 0)
+        slices = [
+            ActivitySlice(
+                start=start,
+                end=start + timedelta(minutes=2),
+                duration=120,
+                is_afk=False,
+                primary_app="gnome-terminal",
+                primary_title="⠇ x_system",
+                git_repo="x_system",
+                git_branch="feature/2.7.1",
+            )
+        ]
+        rules = [RuleResult("programming", 0.9, "rule")]
+
+        annotate_task_slices(slices, rules, TasksConfig())
+
+        assert slices[0].task_id == "x_system:feature/2.7.1"
+
     def test_annotate_task_slices_prefers_git_repo(self):
         start = datetime(2026, 6, 11, 10, 0)
         slices = [
