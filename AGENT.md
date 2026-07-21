@@ -15,7 +15,7 @@ ActivityWatch (数据采集) → aw-coach (分类 + 评分 + 洞察 + 通知 + �
 - Python 3.9+（开发用 3.10）
 - 依赖：click, pydantic, pyyaml, tomli, aw-client
 - 可选依赖：openai (AI 后端), mss+pillow (截图), flask+jinja2 (Web)
-- 测试：pytest (133 tests)
+- 测试：pytest (~790 tests)
 - 运行：systemd user service，常驻 daemon
 
 ## 项目结构
@@ -50,7 +50,7 @@ aw-watcher-ai-coach/
 │       ├── openai_backend.py      # OpenAI/DeepSeek API 调用 + prompt 构建
 │       ├── hybrid.py              # HybridBackend (rule→LLM fallback→cost gate)
 │       └── suggestions.py         # AI 生成建议
-├── tests/                         # 13 个测试文件, 133 tests
+├── tests/                         # 38 个测试文件, ~790 tests
 │   ├── test_analyzer.py           # 专注度/深度工作/切换/death loop
 │   ├── test_cli.py                # CLI 命令基础测试
 │   ├── test_collector.py          # 事件合并/heartbeat/AFK/web URL
@@ -142,6 +142,10 @@ CLI
 | 规则加载 | builtin + user 目录合并 | with_all_rules() 同时加载，sub_rules 合并不覆盖 |
 | 截图 | 默认关闭，配置级授权 | 跨平台通知回调不可靠，不逐次弹窗 |
 | Weight 评分 | DEFAULT_WEIGHTS 按 activity_type | programming=1.0, entertainment=-0.5，规则可覆盖 |
+| Context 附着 | 前向区间 + source_app 匹配，仅终端非 AFK 切片 | 旧版倒填 60s 且无条件附着，污染浏览器/IM/AFK 切片 |
+| 任务身份 | task_id = project[:work_item] | mode/host/文件只作上下文证据，不再触发任务切换 |
+| 切换确认 | 强信号(≥0.9)立即，中信号累计 75s，弱信号不切换 | 两个秒级切片曾即可确认切换 |
+| 项目冲突裁决 | 窗口标题与 context git 冲突时信标题 | 多终端无 PID 匹配，快照可能来自另一窗口 |
 
 ## 数据流关键路径
 

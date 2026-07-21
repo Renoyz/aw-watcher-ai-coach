@@ -243,7 +243,7 @@ class TaskSignalExtractor:
         if project:
             # Project known, work item unknown — identity stays at project level
             # instead of degenerating to unknown:<activity>.
-            conf = ssh_hit[1] if ssh_hit else 0.5
+            conf = ssh_hit[1] if ssh_hit else 0.6
             candidates.append((project, project, project, conf))
 
         tid = f"unknown:{activity_type or 'unknown'}"
