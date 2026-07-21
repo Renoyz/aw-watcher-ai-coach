@@ -152,6 +152,8 @@ class ProcessContextSnapshot:
     terminal_action: Optional[str] = None
     source_app: Optional[str] = None
     source_title: Optional[str] = None
+    # [user@]host when the terminal's foreground process is an ssh client.
+    ssh_target: Optional[str] = None
 
 
 def _parse_ps_output(stdout: str) -> List[Tuple[int, int, str, str]]:
@@ -176,6 +178,36 @@ def is_terminal_app(app: Optional[str]) -> bool:
         return False
     app_lower = app.lower()
     return any(pattern in app_lower for pattern in _TERMINAL_PATTERNS)
+
+
+_SSH_OPTS_WITH_ARG = frozenset({
+    "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L",
+    "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
+})
+
+
+def parse_ssh_target(args: Optional[str]) -> Optional[str]:
+    """Extract the [user@]host destination from an ssh client command line."""
+    if not args:
+        return None
+    try:
+        tokens = shlex.split(args)
+    except ValueError:
+        tokens = args.split()
+    if not tokens or Path(tokens[0]).name != "ssh":
+        return None
+    skip_next = False
+    for token in tokens[1:]:
+        if skip_next:
+            skip_next = False
+            continue
+        if token in _SSH_OPTS_WITH_ARG:
+            skip_next = True
+            continue
+        if token.startswith("-"):
+            continue
+        return token
+    return None
 
 
 def _find_terminal_foreground_process(
@@ -383,6 +415,7 @@ def capture_process_context(
         terminal_action=infer_action_from_command(comm, args),
         source_app=active_app,
         source_title=active_title,
+        ssh_target=parse_ssh_target(args) if comm.lower() == "ssh" else None,
     )
 
 

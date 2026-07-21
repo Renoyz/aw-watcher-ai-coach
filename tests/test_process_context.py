@@ -220,3 +220,64 @@ class TestCaptureProcessContext:
         assert snapshot.git_branch == "feat/context"
         assert snapshot.terminal_command_summary == "pytest"
         assert snapshot.terminal_action == "testing"
+
+
+class TestParseSshTarget:
+    def test_user_host_and_bare_host(self):
+        from aw_coach.process_context import parse_ssh_target
+
+        assert parse_ssh_target("ssh sunrise@drobot") == "sunrise@drobot"
+        assert parse_ssh_target("ssh drobot") == "drobot"
+
+    def test_options_with_and_without_args(self):
+        from aw_coach.process_context import parse_ssh_target
+
+        assert parse_ssh_target("ssh -i ~/.ssh/key -p 2222 sunrise@drobot") == "sunrise@drobot"
+        assert parse_ssh_target("ssh -tt -o StrictHostKeyChecking=no drobot") == "drobot"
+
+    def test_non_ssh_commands_return_none(self):
+        from aw_coach.process_context import parse_ssh_target
+
+        assert parse_ssh_target("pytest tests/") is None
+        assert parse_ssh_target("git push") is None
+        assert parse_ssh_target(None) is None
+        assert parse_ssh_target("ssh") is None
+
+
+class TestCaptureSshDetection:
+    def test_ssh_foreground_process_sets_ssh_target(self, monkeypatch):
+        procs = [
+            (1000, 1, "gnome-terminal-server", "gnome-terminal-server"),
+            (1001, 1000, "bash", "bash"),
+            (1002, 1001, "ssh", "ssh sunrise@drobot"),
+        ]
+        monkeypatch.setattr(
+            "aw_coach.process_context._get_user_processes", lambda: procs
+        )
+        monkeypatch.setattr(
+            "aw_coach.process_context._read_process_cwd", lambda pid: None
+        )
+
+        snapshot = capture_process_context(active_app="gnome-terminal")
+
+        assert snapshot is not None
+        assert snapshot.process_name == "ssh"
+        assert snapshot.ssh_target == "sunrise@drobot"
+
+    def test_non_ssh_foreground_process_has_no_ssh_target(self, monkeypatch):
+        procs = [
+            (1000, 1, "gnome-terminal-server", "gnome-terminal-server"),
+            (1001, 1000, "bash", "bash"),
+            (1002, 1001, "pytest", "pytest tests/"),
+        ]
+        monkeypatch.setattr(
+            "aw_coach.process_context._get_user_processes", lambda: procs
+        )
+        monkeypatch.setattr(
+            "aw_coach.process_context._read_process_cwd", lambda pid: None
+        )
+
+        snapshot = capture_process_context(active_app="gnome-terminal")
+
+        assert snapshot is not None
+        assert snapshot.ssh_target is None

@@ -2097,6 +2097,7 @@ class CoachScheduler:
                     "git_branch": snapshot.git_branch,
                     "terminal_command_summary": snapshot.terminal_command_summary,
                     "terminal_action": snapshot.terminal_action,
+                    "ssh_target": getattr(snapshot, "ssh_target", None),
                 },
             )
             self.collector.client.insert_event(self.context_bucket_id, event)
