@@ -39,8 +39,10 @@ class TestTaskSignals:
             project="aw-coach",
             filename="scheduler.py",
         )
-        assert task.task_id == "aw-coach:scheduler.py"
-        assert task.confidence >= 0.6
+        # Filenames are evidence only; opening a file is not a task switch.
+        assert task.task_id == "aw-coach"
+        assert task.intent == "implement"
+        assert any(e.value == "scheduler.py" for e in task.evidence)
 
     def test_github_issue_url(self):
         ext = TaskSignalExtractor(TasksConfig())
@@ -122,8 +124,8 @@ class TestTaskSignals:
             likely_mode="terminal",
             activity_type="programming",
         )
-        assert task.task_id == "ssh:ubuntu:x_system"
-        assert task.label == "x_system@机器人主控"
+        assert task.task_id == "x_system"
+        assert task.label == "x_system"
         assert task.confidence == 0.7
 
     def test_local_prompt_no_ssh_signal(self, monkeypatch):
@@ -139,6 +141,123 @@ class TestTaskSignals:
             activity_type="programming",
         )
         assert not task.task_id.startswith("ssh:")
+
+    def test_project_only_candidate_avoids_unknown_activity(self):
+        ext = TaskSignalExtractor(TasksConfig())
+        task = ext.extract(
+            app="Code",
+            title="x_system",
+            url=None,
+            likely_mode="coding",
+            activity_type="programming",
+            project="x_system",
+        )
+        assert task.task_id == "x_system"
+        assert task.project == "x_system"
+
+    def test_mode_change_does_not_change_task_id(self):
+        ext = TaskSignalExtractor(TasksConfig())
+        coding = ext.extract(
+            app="Code",
+            title="hotspot.sh",
+            url=None,
+            likely_mode="coding",
+            activity_type="programming",
+            project="x_system",
+        )
+        testing = ext.extract(
+            app="gnome-terminal",
+            title="pytest",
+            url=None,
+            likely_mode="testing",
+            activity_type="programming",
+            project="x_system",
+        )
+        assert coding.task_id == testing.task_id == "x_system"
+        assert coding.intent == "implement"
+        assert testing.intent == "test"
+
+    def test_host_suffixed_project_normalizes_via_alias_or_base(self):
+        aliased = TaskSignalExtractor(
+            TasksConfig(aliases={"x_system@drobot": "x_system"})
+        )
+        task = aliased.extract(
+            app="Code",
+            title="main.cpp",
+            url=None,
+            likely_mode="coding",
+            activity_type="programming",
+            project="x_system@drobot",
+        )
+        assert task.task_id == "x_system"
+
+        plain = TaskSignalExtractor(TasksConfig())
+        task = plain.extract(
+            app="Code",
+            title="main.cpp",
+            url=None,
+            likely_mode="coding",
+            activity_type="programming",
+            project="x_system@drobot",
+        )
+        assert task.task_id == "x_system"
+
+    def test_slash_compound_project_resolves_via_segment_alias(self):
+        ext = TaskSignalExtractor(
+            TasksConfig(aliases={"X System": "x_system"})
+        )
+        task = ext.extract(
+            app="firefox",
+            title="X-Robot / X System · GitLab",
+            url=None,
+            likely_mode="browsing",
+            activity_type="programming",
+            project="X-Robot / X System",
+        )
+        assert task.project == "x_system"
+        assert task.task_id == "x_system"
+
+    def test_generic_dir_falls_back_to_git_repo_or_none(self):
+        from aw_coach.git_context import GitContext
+
+        ext = TaskSignalExtractor(TasksConfig())
+        with_repo = ext.extract(
+            app="gnome-terminal",
+            title="make",
+            url=None,
+            likely_mode="building",
+            activity_type="programming",
+            git_ctx=GitContext(repo_name="x_system", branch="main"),
+            project="build",
+        )
+        assert with_repo.task_id == "x_system"
+
+        without_repo = ext.extract(
+            app="gnome-terminal",
+            title="sunrise@drobot: ~/build",
+            url=None,
+            likely_mode="terminal",
+            activity_type="programming",
+            project="build@drobot",
+        )
+        assert without_repo.task_id == "unknown:programming"
+        assert without_repo.project is None
+
+    def test_branch_becomes_work_item_in_task_id(self):
+        from aw_coach.git_context import GitContext
+
+        ext = TaskSignalExtractor(TasksConfig())
+        task = ext.extract(
+            app="gnome-terminal",
+            title="git status",
+            url=None,
+            likely_mode="coding",
+            activity_type="programming",
+            git_ctx=GitContext(repo_name="x_system", branch="feature/2.7.1"),
+        )
+        assert task.task_id == "x_system:feature/2.7.1"
+        assert task.project == "x_system"
+        assert task.intent == "implement"
 
     def test_annotate_task_slices_prefers_git_repo(self):
         start = datetime(2026, 6, 11, 10, 0)
@@ -192,7 +311,7 @@ class TestTaskSignals:
         annotate_task_slices(slices, rules, TasksConfig())
 
         assert slices[1].semantic_project == "aw-coach"
-        assert slices[1].task_id.startswith("aw-coach:")
+        assert slices[1].task_id == "aw-coach"
 
     def test_browser_webmail_no_ssh_signal(self):
         ext = TaskSignalExtractor(TasksConfig())

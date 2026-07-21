@@ -206,6 +206,10 @@ class TasksConfig(BaseModel):
     project_roots: List[str] = []
     aliases: Dict[str, str] = {}
     branch_patterns: List[str] = ["feat/*", "fix/*", "issue-*"]
+    # Directory names too generic to act as a project identity (e.g. ~/build).
+    generic_dirs: List[str] = [
+        "build", "src", "doc", "docs", "log", "logs", "out", "dist", "tmp",
+    ]
     user_task_label: str = ""
     user_task_id: str = ""
     # Set by ``aw-coach task set``. Empty keeps backwards-compatible persistent

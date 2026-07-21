@@ -49,10 +49,40 @@ _ACTIVITY_TO_MODE = {
 _SUPPORT_ACTIVITY_TYPES = {"research", "ai_assisted"}
 
 
-def _normalize_project(project: Optional[str], config: TasksConfig) -> Optional[str]:
+def _normalize_project(
+    project: Optional[str],
+    config: TasksConfig,
+    git_ctx: Optional[GitContext] = None,
+) -> Optional[str]:
+    """Collapse project aliases/variants to one canonical identity.
+
+    Handles ``name@host`` suffixes and ``A / B`` compounds via aliases, and
+    refuses generic directory names (``build``, ``src`` ...) unless a git
+    repo name can vouch for them.
+    """
     if not project:
         return None
-    return config.aliases.get(project, project)
+    p = " ".join(str(project).split())
+    aliases = config.aliases
+    if p in aliases:
+        p = aliases[p]
+    elif " / " in p:
+        for segment in p.split(" / "):
+            segment = segment.strip()
+            if segment in aliases:
+                p = aliases[segment]
+                break
+    if "@" in p:
+        base = p.split("@", 1)[0]
+        if p in aliases:
+            p = aliases[p]
+        elif base in aliases:
+            p = aliases[base]
+        else:
+            p = base
+    if p.lower() in {d.lower() for d in config.generic_dirs}:
+        return git_ctx.repo_name if git_ctx and git_ctx.repo_name else None
+    return p or None
 
 
 def _parse_issue_from_url(url: str) -> Optional[Tuple[str, str, float]]:
@@ -107,10 +137,10 @@ def _parse_issue_from_url(url: str) -> Optional[Tuple[str, str, float]]:
     return None
 
 
-def _ssh_task_from_title(
+def _ssh_project_from_title(
     title: str, config: TasksConfig
-) -> Optional[Tuple[str, str, Optional[str], float]]:
-    """Derive task from a *remote* SSH terminal prompt user@host: cwd."""
+) -> Optional[Tuple[str, float]]:
+    """Derive a project hint from a *remote* SSH terminal prompt user@host: cwd."""
     parsed = TitleParser._parse_terminal_prompt(title)
     if parsed is None:
         return None
@@ -118,15 +148,12 @@ def _ssh_task_from_title(
     dir_name = TitleParser._cwd_to_dir(cwd)
     if not dir_name:
         return None
-    # Local prompts are handled by regular project/file signals
+    # Local prompts are handled by regular project signals
     local_host = socket.gethostname().lower()
     host_lower = host.lower()
     if host_lower == local_host or local_host.startswith(host_lower):
         return None
-    host_label = config.aliases.get(host, host)
-    tid = f"ssh:{host}:{dir_name}"
-    label = f"{dir_name}@{host_label}"
-    return tid, label, f"{dir_name}@{host}", _SSH_CONFIDENCE
+    return f"{dir_name}@{host}", _SSH_CONFIDENCE
 
 
 def _branch_task_id(
@@ -163,7 +190,9 @@ class TaskSignalExtractor:
         project: Optional[str] = None,
     ) -> WorkTask:
         evidence: List[TaskEvidence] = []
-        candidates: List[Tuple[str, str, Optional[str], str, float]] = []
+        # (task_id, label, project, confidence); WorkTask.intent always carries
+        # the mode-derived intent and never leaks into the task identity.
+        candidates: List[Tuple[str, str, Optional[str], float]] = []
 
         user_task_date = getattr(self.config, "user_task_date", None)
         user_override_active = not user_task_date or user_task_date == date.today().isoformat()
@@ -176,7 +205,6 @@ class TaskSignalExtractor:
                 self.config.user_task_id,
                 self.config.user_task_label,
                 _normalize_project(project, self.config),
-                "user_declared",
                 0.98,
             ))
             evidence.append(TaskEvidence("user", self.config.user_task_label, 0.98))
@@ -184,49 +212,50 @@ class TaskSignalExtractor:
         issue = _parse_issue_from_url(url or "")
         if issue:
             tid, label, conf = issue
-            candidates.append((tid, label, None, "issue", conf))
+            candidates.append((tid, label, None, conf))
             evidence.append(TaskEvidence("url", url or "", conf))
 
         if git_ctx and git_ctx.repo_name and not project:
             project = git_ctx.repo_name
-        project = _normalize_project(project, self.config)
 
         # Webmail-like browser titles (user@mail.com: subject) are not SSH prompts
         ssh_hit = None
-        if not TitleParser._is_browser(app):
-            ssh_hit = _ssh_task_from_title(title, self.config)
+        if not project and not TitleParser._is_browser(app):
+            ssh_hit = _ssh_project_from_title(title, self.config)
         if ssh_hit:
-            tid, label, proj, conf = ssh_hit
-            candidates.append((tid, label, proj, "ssh_remote", conf))
-            evidence.append(TaskEvidence("terminal", title, conf))
+            project_hint, ssh_conf = ssh_hit
+            project = project_hint
+            evidence.append(TaskEvidence("terminal", title, ssh_conf))
+
+        project = _normalize_project(project, self.config, git_ctx=git_ctx)
 
         if git_ctx and project:
             branch_hit = _branch_task_id(project, git_ctx.branch, self.config)
             if branch_hit:
                 tid, label, conf = branch_hit
-                candidates.append((tid, label, project, "git_branch", conf))
+                candidates.append((tid, label, project, conf))
                 evidence.append(TaskEvidence("git", git_ctx.branch or "", conf))
 
+        # Filenames are evidence only; opening a file is not a task switch.
         if project and filename:
-            tid = f"{project}:{filename}"
-            candidates.append((tid, f"{filename} ({project})", project, "file", 0.65))
             evidence.append(TaskEvidence("title", filename, 0.65))
 
-        intent = _MODE_TO_INTENT.get(likely_mode, "unknown")
         if project:
-            tid = f"{project}:{intent}"
-            candidates.append((tid, f"{project} — {intent}", project, intent, 0.45))
+            # Project known, work item unknown — identity stays at project level
+            # instead of degenerating to unknown:<activity>.
+            conf = ssh_hit[1] if ssh_hit else 0.5
+            candidates.append((project, project, project, conf))
 
         tid = f"unknown:{activity_type or 'unknown'}"
-        candidates.append((tid, activity_type or "unknown", None, "unknown", 0.2))
+        candidates.append((tid, activity_type or "unknown", None, 0.2))
 
-        best = max(candidates, key=lambda c: c[4])
+        best = max(candidates, key=lambda c: c[3])
         return WorkTask(
             task_id=best[0],
             label=best[1],
             project=best[2],
-            intent=best[3],
-            confidence=best[4],
+            intent=_MODE_TO_INTENT.get(likely_mode, "unknown"),
+            confidence=best[3],
             evidence=evidence,
         )
 

@@ -682,7 +682,8 @@ def test_task_rebuild_apply_writes_sessions(tmp_path):
     with Storage(cfg.db_path) as storage:
         rows = storage.get_task_timeline("2026-06-23")
     assert len(rows) == 1
-    assert rows[0]["label"].startswith("main.py")
+    assert rows[0]["task_id"] == "aw-coach"
+    assert rows[0]["label"] == "aw-coach"
 
 
 def test_task_confirm_persists_active_session_confirmation(tmp_path):
