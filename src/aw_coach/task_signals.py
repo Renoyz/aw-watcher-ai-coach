@@ -188,6 +188,7 @@ class TaskSignalExtractor:
         git_ctx: Optional[GitContext] = None,
         filename: Optional[str] = None,
         project: Optional[str] = None,
+        ssh_target: Optional[str] = None,
     ) -> WorkTask:
         evidence: List[TaskEvidence] = []
         # (task_id, label, project, confidence); WorkTask.intent always carries
@@ -220,12 +221,18 @@ class TaskSignalExtractor:
 
         # Webmail-like browser titles (user@mail.com: subject) are not SSH prompts
         ssh_hit = None
+        ssh_project_conf: Optional[float] = None
         if not project and not TitleParser._is_browser(app):
             ssh_hit = _ssh_project_from_title(title, self.config)
         if ssh_hit:
-            project_hint, ssh_conf = ssh_hit
+            project_hint, ssh_project_conf = ssh_hit
+            if ssh_target and _ssh_hosts_match(ssh_target, title):
+                # Two independent sources agree on the remote host.
+                ssh_project_conf = 0.85
             project = project_hint
-            evidence.append(TaskEvidence("terminal", title, ssh_conf))
+            evidence.append(TaskEvidence("terminal", title, ssh_project_conf))
+        if ssh_target:
+            evidence.append(TaskEvidence("ssh", ssh_target, 0.8))
 
         project = _normalize_project(project, self.config, git_ctx=git_ctx)
 
@@ -243,7 +250,7 @@ class TaskSignalExtractor:
         if project:
             # Project known, work item unknown — identity stays at project level
             # instead of degenerating to unknown:<activity>.
-            conf = ssh_hit[1] if ssh_hit else 0.6
+            conf = ssh_project_conf if ssh_project_conf is not None else 0.6
             candidates.append((project, project, project, conf))
 
         tid = f"unknown:{activity_type or 'unknown'}"
@@ -258,6 +265,24 @@ class TaskSignalExtractor:
             confidence=best[3],
             evidence=evidence,
         )
+
+
+def _ssh_target_host(ssh_target: str) -> str:
+    return ssh_target.split("@", 1)[-1].lower()
+
+
+def _ssh_hosts_match(ssh_target: str, title: str) -> bool:
+    """True when the ssh destination and the title prompt name the same host."""
+    parsed = TitleParser._parse_terminal_prompt(title)
+    if parsed is None:
+        return False
+    target_host = _ssh_target_host(ssh_target)
+    title_host = parsed[1].lower()
+    return (
+        target_host == title_host
+        or target_host.startswith(title_host + ".")
+        or title_host.startswith(target_host + ".")
+    )
 
 
 def resolve_slice_project(
@@ -340,6 +365,7 @@ def annotate_task_slices(slices, rules, config: TasksConfig) -> None:
             git_ctx=git_ctx,
             filename=ctx.filename,
             project=project,
+            ssh_target=getattr(s, "ssh_target", None),
         )
         task = fusion.resolve(candidate, duration_sec=s.duration)
         s.semantic_project = task.project

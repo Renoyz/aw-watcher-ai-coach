@@ -1101,6 +1101,8 @@ class CoachScheduler:
                 state.semantic_project = snapshot.git_repo
         if getattr(snapshot, "terminal_action", None):
             state.semantic_action = snapshot.terminal_action
+        if getattr(snapshot, "ssh_target", None):
+            state.ssh_target = snapshot.ssh_target
 
     @staticmethod
     def _copy_task_identity(source, target) -> None:
@@ -1184,6 +1186,7 @@ class CoachScheduler:
             git_ctx=git_ctx,
             filename=state.semantic_filename,
             project=state.semantic_project,
+            ssh_target=getattr(state, "ssh_target", None),
         )
         task = self._task_fusion.resolve(
             candidate,
@@ -1369,6 +1372,7 @@ class CoachScheduler:
             "url": state.current_url,
             "git_repo": state.git_repo,
             "git_branch": state.git_branch,
+            "ssh_target": getattr(state, "ssh_target", None),
             "semantic_project": state.semantic_project,
             "semantic_filename": state.semantic_filename,
             "likely_mode": state.likely_mode,

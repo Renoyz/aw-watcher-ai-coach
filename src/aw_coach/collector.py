@@ -42,6 +42,7 @@ class ActivitySlice:
     git_branch: Optional[str] = None
     terminal_command: Optional[str] = None
     terminal_action: Optional[str] = None
+    ssh_target: Optional[str] = None
     screen_context: Optional[str] = None
     semantic_project: Optional[str] = None
     task_id: Optional[str] = None
@@ -266,6 +267,7 @@ def _apply_context_data(s: ActivitySlice, data: Dict[str, Any]) -> None:
     s.git_branch = data.get("git_branch")
     s.terminal_command = data.get("terminal_command_summary") or data.get("terminal_command")
     s.terminal_action = data.get("terminal_action")
+    s.ssh_target = data.get("ssh_target") or None
 
 
 def _can_coalesce(previous: ActivitySlice, current: ActivitySlice) -> bool:
@@ -282,6 +284,7 @@ def _can_coalesce(previous: ActivitySlice, current: ActivitySlice) -> bool:
         "git_branch",
         "terminal_command",
         "terminal_action",
+        "ssh_target",
     )
     return all(getattr(previous, field) == getattr(current, field) for field in fields)
 

@@ -259,6 +259,53 @@ class TestTaskSignals:
         assert task.project == "x_system"
         assert task.intent == "implement"
 
+    def test_ssh_target_adds_evidence_without_identity_change(self):
+        ext = TaskSignalExtractor(TasksConfig())
+        task = ext.extract(
+            app="gnome-terminal",
+            title="htop",
+            url=None,
+            likely_mode="terminal",
+            activity_type="programming",
+            project="x_system",
+            ssh_target="sunrise@drobot",
+        )
+        assert task.task_id == "x_system"
+        ssh_ev = [e for e in task.evidence if e.source == "ssh"]
+        assert ssh_ev and ssh_ev[0].value == "sunrise@drobot"
+
+    def test_ssh_target_matching_title_host_boosts_confidence(self, monkeypatch):
+        monkeypatch.setattr(
+            "aw_coach.task_signals.socket.gethostname", lambda: "local-laptop"
+        )
+        ext = TaskSignalExtractor(TasksConfig())
+        task = ext.extract(
+            app="gnome-terminal",
+            title="sunrise@drobot: ~/x_system",
+            url=None,
+            likely_mode="terminal",
+            activity_type="programming",
+            ssh_target="sunrise@drobot",
+        )
+        assert task.task_id == "x_system"
+        assert task.confidence == 0.85
+
+    def test_ssh_target_mismatched_title_host_keeps_base_confidence(self, monkeypatch):
+        monkeypatch.setattr(
+            "aw_coach.task_signals.socket.gethostname", lambda: "local-laptop"
+        )
+        ext = TaskSignalExtractor(TasksConfig())
+        task = ext.extract(
+            app="gnome-terminal",
+            title="sunrise@drobot: ~/x_system",
+            url=None,
+            likely_mode="terminal",
+            activity_type="programming",
+            ssh_target="ops@other-host",
+        )
+        assert task.task_id == "x_system"
+        assert task.confidence == 0.7
+
     def test_conflicting_git_context_is_dropped_in_favor_of_title(self):
         start = datetime(2026, 6, 11, 10, 0)
         slices = [

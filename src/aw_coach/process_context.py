@@ -394,8 +394,11 @@ def capture_process_context(
     pid, comm, args = found
 
     cwd = _read_process_cwd(pid) if capture_cwd else None
+    ssh_target = parse_ssh_target(args) if comm.lower() == "ssh" else None
     git_repo = git_branch = None
-    if cwd and capture_git:
+    if cwd and capture_git and ssh_target is None:
+        # For ssh sessions the client's cwd is merely the *launch* directory;
+        # resolving git from it would attribute a local repo to remote work.
         try:
             from aw_coach.git_context import get_git_context_from_path
 
@@ -415,7 +418,7 @@ def capture_process_context(
         terminal_action=infer_action_from_command(comm, args),
         source_app=active_app,
         source_title=active_title,
-        ssh_target=parse_ssh_target(args) if comm.lower() == "ssh" else None,
+        ssh_target=ssh_target,
     )
 
 

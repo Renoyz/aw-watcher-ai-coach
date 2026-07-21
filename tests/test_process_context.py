@@ -281,3 +281,35 @@ class TestCaptureSshDetection:
 
         assert snapshot is not None
         assert snapshot.ssh_target is None
+
+
+class TestSshLaunchContext:
+    def test_ssh_session_does_not_resolve_local_git(self, monkeypatch):
+        from aw_coach.git_context import GitContext
+
+        procs = [
+            (1000, 1, "gnome-terminal-server", "gnome-terminal-server"),
+            (1001, 1000, "bash", "bash"),
+            (1002, 1001, "ssh", "ssh sunrise@drobot"),
+        ]
+        monkeypatch.setattr(
+            "aw_coach.process_context._get_user_processes", lambda: procs
+        )
+        monkeypatch.setattr(
+            "aw_coach.process_context._read_process_cwd",
+            lambda pid: "/home/yz/build/x_system",
+        )
+
+        def fail_git(cwd):
+            raise AssertionError("git must not be resolved for ssh sessions")
+
+        monkeypatch.setattr(
+            "aw_coach.git_context.get_git_context_from_path", fail_git
+        )
+
+        snapshot = capture_process_context(active_app="gnome-terminal")
+
+        assert snapshot.ssh_target == "sunrise@drobot"
+        assert snapshot.process_cwd == "/home/yz/build/x_system"
+        assert snapshot.git_repo is None
+        assert snapshot.git_branch is None
