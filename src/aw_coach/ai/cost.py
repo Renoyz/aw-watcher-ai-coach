@@ -35,6 +35,13 @@ class CostController:
     def __init__(self, config: CostConfig, storage: Storage):
         self.budget = config.monthly_budget_usd
         self.alert_thresholds = getattr(config, "alert_thresholds", [0.5, 0.8, 1.0])
+        self.model_pricing = {
+            model: {
+                "input": price.input_per_million / 1000,
+                "output": price.output_per_million / 1000,
+            }
+            for model, price in getattr(config, "model_pricing", {}).items()
+        }
         self.storage = storage
         self._alerts_sent: Set[float] = set()
 
@@ -55,7 +62,13 @@ class CostController:
     def track_call(
         self, model: str, input_tokens: int, output_tokens: int, operation: str
     ) -> float:
-        cost = estimate_operation_cost(model, input_tokens, output_tokens)
+        pricing = self.model_pricing.get(model)
+        cost = (
+            input_tokens / 1000 * pricing["input"]
+            + output_tokens / 1000 * pricing["output"]
+            if pricing is not None
+            else estimate_operation_cost(model, input_tokens, output_tokens)
+        )
         if not math.isfinite(cost):
             raise ValueError(
                 f"No pricing configured for model {model!r}; refusing inaccurate cost tracking"

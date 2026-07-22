@@ -140,7 +140,8 @@ class OpenAIBackend(AIBackend):
         slice_list = "\n".join(lines)
         return f"""You are a work efficiency assistant. Classify each activity slice below.
 
-Types: programming, writing, meeting, research, design, entertainment, admin, social, unknown
+Types: programming, terminal, ai_assisted, writing, meeting, communication,
+research, design, entertainment, admin, social, unknown
 
 Slices:
 {slice_list}

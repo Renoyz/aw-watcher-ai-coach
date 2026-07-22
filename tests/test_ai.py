@@ -58,6 +58,24 @@ class TestCostController:
         with pytest.raises(ValueError, match="No pricing configured"):
             cost_controller.track_call("custom-unpriced-model", 500, 100, "batch")
 
+    def test_custom_model_pricing_uses_per_million_units(self, storage):
+        from aw_coach.config import ModelPricing
+
+        config = CostConfig(
+            monthly_budget_usd=5,
+            model_pricing={
+                "vision-model": ModelPricing(
+                    input_per_million=2.0,
+                    output_per_million=4.0,
+                )
+            },
+        )
+        controller = CostController(config, storage)
+        cost = controller.track_call(
+            "vision-model", 1_000_000, 500_000, "vision"
+        )
+        assert cost == pytest.approx(4.0)
+
     def test_this_month_total(self, cost_controller, storage):
         storage.record_cost("gpt-4o-mini", 500, 100, 0.05, "op1")
         storage.record_cost("gpt-4o-mini", 300, 80, 0.03, "op2")

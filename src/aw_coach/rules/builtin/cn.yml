@@ -2,7 +2,7 @@ rules:
   # === 通信 & 会议 ===
   - name: feishu
     match_apps: ["lark", "feishu", "bytedance-feishu"]
-    default_type: meeting
+    default_type: communication
     confidence: 0.85
     sub_rules:
       - match_titles: ["飞书会议", "meeting", "视频会议"]
@@ -14,7 +14,7 @@ rules:
 
   - name: dingtalk
     match_apps: ["dingtalk", "钉钉"]
-    default_type: meeting
+    default_type: communication
     confidence: 0.85
     sub_rules:
       - match_titles: ["视频会议", "电话会议"]
@@ -23,7 +23,7 @@ rules:
 
   - name: wxwork
     match_apps: ["wxwork", "企业微信", "wecom"]
-    default_type: meeting
+    default_type: communication
     confidence: 0.80
     sub_rules:
       - match_titles: ["会议", "meeting"]

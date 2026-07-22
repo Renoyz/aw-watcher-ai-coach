@@ -6,15 +6,15 @@ rules:
     confidence: 0.90
     sub_rules:
       - match_titles: ["cursor agent", "agent", "composer", "generating", "applying", "copilot chat", "github copilot", "claude", "codex", "aider"]
-        type: programming
+        type: ai_assisted
         confidence: 0.95
-        weight: 1.0
+        weight: 0.9
 
   - name: ai_coding_agents
     match_apps: ["claude", "claude code", "codex", "openai codex", "aider", "github copilot", "copilot", "copilot chat", "cursor-agent", "cursor helper"]
-    default_type: programming
+    default_type: ai_assisted
     confidence: 0.95
-    weight: 1.0
+    weight: 0.9
 
   - name: intellij
     match_apps: ["idea", "idea64", "intellij", "pycharm", "webstorm", "goland", "clion", "rustrover", "android studio"]
@@ -44,13 +44,13 @@ rules:
   # === Terminals ===
   - name: terminal
     match_apps: ["terminal", "iterm2", "iterm", "konsole", "alacritty", "kitty", "wezterm", "gnome-terminal", "tilix", "hyper", "warp", "tabby"]
-    default_type: programming
+    default_type: terminal
     confidence: 0.85
     sub_rules:
       - match_titles: ["claude", "claude code", "codex", "aider", "copilot", "cursor agent"]
-        type: programming
+        type: ai_assisted
         confidence: 0.95
-        weight: 1.0
+        weight: 0.9
 
   - name: developer_tools
     match_apps: ["postman", "insomnia", "dbeaver", "datagrip", "tableplus", "pgadmin", "mongodb compass", "docker desktop", "lens", "kubernetes", "github desktop", "sourcetree", "fork", "gitkraken", "sublime merge"]
@@ -93,7 +93,15 @@ rules:
         weight: 0.9
 
       # --- Internal engineering tools ---
-      - match_urls: ["code.tars-ai.com", "xrobot-jenkins.tars-ai.com", "10.88.155.207:9004", "10.88.163.209:9004", "10.88.163.190:9004", "10.88.163.166:9004", "10.88.163.208:9004", "10.88.163.156:9004", "127.0.0.1:9004"]
+      - match_titles: ["x_hmi"]
+        type: admin
+        confidence: 0.88
+        weight: 0.3
+      - match_urls: ["10.88.155.207:9004", "10.88.163.209:9004", "10.88.163.190:9004", "10.88.163.166:9004", "10.88.163.208:9004", "10.88.163.156:9004", "127.0.0.1:9004"]
+        type: admin
+        confidence: 0.88
+        weight: 0.3
+      - match_urls: ["code.tars-ai.com", "xrobot-jenkins.tars-ai.com"]
         type: programming
         confidence: 0.82
         weight: 1.0
