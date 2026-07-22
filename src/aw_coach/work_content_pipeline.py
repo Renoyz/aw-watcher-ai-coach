@@ -78,6 +78,13 @@ def get_or_generate_work_content(
     if not rebuild and _cache_matches(cached_source, source, source_fingerprint):
         cached = storage.get_work_content_items_for_day(day)
         if cached:
+            try:
+                storage.set_scheduler_state(
+                    "diagnostic:work_content",
+                    json.dumps({"date": day, "mode": "cached", "reason": "fresh"}),
+                )
+            except Exception:
+                logger.debug("Work-content cache diagnostic failed", exc_info=True)
             return [dict(item) for item in cached]
     candidates = extract_work_content_from_screenshot_events(
         screenshot_rows, task_sessions=task_sessions

@@ -764,8 +764,14 @@ class ReportGenerator:
 
         best_day = max(range(len(daily_results)), key=lambda i: daily_results[i].focus_score)
         worst_day = min(range(len(daily_results)), key=lambda i: daily_results[i].focus_score)
-        best_date = (week_start + timedelta(days=best_day)).isoformat()
-        worst_date = (week_start + timedelta(days=worst_day)).isoformat()
+        best_date = (
+            daily_results[best_day].report_date
+            or week_start + timedelta(days=best_day)
+        ).isoformat()
+        worst_date = (
+            daily_results[worst_day].report_date
+            or week_start + timedelta(days=worst_day)
+        ).isoformat()
         best_score = daily_results[best_day].focus_score
         worst_score = daily_results[worst_day].focus_score
 

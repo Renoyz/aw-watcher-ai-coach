@@ -1532,6 +1532,7 @@ def weekly(start_date: Optional[str], ai_polish: bool, full: bool) -> None:
         day = week_start + timedelta(days=i)
         analysis = _get_analysis(day, config)
         if analysis and analysis.total_hours > 0:
+            analysis.report_date = day
             daily_results.append(analysis)
 
     if not daily_results:
@@ -3027,9 +3028,15 @@ def _replace_repair_hourly_events(collector, snapshot, config: Config, to_utc) -
     if not hasattr(collector, "client"):
         return
 
-    day_start = datetime.combine(snapshot.target, datetime.min.time())
+    slice_timezone = next(
+        (item.start.tzinfo for item in snapshot.slices if item.start.tzinfo is not None),
+        None,
+    )
+    day_start = datetime.combine(snapshot.target, datetime.min.time()).replace(
+        tzinfo=slice_timezone
+    )
     range_end = (
-        datetime.now()
+        datetime.now(slice_timezone)
         if snapshot.target == date_type.today()
         else day_start + timedelta(days=1)
     )

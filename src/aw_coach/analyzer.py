@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Dict, List, Optional, Tuple
 
 from aw_coach.collector import ActivitySlice
@@ -67,6 +67,7 @@ class AnalysisResult:
     focus_confidence: str = "low"
     focus_switch_source: str = "activity"
     hourly_metrics: List[HourlyFocusMetric] = field(default_factory=list)
+    report_date: Optional[date] = None
 
     def __post_init__(self) -> None:
         if self.continuous_focus_hours is None:
