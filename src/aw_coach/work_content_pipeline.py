@@ -78,17 +78,33 @@ def get_or_generate_work_content(
     if not rebuild and _cache_matches(cached_source, source, source_fingerprint):
         cached = storage.get_work_content_items_for_day(day)
         if cached:
+            try:
+                storage.set_scheduler_state(
+                    "diagnostic:work_content",
+                    json.dumps({"date": day, "mode": "cached", "reason": "fresh"}),
+                )
+            except Exception:
+                logger.debug("Work-content cache diagnostic failed", exc_info=True)
             return [dict(item) for item in cached]
     candidates = extract_work_content_from_screenshot_events(
         screenshot_rows, task_sessions=task_sessions
     )
     backend, cost_controller, rule_only = _backend_and_cost(config, storage)
+    diagnostic: Dict[str, Any] = {}
     items = finalize_work_content_items(
         candidates,
         backend=backend,
         rule_only=rule_only,
         cost_controller=cost_controller,
+        diagnostic=diagnostic,
     )
+    try:
+        storage.set_scheduler_state(
+            "diagnostic:work_content",
+            json.dumps({"date": day, **diagnostic}, ensure_ascii=False),
+        )
+    except Exception:
+        logger.debug("Work-content diagnostic persistence failed", exc_info=True)
     storage.replace_work_content_items_for_day(
         day,
         items,

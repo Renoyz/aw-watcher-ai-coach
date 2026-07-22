@@ -935,6 +935,8 @@ class TestScreenshotEventsStorage:
             http_status=200,
             latency_ms=1234,
             request_id="request-123",
+            input_tokens=321,
+            output_tokens=54,
         )
         row = storage.get_screenshot_events("2026-07-05")[0]
         assert row["vision_status"] == "ok"
@@ -942,6 +944,8 @@ class TestScreenshotEventsStorage:
         assert row["vision_http_status"] == 200
         assert row["vision_latency_ms"] == 1234
         assert row["vision_request_id"] == "request-123"
+        assert row["vision_input_tokens"] == 321
+        assert row["vision_output_tokens"] == 54
         assert storage.get_latest_screenshot_event()["id"] == event_id
 
     def test_stale_pending_vision_attempts_are_interrupted(self, storage):
@@ -1007,6 +1011,36 @@ class TestScreenshotEventsStorage:
 
 
 class TestTaskSessionLedger:
+    def test_replacement_rejects_overlapping_sessions(self, storage):
+        start = datetime(2026, 6, 23, 9, 0)
+        sessions = [
+            TaskSession(
+                task_id=f"task:{index}",
+                label=f"Task {index}",
+                project=None,
+                intent="implement",
+                started_at=start + timedelta(minutes=index * 5),
+                ended_at=start + timedelta(minutes=index * 5 + 10),
+                accumulated_sec=600,
+                outcome="progressed",
+            )
+            for index in range(2)
+        ]
+        with pytest.raises(ValueError, match="overlapping"):
+            storage.replace_task_sessions_for_day("2026-06-23", sessions)
+
+    def test_replacement_refuses_live_session(self, storage):
+        start = datetime(2026, 6, 23, 9, 0)
+        storage.upsert_task_session(TaskSession(
+            task_id="live",
+            label="Live",
+            project=None,
+            intent="implement",
+            started_at=start,
+        ))
+        with pytest.raises(RuntimeError, match="live task session"):
+            storage.replace_task_sessions_for_day("2026-06-23", [])
+
     def test_upsert_active_session_is_idempotent(self, storage):
         start = datetime(2026, 6, 23, 9, 0)
         session = TaskSession(

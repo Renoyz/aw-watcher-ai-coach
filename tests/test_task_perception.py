@@ -126,7 +126,7 @@ class TestTaskSignals:
         )
         assert task.task_id == "x_system"
         assert task.label == "x_system"
-        assert task.confidence == 0.7
+        assert task.confidence == 0.45
 
     def test_local_prompt_no_ssh_signal(self, monkeypatch):
         monkeypatch.setattr(
@@ -259,6 +259,53 @@ class TestTaskSignals:
         assert task.project == "x_system"
         assert task.intent == "implement"
 
+    def test_ssh_target_adds_evidence_without_identity_change(self):
+        ext = TaskSignalExtractor(TasksConfig())
+        task = ext.extract(
+            app="gnome-terminal",
+            title="htop",
+            url=None,
+            likely_mode="terminal",
+            activity_type="programming",
+            project="x_system",
+            ssh_target="sunrise@drobot",
+        )
+        assert task.task_id == "x_system"
+        ssh_ev = [e for e in task.evidence if e.source == "ssh"]
+        assert ssh_ev and ssh_ev[0].value == "sunrise@drobot"
+
+    def test_ssh_target_matching_title_host_boosts_confidence(self, monkeypatch):
+        monkeypatch.setattr(
+            "aw_coach.task_signals.socket.gethostname", lambda: "local-laptop"
+        )
+        ext = TaskSignalExtractor(TasksConfig())
+        task = ext.extract(
+            app="gnome-terminal",
+            title="sunrise@drobot: ~/x_system",
+            url=None,
+            likely_mode="terminal",
+            activity_type="programming",
+            ssh_target="sunrise@drobot",
+        )
+        assert task.task_id == "x_system"
+        assert task.confidence == 0.85
+
+    def test_ssh_target_mismatched_title_host_keeps_base_confidence(self, monkeypatch):
+        monkeypatch.setattr(
+            "aw_coach.task_signals.socket.gethostname", lambda: "local-laptop"
+        )
+        ext = TaskSignalExtractor(TasksConfig())
+        task = ext.extract(
+            app="gnome-terminal",
+            title="sunrise@drobot: ~/x_system",
+            url=None,
+            likely_mode="terminal",
+            activity_type="programming",
+            ssh_target="ops@other-host",
+        )
+        assert task.task_id == "x_system"
+        assert task.confidence == 0.45
+
     def test_conflicting_git_context_is_dropped_in_favor_of_title(self):
         start = datetime(2026, 6, 11, 10, 0)
         slices = [
@@ -353,8 +400,8 @@ class TestTaskSignals:
 
         annotate_task_slices(slices, rules, TasksConfig())
 
-        assert slices[1].semantic_project == "aw-coach"
-        assert slices[1].task_id == "aw-coach"
+        assert slices[1].semantic_project is None
+        assert slices[1].task_id == "unknown:research"
 
     def test_browser_webmail_no_ssh_signal(self):
         ext = TaskSignalExtractor(TasksConfig())
@@ -373,7 +420,7 @@ class TestTaskFusion:
         from aw_coach.task_models import WorkTask
 
         engine = TaskFusionEngine()
-        t1 = WorkTask("aw-coach", "aw-coach", "aw-coach", "implement", 0.65)
+        t1 = WorkTask("aw-coach", "aw-coach", "aw-coach", "implement", 0.8)
         r1 = engine.resolve(t1, 30)
         assert r1.task_id == "aw-coach"
 
@@ -401,19 +448,19 @@ class TestTaskFusion:
         from aw_coach.task_models import WorkTask
 
         engine = TaskFusionEngine()
-        engine.resolve(WorkTask("x_system", "x_system", "x_system", "implement", 0.7), 30)
+        engine.resolve(WorkTask("x_system", "x_system", "x_system", "implement", 0.8), 30)
 
         weak = WorkTask("unknown:programming", "programming", None, "unknown", 0.2)
         for _ in range(10):
             result = engine.resolve(weak, 60)
-        assert result.task_id == "x_system"
+        assert result.task_id == "unknown:programming"
 
     def test_reset_pending_discards_accumulated_time(self):
         from aw_coach.task_models import WorkTask
 
         engine = TaskFusionEngine()
-        engine.resolve(WorkTask("a", "a", "a", "implement", 0.6), 30)
-        candidate = WorkTask("b", "b", "b", "implement", 0.7)
+        engine.resolve(WorkTask("a", "a", "a", "implement", 0.8), 30)
+        candidate = WorkTask("b", "b", "b", "implement", 0.8)
         engine.resolve(candidate, 60)
         engine.reset_pending()  # AFK gap
         result = engine.resolve(candidate, 30)
@@ -424,13 +471,19 @@ class TestTaskFusion:
 
         engine = TaskFusionEngine()
         engine.resolve(
-            WorkTask("x_system:feature/2.7.1", "x_system (feature/2.7.1)", "x_system", "implement", 0.82),
+            WorkTask(
+                "x_system:feature/2.7.1",
+                "x_system (feature/2.7.1)",
+                "x_system",
+                "implement",
+                0.82,
+            ),
             30,
         )
         weaker = WorkTask("x_system", "x_system", "x_system", "research", 0.5)
         for _ in range(5):
             result = engine.resolve(weaker, 60)
-        assert result.task_id == "x_system:feature/2.7.1"
+        assert result.task_id == "x_system"
 
     def test_spinner_title_changes_do_not_switch_task(self):
         start = datetime(2026, 6, 11, 10, 0)
@@ -506,7 +559,7 @@ class TestTaskFusion:
         annotate_task_slices(slices, rules, TasksConfig())
 
         assert slices[1].task_id == "proj-a"
-        assert slices[3].task_id == "proj-a"
+        assert slices[3].task_id == "proj-b"
 
 
 class TestTaskTracker:

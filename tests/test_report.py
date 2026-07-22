@@ -433,3 +433,35 @@ class TestRuleSuggestions:
         suggestions = generate_rule_suggestions(analysis, visual_events=events)
 
         assert not any("13:00" in suggestion for suggestion in suggestions)
+
+
+def test_weekly_report_weights_scores_and_uses_task_switches(generator):
+    short = AnalysisResult(
+        total_hours=1,
+        effective_hours=1,
+        deep_work_hours=0,
+        focus_score=100,
+        productivity_score=100,
+        switch_count=100,
+        task_switch_count=1,
+        activity_breakdown={"programming": 1},
+        hourly_scores=[],
+        focus_confidence="high",
+    )
+    long = AnalysisResult(
+        total_hours=9,
+        effective_hours=9,
+        deep_work_hours=0,
+        focus_score=50,
+        productivity_score=50,
+        switch_count=200,
+        task_switch_count=2,
+        activity_breakdown={"programming": 9},
+        hourly_scores=[],
+        focus_confidence="high",
+    )
+    report = generator.generate_weekly(date(2026, 7, 20), [short, long])
+    assert "平均专注得分 | 55/100" in report
+    assert "总任务切换 | 3 次" in report
+    assert "总活动类型切换 | 300 次" in report
+    assert "2026-07-20" in report and "2026-07-21" in report

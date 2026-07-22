@@ -334,6 +334,27 @@ class TestMergeEvents:
         assert by_app["gnome-terminal"].git_repo == "x_system"
         assert by_app["kitty"].git_repo is None
 
+    def test_context_ssh_target_enriches_terminal_slices(self):
+        t0 = datetime(2026, 5, 30, 9, 0)
+        windows = [_make_window_event(t0, 120, "gnome-terminal", "ssh drobot")]
+        afk = [_make_afk_event(t0, 120, "not-afk")]
+        context = [{
+            "timestamp": t0,
+            "duration": timedelta(seconds=120),
+            "data": {
+                "schema_version": 2,
+                "type": "context_snapshot",
+                "source_app": "gnome-terminal",
+                "source_title": "ssh drobot",
+                "process_name": "ssh",
+                "ssh_target": "sunrise@drobot",
+            },
+        }]
+
+        slices = merge_events(windows, afk, context_events=context)
+
+        assert slices[0].ssh_target == "sunrise@drobot"
+
     def test_missing_context_bucket_does_not_fetch_events(self):
         class FakeClient:
             def __init__(self):

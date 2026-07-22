@@ -67,7 +67,7 @@ class TestAppExactMatch:
 
     def test_terminal(self, engine):
         r = engine.classify("gnome-terminal", "bash", None)
-        assert r.activity_type == "programming"
+        assert r.activity_type == "terminal"
 
     def test_intellij(self, engine):
         r = engine.classify("idea", "Main.java - myapp", None)
@@ -170,9 +170,13 @@ class TestChineseApps:
         r = engine.classify("Lark", "飞书会议 - Sprint Planning", None)
         assert r.activity_type == "meeting"
 
+    def test_feishu_chat_defaults_to_communication(self, engine):
+        r = engine.classify("Lark", "项目群聊", None)
+        assert r.activity_type == "communication"
+
     def test_dingtalk(self, engine):
         r = engine.classify("DingTalk", "工作通知", None)
-        assert r.activity_type == "meeting"
+        assert r.activity_type == "communication"
 
     def test_wechat(self, engine):
         r = engine.classify("WeChat", "聊天窗口", None)
@@ -204,22 +208,22 @@ class TestCommunicationApps:
 class TestAICodingAgentRules:
     def test_claude_code_app(self, engine):
         r = engine.classify("Claude Code", "project session", None)
-        assert r.activity_type == "programming"
+        assert r.activity_type == "ai_assisted"
         assert r.confidence >= 0.90
 
     def test_codex_terminal_session(self, engine):
         r = engine.classify("gnome-terminal", "codex --ask", None)
-        assert r.activity_type == "programming"
+        assert r.activity_type == "ai_assisted"
         assert r.confidence >= 0.90
 
     def test_aider_app(self, engine):
         r = engine.classify("aider", "main.py", None)
-        assert r.activity_type == "programming"
+        assert r.activity_type == "ai_assisted"
         assert r.confidence >= 0.90
 
     def test_cursor_agent_title(self, engine):
         r = engine.classify("Cursor", "Agent applying changes - repo", None)
-        assert r.activity_type == "programming"
+        assert r.activity_type == "ai_assisted"
         assert r.confidence >= 0.90
 
 

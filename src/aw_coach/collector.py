@@ -6,7 +6,28 @@ import socket
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
+
+
+def sanitize_web_url(value: Optional[str]) -> Optional[str]:
+    """Strip credentials and query secrets while preserving useful URL context."""
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlsplit(raw)
+        hostname = parsed.hostname or ""
+        if not parsed.scheme or not hostname:
+            return None
+        netloc = f"[{hostname}]" if ":" in hostname else hostname
+        if parsed.port is not None:
+            netloc = f"{netloc}:{parsed.port}"
+        fragment = parsed.fragment.split("?", 1)[0]
+        return urlunsplit((parsed.scheme, netloc, parsed.path, "", fragment))
+    except (TypeError, ValueError):
+        return None
 
 
 def _local_to_utc(dt: datetime) -> datetime:
@@ -42,6 +63,7 @@ class ActivitySlice:
     git_branch: Optional[str] = None
     terminal_command: Optional[str] = None
     terminal_action: Optional[str] = None
+    ssh_target: Optional[str] = None
     screen_context: Optional[str] = None
     semantic_project: Optional[str] = None
     task_id: Optional[str] = None
@@ -120,7 +142,7 @@ def merge_events(
             ),
             primary_app=str(win_data.get("app") or "unknown"),
             primary_title=str(win_data.get("title") or ""),
-            web_url=str(url) if url else None,
+            web_url=sanitize_web_url(str(url)) if url else None,
         )
         if context is not None and _context_applies(item, context["data"]):
             _apply_context_data(item, context["data"])
@@ -266,6 +288,7 @@ def _apply_context_data(s: ActivitySlice, data: Dict[str, Any]) -> None:
     s.git_branch = data.get("git_branch")
     s.terminal_command = data.get("terminal_command_summary") or data.get("terminal_command")
     s.terminal_action = data.get("terminal_action")
+    s.ssh_target = data.get("ssh_target") or None
 
 
 def _can_coalesce(previous: ActivitySlice, current: ActivitySlice) -> bool:
@@ -282,6 +305,7 @@ def _can_coalesce(previous: ActivitySlice, current: ActivitySlice) -> bool:
         "git_branch",
         "terminal_command",
         "terminal_action",
+        "ssh_target",
     )
     return all(getattr(previous, field) == getattr(current, field) for field in fields)
 
@@ -319,7 +343,7 @@ def _enrich_with_web_urls(
                 best_url = w["url"]
 
         if best_url:
-            s.web_url = best_url
+            s.web_url = sanitize_web_url(best_url)
 
 
 def _enrich_with_context_events(

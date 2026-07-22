@@ -14,7 +14,7 @@ from aw_coach.collector import ActivitySlice, DataCollector
 from aw_coach.config import Config
 from aw_coach.rules.engine import RuleEngine, RuleResult
 from aw_coach.task_models import TaskEvidence, TaskSession
-from aw_coach.task_signals import annotate_task_slices
+from aw_coach.task_signals import TRUSTED_TASK_CONFIDENCE, annotate_task_slices
 from aw_coach.task_tracker import ORPHAN_SEC
 from aw_coach.time_utils import parse_stored_timestamp
 
@@ -67,6 +67,9 @@ def build_task_sessions_from_slices(
         task_id = getattr(item, "task_id", None)
         label = getattr(item, "task_label", None)
         if not task_id or str(task_id).startswith("unknown:"):
+            finish_current()
+            continue
+        if float(getattr(item, "task_confidence", 0.0) or 0.0) < TRUSTED_TASK_CONFIDENCE:
             finish_current()
             continue
 
@@ -207,7 +210,7 @@ def _project_breakdown(
     sessions: List[TaskSession],
     effective_hours: float,
     *,
-    min_confidence: float = 0.55,
+    min_confidence: float = TRUSTED_TASK_CONFIDENCE,
 ) -> Dict[str, float]:
     totals: Dict[str, float] = defaultdict(float)
     for session in sessions:

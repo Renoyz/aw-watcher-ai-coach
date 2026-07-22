@@ -51,6 +51,8 @@ class VisionActivityResult:
     raw_response: str = ""
     request_id: str = ""
     latency_ms: int = 0
+    input_tokens: int = 0
+    output_tokens: int = 0
 
     def to_dict(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -60,6 +62,10 @@ class VisionActivityResult:
             data.pop("request_id", None)
         if not self.latency_ms:
             data.pop("latency_ms", None)
+        if not self.input_tokens:
+            data.pop("input_tokens", None)
+        if not self.output_tokens:
+            data.pop("output_tokens", None)
         return data
 
 
@@ -82,6 +88,8 @@ class VisionRequestError(RuntimeError):
         latency_ms: int = 0,
         request_id: str = "",
         raw_response: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
     ) -> None:
         super().__init__(code)
         self.code = code
@@ -89,6 +97,8 @@ class VisionRequestError(RuntimeError):
         self.latency_ms = max(0, int(latency_ms))
         self.request_id = str(request_id or "")
         self.raw_response = str(raw_response or "")[:32768]
+        self.input_tokens = max(0, int(input_tokens or 0))
+        self.output_tokens = max(0, int(output_tokens or 0))
 
 
 def build_headers(api_key: str) -> Dict[str, str]:
@@ -283,6 +293,19 @@ def extract_finish_reason(response: Dict[str, Any]) -> str:
     return str(reason or "")
 
 
+def extract_usage(response: Dict[str, Any]) -> tuple[int, int]:
+    usage = response.get("usage") or {}
+    if not isinstance(usage, dict):
+        return 0, 0
+    try:
+        return (
+            max(0, int(usage.get("prompt_tokens") or 0)),
+            max(0, int(usage.get("completion_tokens") or 0)),
+        )
+    except (TypeError, ValueError):
+        return 0, 0
+
+
 def resolve_api_key(explicit: str = "") -> Optional[str]:
     """Return only the explicitly configured vision credential.
 
@@ -349,6 +372,7 @@ class OpenAICompatibleVisionClient:
                 latency_ms=latency_ms,
                 request_id=request_id,
             ) from exc
+        input_tokens, output_tokens = extract_usage(response)
         try:
             result = normalize_vision_result(parse_vision_json(raw_response))
         except (json.JSONDecodeError, ValueError) as exc:
@@ -366,10 +390,14 @@ class OpenAICompatibleVisionClient:
                 latency_ms=latency_ms,
                 request_id=request_id,
                 raw_response=raw_response,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
             ) from exc
         result.raw_response = raw_response
         result.request_id = request_id
         result.latency_ms = latency_ms
+        result.input_tokens = input_tokens
+        result.output_tokens = output_tokens
         return result
 
 

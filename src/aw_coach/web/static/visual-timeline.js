@@ -4,8 +4,8 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
 const labels = {
-  programming: "开发", ai_assisted: "开发", writing: "写作", research: "调研",
-  meeting: "沟通", social: "社交", design: "设计", admin: "行政",
+  programming: "开发", ai_assisted: "AI 协作", terminal: "终端", writing: "写作", research: "调研",
+  meeting: "会议", communication: "沟通", social: "社交", design: "设计", admin: "行政",
   entertainment: "娱乐", unknown: "其他", sensitive: "其他"
 };
 

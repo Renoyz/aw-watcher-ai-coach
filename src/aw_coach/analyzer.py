@@ -4,14 +4,15 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field, replace
-from datetime import datetime, time, timedelta
+from datetime import date, datetime, time, timedelta
 from typing import Dict, List, Optional, Tuple
 
 from aw_coach.collector import ActivitySlice
 from aw_coach.config import AnalysisConfig
 from aw_coach.rules.engine import RuleResult
+from aw_coach.task_signals import TRUSTED_TASK_CONFIDENCE
 
-ANALYSIS_SCHEMA_VERSION = 6
+ANALYSIS_SCHEMA_VERSION = 7
 FOCUS_ANALYSIS_VERSION = 2
 TASK_COVERAGE_THRESHOLD = 0.60
 DEEP_WORK_TYPES = {"programming", "writing", "design", "research", "terminal"}
@@ -29,7 +30,7 @@ DEEP_RESEARCH_SITE_TYPES = {"docs", "repo", "pr", "issue"}
 _ACTIVITY_CLUSTERS = {
     "making": frozenset({"programming", "ai_assisted", "admin", "writing"}),
     "research": frozenset({"research"}),
-    "comm": frozenset({"meeting", "social"}),
+    "comm": frozenset({"meeting", "communication", "social"}),
 }
 
 
@@ -66,6 +67,7 @@ class AnalysisResult:
     focus_confidence: str = "low"
     focus_switch_source: str = "activity"
     hourly_metrics: List[HourlyFocusMetric] = field(default_factory=list)
+    report_date: Optional[date] = None
 
     def __post_init__(self) -> None:
         if self.continuous_focus_hours is None:
@@ -394,15 +396,20 @@ class PatternAnalyzer:
 
     @staticmethod
     def _task_key(s: ActivitySlice) -> Optional[str]:
+        confidence = float(getattr(s, "task_confidence", 0.0) or 0.0)
         task_id = getattr(s, "task_id", None)
-        if task_id and not str(task_id).startswith("unknown:"):
+        if (
+            confidence >= TRUSTED_TASK_CONFIDENCE
+            and task_id
+            and not str(task_id).startswith("unknown:")
+        ):
             return str(task_id)
         git_repo = getattr(s, "git_repo", None)
         if git_repo:
             git_branch = getattr(s, "git_branch", None) or ""
             return f"repo:{git_repo}:{git_branch}"
         project = getattr(s, "semantic_project", None)
-        if project:
+        if project and confidence >= TRUSTED_TASK_CONFIDENCE:
             return f"project:{project}"
         return None
 

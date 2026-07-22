@@ -24,10 +24,12 @@ class RuleResult:
 DEFAULT_WEIGHTS = {
     "programming": 1.0,
     "ai_assisted": 0.9,
+    "terminal": 0.8,
     "writing": 0.9,
     "design": 0.9,
     "research": 0.8,
     "meeting": 0.4,
+    "communication": 0.4,
     "admin": 0.3,
     "social": -0.2,
     "entertainment": -0.5,

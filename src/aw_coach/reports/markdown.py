@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
 from aw_coach.analyzer import AnalysisResult
@@ -560,7 +560,7 @@ class ReportGenerator:
 
     def _ai_collaboration_ratio(self, analysis: AnalysisResult) -> Optional[str]:
         breakdown = analysis.activity_breakdown
-        ai_h = breakdown.get("ai_assisted", 0.0)
+        ai_h = breakdown.get("ai_assisted", 0.0) + breakdown.get("terminal", 0.0)
         prog_h = breakdown.get("programming", 0.0)
         total = ai_h + prog_h
         if total <= 0:
@@ -746,11 +746,16 @@ class ReportGenerator:
         ]
 
         total_effective = sum(a.effective_hours for a in daily_results)
-        avg_focus = int(sum(a.focus_score for a in daily_results) / len(daily_results))
-        avg_productivity = int(
-            sum(a.productivity_score for a in daily_results) / len(daily_results)
-        )
-        total_switches = sum(a.switch_count for a in daily_results)
+        scored = [a for a in daily_results if a.focus_confidence != "low"] or daily_results
+        scored_hours = sum(a.effective_hours for a in scored)
+        avg_focus = int(round(sum(
+            a.focus_score * a.effective_hours for a in scored
+        ) / scored_hours)) if scored_hours else 0
+        avg_productivity = int(round(sum(
+            a.productivity_score * a.effective_hours for a in scored
+        ) / scored_hours)) if scored_hours else 0
+        total_activity_switches = sum(a.switch_count for a in daily_results)
+        total_task_switches = sum(a.task_switch_count for a in daily_results)
 
         merged_breakdown: Dict[str, float] = defaultdict(float)
         for result in daily_results:
@@ -759,6 +764,16 @@ class ReportGenerator:
 
         best_day = max(range(len(daily_results)), key=lambda i: daily_results[i].focus_score)
         worst_day = min(range(len(daily_results)), key=lambda i: daily_results[i].focus_score)
+        best_date = (
+            daily_results[best_day].report_date
+            or week_start + timedelta(days=best_day)
+        ).isoformat()
+        worst_date = (
+            daily_results[worst_day].report_date
+            or week_start + timedelta(days=worst_day)
+        ).isoformat()
+        best_score = daily_results[best_day].focus_score
+        worst_score = daily_results[worst_day].focus_score
 
         breakdown_lines = []
         max_hours = max(merged_breakdown.values()) if merged_breakdown else 1
@@ -771,13 +786,13 @@ class ReportGenerator:
             effective_hours=total_effective,
             deep_work_hours=sum(a.deep_work_hours for a in daily_results),
             focus_score=avg_focus,
-            switch_count=total_switches,
+            switch_count=total_activity_switches,
             activity_breakdown=dict(merged_breakdown),
             hourly_scores=[],
             analysis_version=newest_version,
             task_coverage=(
-                sum(item.task_coverage for item in daily_results)
-                / len(daily_results)
+                sum(item.task_coverage * item.effective_hours for item in daily_results)
+                / total_effective if total_effective else 0.0
             ),
             focus_confidence=(
                 "low"
@@ -791,6 +806,7 @@ class ReportGenerator:
                 if all(item.focus_switch_source == "task" for item in daily_results)
                 else "activity"
             ),
+            task_switch_count=total_task_switches,
         )
 
         return f"""# 周报 - {week_start.isoformat()} 起
@@ -802,7 +818,8 @@ class ReportGenerator:
 | 有效工作总时长 | {total_effective:.1f}h |
 | 平均专注得分 | {avg_focus}/100 |
 | 平均生产力得分 | {avg_productivity}/100 |
-| 总任务切换 | {total_switches} 次 |
+| 总任务切换 | {total_task_switches} 次 |
+| 总活动类型切换 | {total_activity_switches} 次 |
 | 工作天数 | {len(daily_results)} 天 |
 
 ## 时间分布（周累计）
@@ -811,8 +828,8 @@ class ReportGenerator:
 
 ## 最佳/最差工作日
 
-- 最佳: Day {best_day + 1} (专注度 {daily_results[best_day].focus_score}/100)
-- 最差: Day {worst_day + 1} (专注度 {daily_results[worst_day].focus_score}/100)
+- 最佳: {best_date} (专注度 {best_score}/100)
+- 最差: {worst_date} (专注度 {worst_score}/100)
 
 ## 建议
 
@@ -846,9 +863,9 @@ class ReportGenerator:
                 pass
 
         suggestions = []
-        avg_switches = sum(a.switch_count for a in daily_results) / len(daily_results)
+        avg_switches = sum(a.task_switch_count for a in daily_results) / len(daily_results)
 
-        if avg_switches > 50:
+        if avg_switches > 10:
             suggestions.append(
                 f"平均每天切换 {avg_switches:.0f} 次，优先找出反复恢复上下文的任务。"
             )
