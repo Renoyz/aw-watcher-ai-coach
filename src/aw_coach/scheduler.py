@@ -850,7 +850,22 @@ class CoachScheduler:
                     http_status=result.vision_http_status,
                     latency_ms=result.vision_latency_ms,
                     request_id=result.vision_request_id,
+                    input_tokens=result.vision_input_tokens,
+                    output_tokens=result.vision_output_tokens,
                 )
+                if result.vision_input_tokens or result.vision_output_tokens:
+                    from aw_coach.ai.cost import CostController
+                    try:
+                        CostController(self.config.cost, worker_storage).track_call(
+                            self.config.vision.model,
+                            result.vision_input_tokens,
+                            result.vision_output_tokens,
+                            "vision",
+                        )
+                    except ValueError:
+                        logger.info(
+                            "Vision usage recorded but model pricing is unconfigured"
+                        )
             return result, diff_reference
         finally:
             worker_storage.close()
@@ -891,16 +906,6 @@ class CoachScheduler:
                 rule,
                 screenshot_result,
             )
-            input_tokens = int(getattr(screenshot_result, "vision_input_tokens", 0) or 0)
-            output_tokens = int(getattr(screenshot_result, "vision_output_tokens", 0) or 0)
-            if input_tokens or output_tokens:
-                from aw_coach.ai.cost import CostController
-                try:
-                    CostController(self.config.cost, self.storage).track_call(
-                        self.config.vision.model, input_tokens, output_tokens, "vision"
-                    )
-                except ValueError:
-                    logger.info("Vision usage recorded but model pricing is unconfigured")
         except Exception:
             logger.debug("Screenshot event persistence failed", exc_info=True)
 

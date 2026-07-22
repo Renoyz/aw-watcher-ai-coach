@@ -2388,11 +2388,13 @@ class Storage:
         http_status: Optional[int] = None,
         latency_ms: Optional[int] = None,
         request_id: str = "",
+        input_tokens: int = 0,
+        output_tokens: int = 0,
     ) -> bool:
         cursor = self._conn.execute(
             "UPDATE screenshot_events SET vision_json = ?, vision_status = ?, "
             "vision_error_code = ?, vision_http_status = ?, vision_latency_ms = ?, "
-            "vision_request_id = ? "
+            "vision_request_id = ?, vision_input_tokens = ?, vision_output_tokens = ? "
             "WHERE id = ?",
             (
                 json.dumps(
@@ -2404,6 +2406,8 @@ class Storage:
                 http_status,
                 latency_ms,
                 request_id or "",
+                max(0, int(input_tokens or 0)),
+                max(0, int(output_tokens or 0)),
                 event_id,
             ),
         )

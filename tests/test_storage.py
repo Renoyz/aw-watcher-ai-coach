@@ -935,6 +935,8 @@ class TestScreenshotEventsStorage:
             http_status=200,
             latency_ms=1234,
             request_id="request-123",
+            input_tokens=321,
+            output_tokens=54,
         )
         row = storage.get_screenshot_events("2026-07-05")[0]
         assert row["vision_status"] == "ok"
@@ -942,6 +944,8 @@ class TestScreenshotEventsStorage:
         assert row["vision_http_status"] == 200
         assert row["vision_latency_ms"] == 1234
         assert row["vision_request_id"] == "request-123"
+        assert row["vision_input_tokens"] == 321
+        assert row["vision_output_tokens"] == 54
         assert storage.get_latest_screenshot_event()["id"] == event_id
 
     def test_stale_pending_vision_attempts_are_interrupted(self, storage):
