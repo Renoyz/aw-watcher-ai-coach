@@ -83,12 +83,21 @@ def get_or_generate_work_content(
         screenshot_rows, task_sessions=task_sessions
     )
     backend, cost_controller, rule_only = _backend_and_cost(config, storage)
+    diagnostic: Dict[str, Any] = {}
     items = finalize_work_content_items(
         candidates,
         backend=backend,
         rule_only=rule_only,
         cost_controller=cost_controller,
+        diagnostic=diagnostic,
     )
+    try:
+        storage.set_scheduler_state(
+            "diagnostic:work_content",
+            json.dumps({"date": day, **diagnostic}, ensure_ascii=False),
+        )
+    except Exception:
+        logger.debug("Work-content diagnostic persistence failed", exc_info=True)
     storage.replace_work_content_items_for_day(
         day,
         items,

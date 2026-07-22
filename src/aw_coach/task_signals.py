@@ -13,7 +13,12 @@ from aw_coach.context_parser import TitleParser
 from aw_coach.git_context import GitContext
 from aw_coach.task_models import TaskEvidence, WorkTask
 
-_SSH_CONFIDENCE = 0.7
+TRUSTED_TASK_CONFIDENCE = 0.75
+_SSH_CONFIDENCE = 0.45
+_INVALID_PROJECT_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}|\d+\s+done\]?\s*\[?\d+\s+ongoing)$",
+    re.IGNORECASE,
+)
 
 _MODE_TO_INTENT = {
     "coding": "implement",
@@ -25,6 +30,7 @@ _MODE_TO_INTENT = {
     "building": "build",
     "deploying": "deploy",
     "meeting": "meeting",
+    "communication": "chatting",
     "chatting": "communicate",
     "ai_coding": "implement",
     "editing": "implement",
@@ -63,6 +69,8 @@ def _normalize_project(
     if not project:
         return None
     p = " ".join(str(project).split())
+    if _INVALID_PROJECT_RE.fullmatch(p.strip("[]")):
+        return None
     aliases = config.aliases
     if p in aliases:
         p = aliases[p]
@@ -169,7 +177,7 @@ def _branch_task_id(
         elif branch == pattern:
             return f"{project}:{branch}", f"{project} ({branch})", 0.82
     if "/" in branch or branch.startswith("issue-"):
-        return f"{project}:{branch}", f"{project} ({branch})", 0.75
+        return f"{project}:{branch}", f"{project} ({branch})", 0.82
     return None
 
 
@@ -250,7 +258,13 @@ class TaskSignalExtractor:
         if project:
             # Project known, work item unknown — identity stays at project level
             # instead of degenerating to unknown:<activity>.
-            conf = ssh_project_conf if ssh_project_conf is not None else 0.6
+            from_repo_url = bool(url and self._parser._url_to_project(url) == project)
+            if git_ctx and git_ctx.repo_name:
+                conf = 0.82
+            elif from_repo_url:
+                conf = 0.80
+            else:
+                conf = ssh_project_conf if ssh_project_conf is not None else 0.45
             candidates.append((project, project, project, conf))
 
         tid = f"unknown:{activity_type or 'unknown'}"
@@ -332,7 +346,7 @@ def annotate_task_slices(slices, rules, config: TasksConfig) -> None:
             previous_end is not None
             and (s.start - previous_end).total_seconds() > 300
         ):
-            fusion.reset_pending()
+            fusion.clear_confirmed()
         previous_end = s.end
         if s.is_afk:
             # AFK slices are excluded from session building; their titles are

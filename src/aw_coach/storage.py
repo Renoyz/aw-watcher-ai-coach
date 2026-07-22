@@ -19,7 +19,7 @@ from aw_coach.private_permissions import (
 from aw_coach.task_models import TaskSession, WorkContent, stable_session_uid, task_local_date
 from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
 
-SCHEMA_VERSION = 20
+SCHEMA_VERSION = 21
 
 INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
 MESSAGE_STATUSES = frozenset({"unread", "read"})
@@ -421,6 +421,20 @@ class Storage:
                 if locked_version < 20:
                     self._migrate_report_documents()
                     self._conn.execute("PRAGMA user_version = 20")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        if version < 21:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                self._add_column_if_missing(
+                    "screenshot_events", "vision_input_tokens", "INTEGER NOT NULL DEFAULT 0"
+                )
+                self._add_column_if_missing(
+                    "screenshot_events", "vision_output_tokens", "INTEGER NOT NULL DEFAULT 0"
+                )
+                self._conn.execute("PRAGMA user_version = 21")
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
@@ -2294,14 +2308,17 @@ class Storage:
         vision_http_status: Optional[int] = None,
         vision_latency_ms: Optional[int] = None,
         vision_request_id: str = "",
+        vision_input_tokens: int = 0,
+        vision_output_tokens: int = 0,
     ) -> int:
         cursor = self._conn.execute(
             "INSERT INTO screenshot_events "
             "(timestamp, app, title, activity_type, confidence, trigger_reason, "
             "diff_ratio, content_type, brightness, ocr_text, state_snapshot_id, "
             "vision_json, vision_status, vision_error_code, vision_http_status, "
-            "vision_latency_ms, vision_request_id) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            "vision_latency_ms, vision_request_id, vision_input_tokens, "
+            "vision_output_tokens) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 timestamp,
                 app or "",
@@ -2323,6 +2340,8 @@ class Storage:
                 vision_http_status,
                 vision_latency_ms,
                 vision_request_id or "",
+                max(0, int(vision_input_tokens or 0)),
+                max(0, int(vision_output_tokens or 0)),
             ),
         )
         self._conn.commit()
@@ -2334,7 +2353,8 @@ class Storage:
             "SELECT id, timestamp, app, title, activity_type, confidence, "
             "trigger_reason, diff_ratio, content_type, brightness, ocr_text, "
             "state_snapshot_id, vision_json, vision_status, vision_error_code, "
-            "vision_http_status, vision_latency_ms, vision_request_id, created_at "
+            "vision_http_status, vision_latency_ms, vision_request_id, "
+            "vision_input_tokens, vision_output_tokens, created_at "
             "FROM screenshot_events WHERE substr(timestamp, 1, 10) = ? "
             "ORDER BY timestamp ASC, id ASC LIMIT ?",
             (day, limit),
@@ -2394,7 +2414,8 @@ class Storage:
         row = self._conn.execute(
             "SELECT id, timestamp, app, title, vision_json, vision_status, "
             "vision_error_code, vision_http_status, vision_latency_ms, "
-            "vision_request_id, created_at FROM screenshot_events "
+            "vision_request_id, vision_input_tokens, vision_output_tokens, created_at "
+            "FROM screenshot_events "
             "ORDER BY timestamp DESC, id DESC LIMIT 1"
         ).fetchone()
         if row is None:
@@ -2712,9 +2733,19 @@ class Storage:
             self._conn.rollback()
             raise
 
-    def replace_task_sessions_for_day(self, day: str, sessions: List[TaskSession]) -> None:
+    def replace_task_sessions_for_day(
+        self, day: str, sessions: List[TaskSession], *, allow_active: bool = False
+    ) -> None:
+        self._validate_task_sessions(sessions)
+        if not allow_active:
+            active = self._conn.execute(
+                "SELECT 1 FROM task_sessions WHERE local_date = ? "
+                "AND outcome = 'in_progress' AND ended_at IS NULL LIMIT 1", (day,)
+            ).fetchone()
+            if active is not None:
+                raise RuntimeError(f"refusing to replace {day}: a live task session is active")
         try:
-            self._conn.execute("BEGIN")
+            self._conn.execute("BEGIN IMMEDIATE")
             self._conn.execute(
                 "DELETE FROM task_sessions WHERE local_date = ?", (day,)
             )
@@ -2725,6 +2756,22 @@ class Storage:
         except Exception:
             self._conn.rollback()
             raise
+
+    @staticmethod
+    def _validate_task_sessions(sessions: List[TaskSession]) -> None:
+        intervals = []
+        for session in sessions:
+            end = session.ended_at or session.last_observed_at
+            if end is None or end < session.started_at:
+                raise ValueError("replacement sessions require a valid closed interval")
+            elapsed = max(0.0, (end - session.started_at).total_seconds())
+            if session.accumulated_sec > elapsed + 1.0:
+                raise ValueError("task session accumulated time exceeds its interval")
+            intervals.append((session.started_at, end))
+        intervals.sort(key=lambda item: item[0])
+        for previous, current in zip(intervals, intervals[1:]):
+            if current[0] < previous[1]:
+                raise ValueError("task replacement contains overlapping sessions")
 
     def _upsert_task_session_no_commit(self, session: TaskSession) -> None:
         self._conn.execute(

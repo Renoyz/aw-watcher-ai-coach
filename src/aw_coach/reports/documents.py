@@ -159,8 +159,13 @@ def build_weekly_facts(daily_results: Sequence[AnalysisResult]) -> List[ReportFa
         item for item in daily_results if item.analysis_version == newest_version
     ]
     total_effective = sum(item.effective_hours for item in comparable)
-    average_focus = sum(item.focus_score for item in comparable) / len(comparable)
-    total_switches = sum(item.switch_count for item in comparable)
+    scored = [item for item in comparable if item.focus_confidence != "low"] or comparable
+    scored_hours = sum(item.effective_hours for item in scored)
+    average_focus = (
+        sum(item.focus_score * item.effective_hours for item in scored) / scored_hours
+        if scored_hours else 0.0
+    )
+    total_switches = sum(item.task_switch_count for item in comparable)
     builder = _FactBuilder()
     builder.add(
         "metric",
@@ -180,7 +185,7 @@ def build_weekly_facts(daily_results: Sequence[AnalysisResult]) -> List[ReportFa
     )
     builder.add(
         "metric",
-        f"本周活动切换 {total_switches} 次",
+        f"本周任务切换 {total_switches} 次",
         "medium",
         ["analysis:weekly:switches"],
         float(total_switches),

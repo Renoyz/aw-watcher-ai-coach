@@ -891,6 +891,16 @@ class CoachScheduler:
                 rule,
                 screenshot_result,
             )
+            input_tokens = int(getattr(screenshot_result, "vision_input_tokens", 0) or 0)
+            output_tokens = int(getattr(screenshot_result, "vision_output_tokens", 0) or 0)
+            if input_tokens or output_tokens:
+                from aw_coach.ai.cost import CostController
+                try:
+                    CostController(self.config.cost, self.storage).track_call(
+                        self.config.vision.model, input_tokens, output_tokens, "vision"
+                    )
+                except ValueError:
+                    logger.info("Vision usage recorded but model pricing is unconfigured")
         except Exception:
             logger.debug("Screenshot event persistence failed", exc_info=True)
 
@@ -934,6 +944,8 @@ class CoachScheduler:
             vision_request_id=getattr(
                 screenshot_result, "vision_request_id", ""
             ),
+            vision_input_tokens=getattr(screenshot_result, "vision_input_tokens", 0),
+            vision_output_tokens=getattr(screenshot_result, "vision_output_tokens", 0),
             state_snapshot_id=None,
         )
         return int(event_id)
@@ -1448,9 +1460,8 @@ class CoachScheduler:
         if (now - first_seen).total_seconds() < required_seconds:
             return
 
-        sent_key = f"task_confirm_sent:{state.task_id}"
-        elapsed = self._notification_gate.seconds_since(sent_key, now)
-        if elapsed is not None and elapsed < 3600:
+        sent_key = f"task_confirm_sent:{now.date().isoformat()}:{state.task_id}"
+        if self.storage.get_scheduler_state(sent_key) == "1":
             return
 
         result = self._deliver_message(
@@ -1469,6 +1480,7 @@ class CoachScheduler:
             return
         self._notification_gate.record_event(sent_key, now)
         self._persist_notification_gate()
+        self.storage.set_scheduler_state(sent_key, "1")
         self._task_confirm_count += 1
         try:
             self.storage.set_scheduler_state(
@@ -1618,7 +1630,7 @@ class CoachScheduler:
     ) -> str:
         subject = task_id or " ".join(evidence.lower().split())
         digest = hashlib.sha256(subject.encode("utf-8")).hexdigest()[:20]
-        return f"{signal_type}:{digest}"
+        return f"{signal_type}:{digest}:{date.today().isoformat()}"
 
     @staticmethod
     def _to_local_naive(value: datetime) -> datetime:
@@ -3135,7 +3147,7 @@ class CoachScheduler:
             and self.config.ai.backend != "rule_only"
             and (final or deliver)
         )
-        if self.config.tasks.enabled:
+        if self.config.tasks.enabled and report_date < date.today():
             try:
                 self.storage.replace_task_sessions_for_day(
                     report_date.isoformat(), snapshot.task_sessions

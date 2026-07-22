@@ -215,6 +215,7 @@ class TasksConfig(BaseModel):
     # Directory names too generic to act as a project identity (e.g. ~/build).
     generic_dirs: List[str] = [
         "build", "src", "doc", "docs", "log", "logs", "out", "dist", "tmp",
+        "config", "sys", "download", "downloads", "下载",
     ]
     # Medium-strength candidates must persist this long (slice seconds)
     # before a task switch is confirmed.
@@ -305,9 +306,22 @@ class AIConfig(BaseModel):
         return v
 
 
+class ModelPricing(BaseModel):
+    input_per_million: float
+    output_per_million: float
+
+    @field_validator("input_per_million", "output_per_million")
+    @classmethod
+    def validate_price(cls, v: float) -> float:
+        if not math.isfinite(v) or v < 0:
+            raise ValueError("model prices must be finite and non-negative")
+        return v
+
+
 class CostConfig(BaseModel):
     monthly_budget_usd: float = 2.86  # ~¥20/month at 2026-06 exchange rate
     alert_thresholds: List[float] = [0.5, 0.8, 1.0]
+    model_pricing: Dict[str, ModelPricing] = {}
 
     @field_validator("monthly_budget_usd")
     @classmethod

@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from aw_coach.git_context import GitContext
 from aw_coach.process_context import (
     _find_terminal_foreground_cmd,
     _parse_ps_output,
@@ -192,8 +193,6 @@ class TestCaptureProcessContext:
         assert called is False
 
     def test_captures_cwd_git_and_summary(self, monkeypatch):
-        from aw_coach.git_context import GitContext
-
         procs = [
             (1000, 1, "gnome-terminal-server", "gnome-terminal-server"),
             (1001, 1000, "bash", "bash"),
@@ -285,8 +284,6 @@ class TestCaptureSshDetection:
 
 class TestSshLaunchContext:
     def test_ssh_session_does_not_resolve_local_git(self, monkeypatch):
-        from aw_coach.git_context import GitContext
-
         procs = [
             (1000, 1, "gnome-terminal-server", "gnome-terminal-server"),
             (1001, 1000, "bash", "bash"),

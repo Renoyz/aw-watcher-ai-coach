@@ -113,6 +113,8 @@ def test_persist_screenshot_event_writes_expected_metadata():
         vision_http_status=None,
         vision_latency_ms=None,
         vision_request_id="",
+        vision_input_tokens=0,
+        vision_output_tokens=0,
         state_snapshot_id=None,
     )
 

@@ -652,7 +652,7 @@ def test_task_rebuild_dry_run_does_not_write(tmp_path):
         assert storage.get_task_timeline("2026-06-23") == []
 
 
-def test_task_rebuild_apply_writes_sessions(tmp_path):
+def test_task_rebuild_does_not_persist_title_only_project(tmp_path):
     cfg = SimpleNamespace(
         db_path=tmp_path / "coach.db",
         tasks=TasksConfig(),
@@ -681,9 +681,7 @@ def test_task_rebuild_apply_writes_sessions(tmp_path):
     assert result.exit_code == 0
     with Storage(cfg.db_path) as storage:
         rows = storage.get_task_timeline("2026-06-23")
-    assert len(rows) == 1
-    assert rows[0]["task_id"] == "aw-coach"
-    assert rows[0]["label"] == "aw-coach"
+    assert rows == []
 
 
 def test_task_confirm_persists_active_session_confirmation(tmp_path):

@@ -17,6 +17,7 @@ class TaskFusionState:
     confirmed_confidence: float = 0.0
     pending_task_id: Optional[str] = None
     pending_sec: float = 0.0
+    neutral_sec: float = 0.0
 
 
 class TaskFusionEngine:
@@ -29,7 +30,8 @@ class TaskFusionEngine:
     """
 
     STRONG_CONFIDENCE = 0.9
-    MEDIUM_CONFIDENCE = 0.5
+    MEDIUM_CONFIDENCE = 0.75
+    MAX_NEUTRAL_CARRY_SECONDS = 180.0
 
     def __init__(self, confirm_seconds: float = 75.0) -> None:
         self.confirm_seconds = confirm_seconds
@@ -60,9 +62,13 @@ class TaskFusionEngine:
         self._state.pending_task_id = None
         self._state.pending_sec = 0.0
 
+    def clear_confirmed(self) -> None:
+        self._state = TaskFusionState()
+
     def resolve(self, candidate: WorkTask, duration_sec: float = 0.0) -> WorkTask:
         if self._state.confirmed_task_id is None:
-            self._confirm(candidate)
+            if candidate.confidence >= self.MEDIUM_CONFIDENCE:
+                self._confirm(candidate)
             return candidate
 
         if candidate.task_id == self._state.confirmed_task_id:
@@ -70,6 +76,13 @@ class TaskFusionEngine:
             if candidate.confidence > self._state.confirmed_confidence:
                 self._confirm(candidate)
                 return candidate
+            if candidate.confidence < self.MEDIUM_CONFIDENCE:
+                self._state.neutral_sec += max(0.0, duration_sec)
+                if self._state.neutral_sec > self.MAX_NEUTRAL_CARRY_SECONDS:
+                    self.clear_confirmed()
+                    return candidate
+            else:
+                self._state.neutral_sec = 0.0
             return self._confirmed_task()
 
         # Same project, weaker candidate — keep the confirmed task (jitter).
@@ -81,11 +94,19 @@ class TaskFusionEngine:
             and candidate.project == self._state.confirmed_project
             and candidate.confidence < self._state.confirmed_confidence
         ):
+            self._state.neutral_sec += max(0.0, duration_sec)
+            if self._state.neutral_sec > self.MAX_NEUTRAL_CARRY_SECONDS:
+                self.clear_confirmed()
+                return candidate
             return self._confirmed_task()
 
         # Weak signals never drive a switch on their own.
         if candidate.confidence < self.MEDIUM_CONFIDENCE:
             self.reset_pending()
+            self._state.neutral_sec += max(0.0, duration_sec)
+            if self._state.neutral_sec > self.MAX_NEUTRAL_CARRY_SECONDS:
+                self.clear_confirmed()
+                return candidate
             return self._confirmed_task()
 
         # Strong signals (user_declared, issue/MR) switch immediately.
@@ -115,6 +136,7 @@ class TaskFusionEngine:
         self._state.confirmed_project = task.project
         self._state.confirmed_intent = task.intent
         self._state.confirmed_confidence = task.confidence
+        self._state.neutral_sec = 0.0
 
     def _confirmed_task(self) -> WorkTask:
         return WorkTask(

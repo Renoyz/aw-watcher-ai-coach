@@ -133,8 +133,10 @@ class TestDeepWork:
         slices = [_slice(9, 0, 10), _slice(9, 10, 10)]
         slices[0].task_id = "api:implement"
         slices[0].task_label = "api"
+        slices[0].task_confidence = 0.9
         slices[1].task_id = "web:implement"
         slices[1].task_label = "web"
+        slices[1].task_confidence = 0.9
         rules = [_rule("programming"), _rule("programming")]
 
         result = analyzer.analyze(slices, rules)
@@ -146,6 +148,7 @@ class TestDeepWork:
         for s in slices:
             s.task_id = "api:implement"
             s.task_label = "api"
+            s.task_confidence = 0.9
         rules = [_rule("programming"), _rule("research")]
 
         result = analyzer.analyze(slices, rules)
@@ -244,6 +247,7 @@ class TestDeepWork:
         for segment, task_id in zip(slices, (first_task, second_task)):
             segment.task_id = task_id
             segment.task_label = task_id
+            segment.task_confidence = 0.9 if task_id else 0.0
         rules = [_rule("programming"), _rule("programming")]
 
         result = analyzer.analyze(slices, rules)
@@ -312,6 +316,7 @@ class TestSwitchCount:
         for s in slices:
             s.task_id = "api:implement"
             s.task_label = "api"
+            s.task_confidence = 0.9
         rules = [_rule("programming"), _rule("research")]
 
         result = analyzer.analyze(slices, rules)
@@ -324,8 +329,10 @@ class TestSwitchCount:
         slices = [_slice(9, 0, 10), _slice(9, 10, 10)]
         slices[0].task_id = "api:implement"
         slices[0].task_label = "api"
+        slices[0].task_confidence = 0.9
         slices[1].task_id = "web:implement"
         slices[1].task_label = "web"
+        slices[1].task_confidence = 0.9
         rules = [_rule("programming"), _rule("programming")]
 
         result = analyzer.analyze(slices, rules)
@@ -355,6 +362,8 @@ class TestSwitchCount:
         slices = [_slice(9, 0, 30), _slice(17, 0, 30)]
         slices[0].task_id = "morning:task"
         slices[1].task_id = "evening:task"
+        slices[0].task_confidence = 0.9
+        slices[1].task_confidence = 0.9
         rules = [_rule("programming"), _rule("meeting")]
 
         result = analyzer.analyze(slices, rules)
@@ -368,6 +377,7 @@ class TestFocusScore:
         slices = [_slice(9, 0, 30), _slice(9, 30, 30, app="chrome")]
         for item in slices:
             item.task_id = "same:task"
+            item.task_confidence = 0.9
             item.task_label = "same task"
         result = analyzer.analyze(
             slices, [_rule("programming"), _rule("meeting")]

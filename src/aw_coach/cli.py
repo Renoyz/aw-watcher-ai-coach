@@ -395,14 +395,23 @@ def _try_read_from_bucket(target_date: date_type, config: Config):
         total_task_switches = sum(
             e.data.get("task_switch_count", 0) for e in hourly_events
         )
-        focus_scores = [e.data.get("focus_score", 0) for e in hourly_events]
-        avg_focus = int(sum(focus_scores) / len(focus_scores)) if focus_scores else 0
-        productivity_scores = [e.data.get("productivity_score", 0) for e in hourly_events]
-        avg_productivity = (
-            int(sum(productivity_scores) / len(productivity_scores))
-            if productivity_scores
-            else 0
+        scored = [
+            e for e in hourly_events
+            if e.data.get("focus_confidence", "low") != "low"
+        ] or hourly_events
+        scored_hours = sum(
+            float(e.data.get("effective_hours", 0) or 0) for e in scored
         )
+        avg_focus = int(round(sum(
+            float(e.data.get("focus_score", 0) or 0)
+            * float(e.data.get("effective_hours", 0) or 0)
+            for e in scored
+        ) / scored_hours)) if scored_hours else 0
+        avg_productivity = int(round(sum(
+            float(e.data.get("productivity_score", 0) or 0)
+            * float(e.data.get("effective_hours", 0) or 0)
+            for e in scored
+        ) / scored_hours)) if scored_hours else 0
 
         # Merge activity breakdowns
         from collections import defaultdict
@@ -892,6 +901,34 @@ def privacy_revoke() -> None:
         }
     )
     click.echo(f"Consent revoked; future screenshot sampling is disabled. Config: {path}")
+
+
+@privacy.command("scrub-urls")
+@click.option("--apply", "apply_changes", is_flag=True)
+def privacy_scrub_urls(apply_changes: bool) -> None:
+    """Remove credentials and query strings from coach-derived URL evidence."""
+    from aw_coach.privacy_urls import scrub_derived_urls
+    from aw_coach.storage import Storage
+
+    config = load_config()
+    try:
+        with Storage(config.db_path, readonly=not apply_changes) as storage:
+            backup = storage.create_backup("privacy-url-scrub") if apply_changes else None
+            result = scrub_derived_urls(storage._conn, apply=apply_changes)
+            if apply_changes:
+                storage._assert_database_integrity(storage._conn, "scrubbed database")
+    except FileNotFoundError as error:
+        raise click.ClickException(str(error)) from error
+    click.echo(
+        f"{'Applied' if apply_changes else 'Dry run'}: scanned={result.scanned_rows}, "
+        f"changed_rows={result.changed_rows}, changed_urls={result.changed_urls}"
+    )
+    for field, count in sorted(result.by_field.items()):
+        click.echo(f"  {field}: {count}")
+    if backup:
+        click.echo(f"SQLite backup: {backup}")
+    elif result.changed_urls:
+        click.echo("Run again with --apply to write these changes.")
 
 
 @main.command()
@@ -1881,6 +1918,9 @@ def health() -> None:
         hourly_diagnostic = storage.get_scheduler_state(
             "diagnostic:hourly_classification"
         )
+        work_content_diagnostic = storage.get_scheduler_state(
+            "diagnostic:work_content"
+        )
         scheduler_error = storage.get_scheduler_state("diagnostic:last_error")
         semantic_state = storage.get_scheduler_state("semantic_state")
         inbox_health = storage.get_inbox_health()
@@ -1900,6 +1940,7 @@ def health() -> None:
 
     summary_diag = _diagnostic(summary_diagnostic)
     hourly_diag = _diagnostic(hourly_diagnostic)
+    work_content_diag = _diagnostic(work_content_diagnostic)
     error_diag = _diagnostic(scheduler_error)
     semantic_diag = _diagnostic(semantic_state)
     activity_status = semantic_diag.get("activity_status", {})
@@ -2023,8 +2064,21 @@ def health() -> None:
         click.echo("vision_last:    none")
         next_visual = "eligible" if vision_enabled else "disabled"
     click.echo(f"vision_next:    {next_visual}")
+    from aw_coach.ai.cost import PRICING
+    vision_model = str(getattr(vision, "model", "") or "")
+    vision_priced = (
+        vision_model in PRICING
+        or vision_model in getattr(config.cost, "model_pricing", {})
+    )
+    vision_tokens = sum(
+        int(item.get("vision_input_tokens") or 0)
+        + int(item.get("vision_output_tokens") or 0)
+        for item in remote_visual
+    )
     click.echo(
-        f"cost:           ${total_cost:.2f}/${config.cost.monthly_budget_usd:.2f}"
+        f"cost:           ${total_cost:.2f}/${config.cost.monthly_budget_usd:.2f} "
+        f"vision_cost={'priced' if vision_priced else 'unpriced'}"
+        + (" combined=partial" if vision_tokens and not vision_priced else "")
     )
     click.echo(
         "summary_prepare: "
@@ -2038,6 +2092,11 @@ def health() -> None:
         f"{float(hourly_diag.get('duration_ms', 0)) / 1000:.1f}s "
         f"remote={hourly_diag.get('remote_classifications', 0)} "
         f"status={hourly_diag.get('status', 'unknown')}"
+    )
+    click.echo(
+        "work_content:   "
+        f"mode={work_content_diag.get('mode', 'unknown')} "
+        f"reason={work_content_diag.get('reason', 'unknown')}"
     )
     counts = inbox_health["counts"]
     click.echo(
@@ -2774,10 +2833,12 @@ def reclassify(from_date: str, to_date: Optional[str]) -> None:
     is_flag=True,
     help="Apply the repair (default is a read-only dry run)",
 )
+@click.option("--include-today", is_flag=True)
 def repair_history(
     from_date: str,
     to_date: Optional[str],
     apply_changes: bool,
+    include_today: bool,
 ) -> None:
     """Rebuild past task ledgers and reports from raw ActivityWatch data."""
     from aw_coach.collector import DataCollector, _local_to_utc
@@ -2792,11 +2853,20 @@ def repair_history(
     end = _parse_date(to_date) if to_date else start
     if end < start:
         raise click.BadParameter("must not be earlier than --from", param_hint="--to")
-    if end >= date_type.today():
+    if end > date_type.today() or (end == date_type.today() and not include_today):
         raise click.BadParameter(
-            "today and future dates cannot be repaired",
+            "future dates cannot be repaired; pass --include-today for today",
             param_hint="--to" if to_date else "--from",
         )
+    if apply_changes and end == date_type.today():
+        active = subprocess.run(
+            ["systemctl", "--user", "is-active", "--quiet", "aw-coach.service"],
+            check=False,
+        ).returncode == 0
+        if active:
+            raise click.ClickException(
+                "Stop aw-coach.service before applying a repair that includes today."
+            )
 
     config = load_config()
     try:
@@ -2864,7 +2934,10 @@ def repair_history(
         report_service = ReportService(config, storage)
         for snapshot in snapshots:
             day = snapshot.target.isoformat()
-            storage.replace_task_sessions_for_day(day, snapshot.task_sessions)
+            storage.replace_task_sessions_for_day(
+                day, snapshot.task_sessions,
+                allow_active=snapshot.target == date_type.today(),
+            )
             storage.delete_daily_insights(day)
             insights = generate_daily_insights(
                 snapshot.target,
@@ -2924,6 +2997,7 @@ def repair_history(
                 report_path,
                 _local_to_utc,
             )
+            _replace_repair_hourly_events(collector, snapshot, config, _local_to_utc)
             storage.set_scheduler_state(
                 f"daily_report_state:{day}",
                 json.dumps(
@@ -2940,6 +3014,84 @@ def repair_history(
             click.echo(f"  applied {day}")
 
     click.echo(f"Repair complete: {len(snapshots)} day(s).")
+
+
+def _replace_repair_hourly_events(collector, snapshot, config: Config, to_utc) -> None:
+    """Replace stale and partial hourly coach events for a repaired day."""
+    from dataclasses import replace
+
+    from aw_core.models import Event
+
+    from aw_coach.analyzer import ANALYSIS_SCHEMA_VERSION, PatternAnalyzer
+
+    if not hasattr(collector, "client"):
+        return
+
+    day_start = datetime.combine(snapshot.target, datetime.min.time())
+    range_end = (
+        datetime.now()
+        if snapshot.target == date_type.today()
+        else day_start + timedelta(days=1)
+    )
+    bucket_id = f"ai-coach_{collector.hostname}"
+    for item in collector.client.get_events(
+        bucket_id, start=to_utc(day_start), end=to_utc(range_end)
+    ):
+        if (
+            (getattr(item, "data", {}) or {}).get("type") == "hourly_analysis"
+            and getattr(item, "id", None) is not None
+        ):
+            collector.client.delete_event(bucket_id, item.id)
+
+    analyzer = PatternAnalyzer(config.analysis)
+    hour_start = day_start
+    while hour_start < range_end:
+        hour_end = min(hour_start + timedelta(hours=1), range_end)
+        slices = []
+        rules = []
+        for item, rule in zip(snapshot.slices, snapshot.rules):
+            start = max(item.start, hour_start)
+            end = min(item.end, hour_end)
+            if end <= start:
+                continue
+            slices.append(replace(
+                item, start=start, end=end,
+                duration=(end - start).total_seconds(),
+            ))
+            rules.append(rule)
+        if slices:
+            analysis = analyzer.analyze(slices, rules)
+            dominant = max(
+                analysis.activity_breakdown,
+                key=lambda key: analysis.activity_breakdown[key],
+                default="unknown",
+            )
+            collector.client.insert_event(bucket_id, Event(
+                timestamp=to_utc(hour_start),
+                duration=timedelta(seconds=(hour_end - hour_start).total_seconds()),
+                data={
+                    "schema_version": ANALYSIS_SCHEMA_VERSION,
+                    "type": "hourly_analysis",
+                    "period_start": hour_start.isoformat(),
+                    "period_end": hour_end.isoformat(),
+                    "activity_type": dominant,
+                    "classification_method": "repair_replay",
+                    "focus_score": analysis.focus_score,
+                    "switch_count": analysis.switch_count,
+                    "task_switch_count": analysis.task_switch_count,
+                    "analysis_version": analysis.analysis_version,
+                    "task_coverage": round(analysis.task_coverage, 3),
+                    "focus_confidence": analysis.focus_confidence,
+                    "focus_switch_source": analysis.focus_switch_source,
+                    "effective_hours": round(analysis.effective_hours, 3),
+                    "deep_work_hours": round(analysis.deep_work_hours, 3),
+                    "productivity_score": analysis.productivity_score,
+                    "activity_breakdown": analysis.activity_breakdown,
+                    "task_breakdown": analysis.task_breakdown,
+                    "task_deep_work_breakdown": analysis.task_deep_work_breakdown,
+                },
+            ))
+        hour_start = hour_end
 
 
 def _upsert_repair_daily_event(collector, snapshot, report_path: Path, to_utc) -> None:
