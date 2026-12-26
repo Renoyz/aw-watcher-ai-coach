@@ -106,6 +106,8 @@ class ScreenshotAnalysisResult:
     vision_http_status: Optional[int] = None
     vision_latency_ms: Optional[int] = None
     vision_request_id: str = ""
+    vision_input_tokens: int = 0
+    vision_output_tokens: int = 0
 
 
 # ---------------------------------------------------------------------------
@@ -816,12 +818,16 @@ def capture_and_analyze(
             result.vision_http_status = 200
             result.vision_latency_ms = vision_result.latency_ms
             result.vision_request_id = vision_result.request_id
+            result.vision_input_tokens = vision_result.input_tokens
+            result.vision_output_tokens = vision_result.output_tokens
         except VisionRequestError as error:
             result.vision_status = "failed"
             result.vision_error_code = error.code
             result.vision_http_status = error.http_status
             result.vision_latency_ms = error.latency_ms
             result.vision_request_id = error.request_id
+            result.vision_input_tokens = error.input_tokens
+            result.vision_output_tokens = error.output_tokens
             if error.raw_response:
                 result.vision = VisionActivityResult(
                     raw_response=error.raw_response,

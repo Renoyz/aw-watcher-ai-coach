@@ -189,14 +189,25 @@ timeout_seconds = 90
 max_tokens = 4096
 temperature = 0.1
 min_confidence = 0.55
+# Conservative preflight estimate for image/prompt input.
+estimated_input_tokens = 8192
+# Keep false unless you intentionally accept incomplete USD budget accounting.
+allow_unpriced = false
 ```
 
 The interval is enforced against the latest persisted attempt, so daemon restarts
 do not trigger an early request. `aw-coach health` and the visual workbench report
 attempt counts, latency, request IDs, and safe error categories without storing
-the source screenshot. On Linux, the user service is tied to
+the source screenshot. Remote vision is blocked before HTTP when its model has no
+configured price or the monthly budget cannot cover the conservative estimate.
+Setting `vision.allow_unpriced = true` is an explicit exception: token usage remains
+visible, but the USD total is marked partial. After three remote failures, a
+persistent 15/30/60-minute circuit breaker prevents repeated requests while local
+OCR continues. On Linux, the user service is tied to
 `graphical-session.target`; `source = "auto"` also repairs a missing or stale X11
 environment from the systemd user manager without hard-coding a display number.
+Configure the provider's current input/output rates under
+`cost.model_pricing.<model>`; do not copy stale example prices.
 
 With the default `hybrid` backend, the classifier stays local-only until
 `ai.openai.api_key` is configured. Without an API key it falls back to rule-only
@@ -265,6 +276,21 @@ This tool is local-first, but it can still process sensitive local activity meta
   the DeepSeek/OpenAI text-model credential.
 - Built-in rules can mark sensitive contexts as `skip_screenshot`.
 - Do not commit local databases, reports, screenshots, logs, or secrets.
+
+## Local activity coverage and trends
+
+`aw-coach evidence quality YYYY-MM-DD --json` shows AFK gaps, session matches,
+project and task coverage, and visual evidence quality. Missing AFK evidence
+retains the observed window time and marks presence as unknown. Daily replay
+uses only confirmations matching the original session. The first writable
+open backs up older databases before upgrading to schema 23.
+
+`aw-coach evidence trends --days 7 --as-of YYYY-MM-DD --json` compares two
+equal periods. Use 30 for longer periods or add `--project NAME` to restrict
+activity to attributed sessions. Missing days stay separate. The authenticated
+dashboard loads this comparison on demand. These queries use loopback reads
+and do not generate summaries. `aw-coach cost` separates settled charges from
+pending requests and estimates held for uncertain outcomes.
 
 ## Development Checks
 

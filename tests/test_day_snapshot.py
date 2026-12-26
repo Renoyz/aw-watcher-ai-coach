@@ -67,9 +67,9 @@ def test_project_breakdown_only_uses_confident_project_identity():
     start = datetime(2026, 6, 23, 9, 0)
     sessions = [
         TaskSession(
-            task_id="x-system:main",
-            label="x_system branch",
-            project="x_system",
+            task_id="demo-app:main",
+            label="demo_app branch",
+            project="demo_app",
             intent="programming",
             started_at=start,
             ended_at=start + timedelta(minutes=30),
@@ -90,7 +90,7 @@ def test_project_breakdown_only_uses_confident_project_identity():
 
     breakdown = _project_breakdown(sessions, 1.0)
 
-    assert breakdown["x_system"] == pytest.approx(0.5)
+    assert breakdown["demo_app"] == pytest.approx(0.5)
     assert breakdown[UNASSIGNED_PROJECT_LABEL] == pytest.approx(0.5)
     assert "research" not in breakdown
 

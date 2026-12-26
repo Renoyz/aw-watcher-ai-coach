@@ -14,6 +14,9 @@ EDITABLE_ACTIVITY_TYPES = (
     "programming",
     "writing",
     "meeting",
+    "communication",
+    "terminal",
+    "ai_assisted",
     "research",
     "design",
     "entertainment",
@@ -38,6 +41,7 @@ def activity_color(activity: str) -> str:
         "design": "#db2777",
         "research": "#d97706",
         "meeting": "#059669",
+        "communication": "#10b981",
         "admin": "#64748b",
         "social": "#dc2626",
         "entertainment": "#4f46e5",
@@ -67,10 +71,12 @@ def split_slice_by_hour(s):
     return segments
 
 
-def build_hourly_timeline(slices, rules):
+def build_hourly_timeline(
+    slices: Iterable[Any], rules: Iterable[Any]
+) -> List[Dict[str, Any]]:
     if not slices or not rules:
         return []
-    hourly = defaultdict(
+    hourly: Dict[int, Dict[str, Any]] = defaultdict(
         lambda: {
             "duration": 0.0,
             "apps": set(),
@@ -91,7 +97,7 @@ def build_hourly_timeline(slices, rules):
                 hourly[hour]["titles"].add(title)
             hourly[hour]["activities"][str(getattr(r, "activity_type", "unknown"))] += duration
 
-    result = []
+    result: List[Dict[str, Any]] = []
     for hour in sorted(hourly.keys()):
         info = hourly[hour]
         activities = info["activities"]
@@ -110,8 +116,10 @@ def build_hourly_timeline(slices, rules):
     return result
 
 
-def build_slice_timeline(slices, rules):
-    items = []
+def build_slice_timeline(
+    slices: Iterable[Any], rules: Iterable[Any]
+) -> List[Dict[str, Any]]:
+    items: List[Dict[str, Any]] = []
     if not slices or not rules:
         return items
 

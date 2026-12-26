@@ -271,12 +271,13 @@ def _interactive_script() -> str:
     return """
 const validTypes = [
   "programming", "writing", "meeting", "research",
-  "design", "entertainment", "admin", "social"
+  "design", "entertainment", "admin", "social", "communication", "terminal", "ai_assisted"
 ];
 const activityColors = {
   programming: "#2563eb", writing: "#7c3aed", design: "#db2777",
   research: "#d97706", meeting: "#059669", admin: "#64748b",
-  social: "#dc2626", entertainment: "#4f46e5"
+  social: "#dc2626", entertainment: "#4f46e5", communication: "#10b981",
+  terminal: "#0ea5e9", ai_assisted: "#0891b2"
 };
 const endpoint = {
   summary: "/api/summary",

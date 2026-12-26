@@ -6,6 +6,7 @@ import json
 import logging
 from typing import Any, List, Optional
 
+from aw_coach.ai.cost import budgeted
 from aw_coach.analyzer import AnalysisResult
 from aw_coach.config import Config
 
@@ -33,6 +34,7 @@ def generate_ai_suggestions(
             api_key=config.ai.openai.api_key,
             model=config.ai.openai.model,
             base_url=config.ai.openai.base_url,
+            model_pricing=config.cost.model_pricing,
         )
     except Exception as e:
         logger.warning(f"Failed to initialize AI backend for suggestions: {e}")
@@ -48,17 +50,23 @@ def generate_ai_suggestions(
             return _fallback_suggestions(analysis, is_weekly)
 
     try:
-        response = backend.chat_completion(
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.4,
-            max_tokens=600,
-        )
-        raw = response.choices[0].message.content
-        suggestions = _parse_response(raw)
-        if suggestions:
-            logger.info(f"AI generated {len(suggestions)} suggestions")
-            _track_suggestion_cost(cost_controller, backend.model, response, prompt, raw)
-            return suggestions
+        with budgeted(
+            cost_controller,
+            backend,
+            "suggestions",
+            est_cost if cost_controller is not None else 0.0,
+        ):
+            response = backend.chat_completion(
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.4,
+                max_tokens=600,
+            )
+            raw = response.choices[0].message.content
+            _track_suggestion_cost(cost_controller, backend.model, response, prompt, raw or "")
+            suggestions = _parse_response(raw)
+            if suggestions:
+                logger.info(f"AI generated {len(suggestions)} suggestions")
+                return suggestions
     except Exception as e:
         logger.warning(f"AI suggestion generation failed: {e}")
 

@@ -9,8 +9,9 @@ import logging
 import secrets
 import threading
 import time
+from contextlib import nullcontext
 from datetime import date as date_type
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from importlib import resources
@@ -20,12 +21,11 @@ from urllib.parse import parse_qs, urlencode, urlparse
 
 from aw_coach.ai.cost import CostController
 from aw_coach.ai.summary import generate_ai_summary
-from aw_coach.analyzer import PatternAnalyzer
 from aw_coach.collector import DataCollector
 from aw_coach.config import CURRENT_SCREENSHOT_CONSENT_VERSION
 from aw_coach.correction import VALID_ACTIVITY_TYPES
+from aw_coach.day_snapshot import build_day_snapshot
 from aw_coach.private_permissions import ensure_private_path
-from aw_coach.rules.engine import RuleEngine
 from aw_coach.storage import ReportVersionConflict, Storage
 from aw_coach.time_utils import format_local_timestamp, parse_stored_timestamp
 from aw_coach.vision_timeline import build_visual_timeline
@@ -154,15 +154,16 @@ class InteractiveReportServer:
             end = (
                 datetime.now()
                 if self.target == date_type.today()
-                else datetime.combine(self.target, datetime.max.time())
+                else start + timedelta(days=1)
             )
-            slices = collector.fetch_range(start, end)
-
-            engine = RuleEngine.with_all_rules()
-            rules = [
-                engine.classify(s.primary_app, s.primary_title, s.web_url) for s in slices
-            ]
-            analysis = PatternAnalyzer(self.config.analysis).analyze(slices, rules)
+            try:
+                with (Storage(self.config.db_path, readonly=True)
+                      if self.config.db_path.exists() else nullcontext()) as db:
+                    snap = build_day_snapshot(self.target, self.config, collector=collector,
+                                              storage=db, end=end)
+                    analysis, slices, rules = snap.analysis, snap.slices, snap.rules
+            finally:
+                collector.close()
             timeline = build_slice_timeline(slices, rules)
             legacy_html = dashboard_html(
                 self.config,
@@ -835,7 +836,12 @@ class InteractiveReportServer:
                 revision = _positive_int(payload.get("revision"), "revision")
                 try:
                     document = service.restore(
-                        report_id, revision, expected_version=version
+                        report_id,
+                        revision,
+                        expected_version=version,
+                        expected_candidate=(
+                            revision if payload.get("accept_candidate") is True else None
+                        ),
                     )
                 except KeyError as exc:
                     raise DashboardNotFoundError("Report revision not found") from exc
@@ -889,6 +895,10 @@ class InteractiveReportServer:
         path = parsed.path
         query = parse_qs(parsed.query)
         day = str(query.get("date", [self.target.isoformat()])[-1])
+        if path == "/api/v2/trends":
+            return self.dashboard_data.get_trends(
+                day, int(query.get("days", ["7"])[-1]), query.get("project", [""])[-1]
+            )
         if path == "/api/v2/day":
             return self.dashboard_data.get_day(day)
         if path == "/api/v2/raw-events":

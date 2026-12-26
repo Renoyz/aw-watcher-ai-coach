@@ -23,7 +23,7 @@ def test_collector_closes_owned_activitywatch_resources(monkeypatch):
         instance=SimpleNamespace(fp=lock_file),
         request_queue=request_queue,
     )
-    monkeypatch.setattr("aw_client.ActivityWatchClient", lambda _name: client)
+    monkeypatch.setattr("aw_coach.collector._bounded_client", lambda _name: client)
 
     with DataCollector() as collector:
         assert collector.client is client
@@ -218,7 +218,7 @@ class TestMergeEvents:
             "data": {
                 "type": "context_snapshot",
                 "process_name": "pytest",
-                "process_cwd": "/home/yz/code/aw-coach",
+                "process_cwd": "/home/user/code/aw-coach",
                 "git_repo": "aw-coach",
                 "git_branch": "feat/context",
                 "terminal_command_summary": "pytest tests",
@@ -232,7 +232,7 @@ class TestMergeEvents:
         assert slices[0].process_name is None
         enriched = slices[1]
         assert enriched.process_name == "pytest"
-        assert enriched.process_cwd == "/home/yz/code/aw-coach"
+        assert enriched.process_cwd == "/home/user/code/aw-coach"
         assert enriched.git_repo == "aw-coach"
         assert enriched.git_branch == "feat/context"
         assert enriched.terminal_command == "pytest tests"
@@ -253,7 +253,7 @@ class TestMergeEvents:
             "duration": timedelta(seconds=300),
             "data": {
                 "type": "context_snapshot",
-                "process_cwd": "/home/yz/code/aw-coach",
+                "process_cwd": "/home/user/code/aw-coach",
                 "git_repo": "historical-repo",
                 "git_branch": "historical-branch",
             },
@@ -277,15 +277,15 @@ class TestMergeEvents:
             "duration": timedelta(seconds=180),
             "data": {
                 "type": "context_snapshot",
-                "git_repo": "x_system",
-                "git_branch": "feature/2.7.1",
+                "git_repo": "demo_app",
+                "git_branch": "feature/1.2.3",
             },
         }]
 
         slices = merge_events(windows, afk, context_events=context)
 
         by_app = {s.primary_app: s for s in slices}
-        assert by_app["gnome-terminal"].git_repo == "x_system"
+        assert by_app["gnome-terminal"].git_repo == "demo_app"
         assert by_app["firefox"].git_repo is None
         assert by_app["Bytedance-feishu"].git_repo is None
 
@@ -299,21 +299,21 @@ class TestMergeEvents:
         context = [{
             "timestamp": t0,
             "duration": timedelta(seconds=120),
-            "data": {"type": "context_snapshot", "git_repo": "x_system"},
+            "data": {"type": "context_snapshot", "git_repo": "demo_app"},
         }]
 
         slices = merge_events(windows, afk, context_events=context)
 
         active = [s for s in slices if not s.is_afk]
         idle = [s for s in slices if s.is_afk]
-        assert active and active[0].git_repo == "x_system"
+        assert active and active[0].git_repo == "demo_app"
         assert idle and idle[0].git_repo is None
 
     def test_context_v2_requires_source_app_match(self):
         t0 = datetime(2026, 5, 30, 9, 0)
         windows = [
             _make_window_event(t0, 60, "gnome-terminal", "make"),
-            _make_window_event(t0 + timedelta(seconds=60), 60, "kitty", "ssh drobot"),
+            _make_window_event(t0 + timedelta(seconds=60), 60, "kitty", "ssh server"),
         ]
         afk = [_make_afk_event(t0, 120, "not-afk")]
         context = [{
@@ -324,22 +324,45 @@ class TestMergeEvents:
                 "type": "context_snapshot",
                 "source_app": "gnome-terminal",
                 "source_title": "make",
-                "git_repo": "x_system",
+                "git_repo": "demo_app",
             },
         }]
 
         slices = merge_events(windows, afk, context_events=context)
 
         by_app = {s.primary_app: s for s in slices}
-        assert by_app["gnome-terminal"].git_repo == "x_system"
+        assert by_app["gnome-terminal"].git_repo == "demo_app"
         assert by_app["kitty"].git_repo is None
+
+    def test_context_ssh_target_enriches_terminal_slices(self):
+        t0 = datetime(2026, 5, 30, 9, 0)
+        windows = [_make_window_event(t0, 120, "gnome-terminal", "ssh server")]
+        afk = [_make_afk_event(t0, 120, "not-afk")]
+        context = [{
+            "timestamp": t0,
+            "duration": timedelta(seconds=120),
+            "data": {
+                "schema_version": 2,
+                "type": "context_snapshot",
+                "source_app": "gnome-terminal",
+                "source_title": "ssh server",
+                "process_name": "ssh",
+                "ssh_target": "tester@server",
+            },
+        }]
+
+        slices = merge_events(windows, afk, context_events=context)
+
+        assert slices[0].ssh_target == "tester@server"
 
     def test_missing_context_bucket_does_not_fetch_events(self):
         class FakeClient:
             def __init__(self):
                 self.event_calls = 0
+                self.bucket_calls = 0
 
             def get_buckets(self):
+                self.bucket_calls += 1
                 return {
                     "aw-watcher-window_host": {},
                     "aw-watcher-afk_host": {},
@@ -355,7 +378,9 @@ class TestMergeEvents:
 
         t0 = datetime(2026, 5, 30, 9, 0)
         assert collector._fetch_context_events(t0, t0 + timedelta(minutes=1)) == []
+        assert collector._fetch_context_events(t0, t0 + timedelta(minutes=1)) == []
         assert client.event_calls == 0
+        assert client.bucket_calls == 1
 
     def test_web_bucket_fetch_ignores_other_host(self):
         class Event:

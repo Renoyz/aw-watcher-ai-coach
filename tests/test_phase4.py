@@ -154,7 +154,7 @@ class TestAIAgentDetection:
         """Cursor with AI markers in title should be ai_assisted."""
         engine = RuleEngine.with_builtin_rules()
         r = engine.classify("Cursor", "✳ Generating - main.rs", None)
-        assert r.activity_type == "programming"
+        assert r.activity_type == "ai_assisted"
         # AI-assisted flag or tag
         assert r.weight is not None and r.weight >= 0.9
 
@@ -162,5 +162,4 @@ class TestAIAgentDetection:
         """Terminal with Claude indicator should not penalize switches."""
         engine = RuleEngine.with_builtin_rules()
         r = engine.classify("Gnome-terminal", "claude - project", None)
-        # Should still be programming, not penalized
-        assert r.activity_type == "programming"
+        assert r.activity_type == "ai_assisted"

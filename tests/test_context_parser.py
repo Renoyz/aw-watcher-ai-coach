@@ -20,9 +20,9 @@ class TestTitleParserIDE:
 
     def test_vscode_cpp(self):
         p = TitleParser()
-        ctx = p.parse("Code", "OptPoseTopicTask.cpp - x_system")
-        assert ctx.project == "x_system"
-        assert ctx.filename == "OptPoseTopicTask.cpp"
+        ctx = p.parse("Code", "ExampleTask.cpp - demo_app")
+        assert ctx.project == "demo_app"
+        assert ctx.filename == "ExampleTask.cpp"
         assert ctx.language == "cpp"
 
     def test_vscode_chinese_project(self):
@@ -70,9 +70,9 @@ class TestTitleParserBrowser:
 
     def test_github_repo(self):
         p = TitleParser()
-        ctx = p.parse("chrome", "x_system - GitHub", url="https://github.com/user/x_system")
+        ctx = p.parse("chrome", "demo_app - GitHub", url="https://github.com/user/demo_app")
         assert ctx.site == "github"
-        assert ctx.project == "x_system"
+        assert ctx.project == "demo_app"
 
     def test_stackoverflow(self):
         p = TitleParser()
@@ -105,7 +105,7 @@ class TestTitleParserBrowser:
     def test_browser_no_url(self):
         """Browser without URL (web watcher missing) should still detect site from title."""
         p = TitleParser()
-        ctx = p.parse("chrome", "GitHub - x_system", url=None)
+        ctx = p.parse("chrome", "GitHub - demo_app", url=None)
         assert ctx.site == "github"
 
     def test_browser_title_no_pseudo_project(self):
@@ -123,7 +123,7 @@ class TestTitleParserBrowser:
     def test_spinner_prefix_stripped_from_bare_project_title(self):
         p = TitleParser()
         assert p.parse("Gnome-terminal", "⠼ aw-watcher-ai-coach").project == "aw-watcher-ai-coach"
-        assert p.parse("Gnome-terminal", "⠇ x_system").project == "x_system"
+        assert p.parse("Gnome-terminal", "⠇ demo_app").project == "demo_app"
 
     def test_plain_command_word_is_not_a_project(self):
         p = TitleParser()
@@ -133,7 +133,7 @@ class TestTitleParserBrowser:
     def test_browser_webmail_title_not_ssh_prompt(self):
         """user@mail.com: subject in a browser is not a terminal prompt."""
         p = TitleParser()
-        ctx = p.parse("firefox", "yz@gmail.com: Re: 会议纪要 — Mozilla Firefox", url=None)
+        ctx = p.parse("firefox", "user@example.com: Re: 会议纪要 — Mozilla Firefox", url=None)
         assert ctx.project is None
         assert ctx.remote_host is None
 
@@ -155,14 +155,14 @@ class TestTitleParserBrowser:
     def test_internal_sites(self):
         p = TitleParser()
         assert (
-            p.parse("firefox", "TARS Code", url="https://code.tars-ai.com/project").site
-            == "tars_code"
+            p.parse("firefox", "Code Host", url="https://code.example.org/project").site
+            == "code_host"
         )
         assert (
             p.parse(
                 "firefox",
                 "Jenkins",
-                url="https://xrobot-jenkins.tars-ai.com/job/build",
+                url="https://jenkins.example.org/job/build",
             ).site
             == "jenkins"
         )
@@ -173,7 +173,7 @@ class TestTitleParserTerminal:
 
     def test_ssh_tilde_no_project(self):
         p = TitleParser()
-        ctx = p.parse("gnome-terminal", "sunrise@ubuntu: ~")
+        ctx = p.parse("gnome-terminal", "tester@ubuntu: ~")
         assert ctx.project is None
         assert ctx.remote_host == "ubuntu"
 
@@ -182,28 +182,28 @@ class TestTitleParserTerminal:
             "aw_coach.context_parser.socket.gethostname", lambda: "local-laptop"
         )
         p = TitleParser()
-        ctx = p.parse("gnome-terminal", "sunrise@ubuntu: ~/x_system")
-        assert ctx.project == "x_system@ubuntu"
+        ctx = p.parse("gnome-terminal", "tester@ubuntu: ~/demo_app")
+        assert ctx.project == "demo_app@ubuntu"
         assert ctx.remote_host == "ubuntu"
 
     def test_ssh_local_cwd_project(self, monkeypatch):
         monkeypatch.setattr(
             "aw_coach.context_parser.socket.gethostname",
-            lambda: "yz-Legion-Y7000-IRX9",
+            lambda: "demo-laptop",
         )
         p = TitleParser()
-        ctx = p.parse("gnome-terminal", "yz@yz-Legion-Y7000-IRX9: ~/下载")
+        ctx = p.parse("gnome-terminal", "dev@demo-laptop: ~/下载")
         assert ctx.project == "下载"
 
     def test_terminal_path(self):
         p = TitleParser()
-        ctx = p.parse("gnome-terminal", "~/projects/x_system")
-        assert ctx.project == "x_system"
+        ctx = p.parse("gnome-terminal", "~/projects/demo_app")
+        assert ctx.project == "demo_app"
 
     def test_terminal_ros_workspace(self):
         p = TitleParser()
-        ctx = p.parse("alacritty", "~/ros2_ws/src/x_system")
-        assert ctx.project == "x_system"
+        ctx = p.parse("alacritty", "~/ros2_ws/src/demo_app")
+        assert ctx.project == "demo_app"
 
     def test_git_commit_no_project(self):
         """git commit -am 'wip' should NOT produce a project name from flags."""
@@ -257,7 +257,7 @@ class TestTitleParserActionHints:
 
     def test_reviewing(self):
         p = TitleParser()
-        ctx = p.parse("chrome", "PR #42: Fix bug - x_system - GitHub")
+        ctx = p.parse("chrome", "PR #42: Fix bug - demo_app - GitHub")
         assert ctx.action_hint == "reviewing"
 
     def test_documenting(self):
@@ -345,15 +345,15 @@ class TestTitleParserBatch:
 
     BATCH = [
         # (app, title, url, expected_project, expected_filename, expected_lang, expected_site)
-        ("Code", "main.py - x_system", None, "x_system", "main.py", "python", None),
+        ("Code", "main.py - demo_app", None, "demo_app", "main.py", "python", None),
         ("Code", "executor.cpp - ros_nav", None, "ros_nav", "executor.cpp", "cpp", None),
         ("Code", "README.md — aw-coach", None, "aw-coach", "README.md", "markdown", None),
         ("Cursor", "main.rs - myproject", None, "myproject", "main.rs", "rust", None),
         (
             "chrome",
-            "x_system - GitHub",
-            "https://github.com/user/x_system",
-            "x_system",
+            "demo_app - GitHub",
+            "https://github.com/user/demo_app",
+            "demo_app",
             None,
             None,
             "github",
@@ -376,13 +376,13 @@ class TestTitleParserBatch:
             None,
             "jira",
         ),
-        ("gnome-terminal", "~/projects/x_system", None, "x_system", None, None, None),
+        ("gnome-terminal", "~/projects/demo_app", None, "demo_app", None, None, None),
         ("nvim", "init.lua", None, None, "init.lua", "lua", None),
         (
             "Code",
-            "process.yaml - x2/process_config/ats_agent",
+            "process.yaml - demo/config/worker",
             None,
-            "x2/process_config/ats_agent",
+            "demo/config/worker",
             "process.yaml",
             "yaml",
             None,

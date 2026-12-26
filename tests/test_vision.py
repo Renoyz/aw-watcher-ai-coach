@@ -39,6 +39,22 @@ def test_parse_vision_json_accepts_fenced_json():
     assert result["activity"] == "coding"
 
 
+def test_vision_client_records_response_usage(monkeypatch):
+    monkeypatch.setattr(
+        "aw_coach.vision.call_chat_completions",
+        lambda **_kwargs: {
+            "choices": [{"message": {"content": '{"activity":"code"}'}}],
+            "usage": {"prompt_tokens": 123, "completion_tokens": 45},
+        },
+    )
+    monkeypatch.setattr(
+        "aw_coach.vision.image_to_data_url",
+        lambda _image: "data:image/png;base64,x",
+    )
+    result = OpenAICompatibleVisionClient(api_key="key").analyze_image(object())
+    assert (result.input_tokens, result.output_tokens) == (123, 45)
+
+
 def test_normalize_vision_result_fills_safe_defaults():
     result = normalize_vision_result({
         "activity": "coding",

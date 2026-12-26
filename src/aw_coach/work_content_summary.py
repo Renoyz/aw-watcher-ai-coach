@@ -7,6 +7,7 @@ import logging
 from dataclasses import asdict
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence, Union
 
+from aw_coach.ai.cost import budgeted
 from aw_coach.task_models import WorkContent
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,7 @@ def finalize_work_content_items(
     *,
     rule_only: bool = False,
     cost_controller: Optional[Any] = None,
+    diagnostic: Optional[Dict[str, Any]] = None,
 ) -> List[WorkContent]:
     if not candidates:
         return []
@@ -59,26 +61,36 @@ def finalize_work_content_items(
     if rule_only or backend is None or not _cost_allows(
         len(normalized), backend, cost_controller
     ):
+        if diagnostic is not None:
+            diagnostic.update({"mode": "rule_fallback", "reason": "rule_only_or_budget"})
         return fallback
 
     try:
         prompt = build_work_content_prompt(normalized)
-        response = _invoke_backend(backend, prompt, len(normalized))
-        raw = _extract_response_content(response)
-        try:
-            _track_llm_cost(
-                response,
-                response_content=raw,
-                prompt=prompt,
-                backend=backend,
-                cost_controller=cost_controller,
-            )
-        except Exception:
-            logger.warning("Work content cost tracking failed", exc_info=True)
+        estimator = getattr(backend, "estimate_cost", None)
+        estimated = estimator(LLM_OPERATION, len(normalized)) if callable(estimator) else 0.02
+        with budgeted(cost_controller, backend, LLM_OPERATION, estimated):
+            response = _invoke_backend(backend, prompt, len(normalized))
+            raw = _extract_response_content(response)
+            try:
+                _track_llm_cost(
+                    response,
+                    response_content=raw,
+                    prompt=prompt,
+                    backend=backend,
+                    cost_controller=cost_controller,
+                )
+            except Exception:
+                logger.warning("Work content cost tracking failed", exc_info=True)
         updates = _parse_llm_output(raw, len(normalized))
+        if diagnostic is not None:
+            diagnostic.update({"mode": "llm", "reason": "ok"})
         return _apply_llm_updates(normalized, updates)
     except Exception as exc:
         logger.warning("Work content LLM enrichment failed, falling back to rules: %s", exc)
+        if diagnostic is not None:
+            reason = "timeout" if isinstance(exc, TimeoutError) else type(exc).__name__
+            diagnostic.update({"mode": "rule_fallback", "reason": reason})
         return fallback
 
 

@@ -5,15 +5,15 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from contextlib import nullcontext
 from datetime import date, datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional
 
 from aw_coach.ai.cost import CostController
 from aw_coach.ai.summary import generate_ai_summary
-from aw_coach.analyzer import PatternAnalyzer
 from aw_coach.collector import DataCollector
 from aw_coach.correction import VALID_ACTIVITY_TYPES
-from aw_coach.rules.engine import RuleEngine
+from aw_coach.day_snapshot import build_day_snapshot
 from aw_coach.storage import Storage
 from aw_coach.vision_timeline import ACTIVITY_LABELS, build_visual_timeline
 
@@ -40,6 +40,11 @@ class DashboardDataService:
         self.collector_factory = collector_factory
         self.cache_seconds = max(0.0, float(cache_seconds))
         self._cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+
+    def get_trends(self, value: str, days: int, project: str) -> Dict[str, Any]:
+        from aw_coach.reports.trends import trends
+
+        return trends(self.config, date.fromisoformat(self._validate_day(value)), days, project)
 
     def get_day(self, value: str) -> Dict[str, Any]:
         day = self._validate_day(value)
@@ -78,6 +83,7 @@ class DashboardDataService:
         payload = {
             "date": day,
             "headline": self._headline(primary_type, len(stages), review_count),
+            "quality": analysis.quality,
             "overview": {
                 "effective_seconds": effective_seconds,
                 "deep_work_seconds": deep_seconds,
@@ -355,23 +361,20 @@ class DashboardDataService:
         end = (
             datetime.now()
             if target == date.today()
-            else datetime.combine(target, datetime.max.time())
+            else start + timedelta(days=1)
         )
         with self.collector_factory(client_name="aw-coach-dashboard-v2") as collector:
             slices = collector.fetch_range(start, end)
-        engine = RuleEngine.with_all_rules()
-        rules = [
-            engine.classify(item.primary_app, item.primary_title, item.web_url)
-            for item in slices
-        ]
-        analysis = PatternAnalyzer(self.config.analysis).analyze(slices, rules)
-        with Storage(self.config.db_path) as storage:
-            task_sessions = storage.get_task_timeline(day)
-            screenshot_events = storage.get_screenshot_events(day, limit=1000)
-            annotations = storage.get_stage_annotations(day)
-            insights = storage.get_daily_insights(day)
-            inbox = storage.get_inbox_health()
-            messages = storage.get_message_health()
+        with (Storage(self.config.db_path, readonly=True) if self.config.db_path.exists()
+              else nullcontext()) as storage:
+            snap = build_day_snapshot(target, self.config, raw=slices, end=end, storage=storage)
+            analysis, rules, slices = snap.analysis, snap.rules, snap.slices
+            task_sessions = [s.to_dict() for s in snap.task_sessions]
+            screenshot_events = snap.visual_events
+            annotations = storage.get_stage_annotations(day) if storage else {}
+            insights = storage.get_daily_insights(day) if storage else []
+            inbox = storage.get_inbox_health() if storage else {"counts": {}}
+            messages = storage.get_message_health() if storage else {"counts": {}}
         min_confidence = float(
             getattr(getattr(self.config, "vision", None), "min_confidence", 0.55)
         )
@@ -585,6 +588,12 @@ class DashboardDataService:
         pending = [
             item for item in remote_events if item.get("vision_status") == "pending"
         ]
+        blocked = [
+            item
+            for item in events
+            if str(item.get("vision_status") or "")
+            in {"no_key", "budget_blocked", "circuit_open"}
+        ]
         vision_config = getattr(self.config, "vision", None)
         interval = int(getattr(screenshot_config, "interval_minutes", 10))
         latest = remote_events[-1] if remote_events else None
@@ -610,6 +619,7 @@ class DashboardDataService:
             "succeeded": len(succeeded),
             "failed": len(failed),
             "pending": len(pending),
+            "blocked": len(blocked),
             "latest_attempt_at": str(latest.get("timestamp")) if latest else None,
             "latest_success_at": (
                 str(latest_success.get("timestamp")) if latest_success else None

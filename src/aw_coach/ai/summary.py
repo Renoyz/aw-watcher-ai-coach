@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
-from aw_coach.ai.cost import CostController
+from aw_coach.ai.cost import CostController, budgeted
 from aw_coach.analyzer import AnalysisResult
 from aw_coach.config import Config
 
@@ -27,6 +27,7 @@ def generate_ai_summary(
         api_key=config.ai.openai.api_key,
         model=config.ai.openai.model,
         base_url=config.ai.openai.base_url,
+        model_pricing=config.cost.model_pricing,
     )
     prompt = _build_summary_prompt(analysis, corrections)
 
@@ -35,18 +36,21 @@ def generate_ai_summary(
         if not cost_controller.can_use_llm(estimated_cost):
             raise ValueError("LLM 月度预算已用尽，无法生成总结。")
 
-    response = backend.chat_completion(
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.3,
-        max_tokens=500,
-    )
-    raw = response.choices[0].message.content or ""
-    summary = raw.strip()
-    if not summary:
-        raise ValueError("LLM 返回了空总结。")
+    with budgeted(
+        cost_controller, backend, "summary", estimated_cost if cost_controller is not None else 0.0
+    ):
+        response = backend.chat_completion(
+            messages=[{"role": "user", "content": prompt}],
+            temperature=0.3,
+            max_tokens=500,
+        )
+        raw = response.choices[0].message.content or ""
+        summary = raw.strip()
+        _track_summary_cost(cost_controller, backend.model, response, prompt, summary)
+        if not summary:
+            raise ValueError("LLM 返回了空总结。")
 
-    _track_summary_cost(cost_controller, backend.model, response, prompt, summary)
-    return summary
+        return summary
 
 
 def _build_summary_prompt(

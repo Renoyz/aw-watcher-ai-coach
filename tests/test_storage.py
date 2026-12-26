@@ -686,6 +686,33 @@ def test_v20_adds_report_documents_and_preserves_data(tmp_path):
     assert len(list(tmp_path.glob("legacy-v19.db.bak-v19-*"))) == 1
 
 
+def test_v22_scrubs_sensitive_url_fragments_from_derived_data(tmp_path):
+    db_path = tmp_path / "legacy-v21.db"
+    with Storage(db_path) as storage:
+        storage.set_scheduler_state(
+            "url-evidence",
+            json.dumps(
+                {
+                    "external": (
+                        "https://login.example.com/callback"
+                        "#access_token=secret&id_token=jwt"
+                    ),
+                    "dashboard": "http://127.0.0.1:5600/report?token=local",
+                }
+            ),
+        )
+        storage._conn.execute("PRAGMA user_version = 21")
+        storage._conn.commit()
+
+    with Storage(db_path) as migrated:
+        payload = json.loads(migrated.get_scheduler_state("url-evidence", "{}"))
+        assert payload["external"] == "https://login.example.com/callback"
+        assert payload["dashboard"] == "http://127.0.0.1:5600/report?token=local"
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+    assert len(list(tmp_path.glob("legacy-v21.db.bak-v21-*"))) == 1
+
+
 def _save_generated_report(storage, content="generated one", fingerprint="fp-one"):
     return storage.save_generated_report(
         report_key="daily:2026-07-20",
@@ -935,6 +962,8 @@ class TestScreenshotEventsStorage:
             http_status=200,
             latency_ms=1234,
             request_id="request-123",
+            input_tokens=321,
+            output_tokens=54,
         )
         row = storage.get_screenshot_events("2026-07-05")[0]
         assert row["vision_status"] == "ok"
@@ -942,6 +971,8 @@ class TestScreenshotEventsStorage:
         assert row["vision_http_status"] == 200
         assert row["vision_latency_ms"] == 1234
         assert row["vision_request_id"] == "request-123"
+        assert row["vision_input_tokens"] == 321
+        assert row["vision_output_tokens"] == 54
         assert storage.get_latest_screenshot_event()["id"] == event_id
 
     def test_stale_pending_vision_attempts_are_interrupted(self, storage):
@@ -1007,6 +1038,36 @@ class TestScreenshotEventsStorage:
 
 
 class TestTaskSessionLedger:
+    def test_replacement_rejects_overlapping_sessions(self, storage):
+        start = datetime(2026, 6, 23, 9, 0)
+        sessions = [
+            TaskSession(
+                task_id=f"task:{index}",
+                label=f"Task {index}",
+                project=None,
+                intent="implement",
+                started_at=start + timedelta(minutes=index * 5),
+                ended_at=start + timedelta(minutes=index * 5 + 10),
+                accumulated_sec=600,
+                outcome="progressed",
+            )
+            for index in range(2)
+        ]
+        with pytest.raises(ValueError, match="overlapping"):
+            storage.replace_task_sessions_for_day("2026-06-23", sessions)
+
+    def test_replacement_refuses_live_session(self, storage):
+        start = datetime(2026, 6, 23, 9, 0)
+        storage.upsert_task_session(TaskSession(
+            task_id="live",
+            label="Live",
+            project=None,
+            intent="implement",
+            started_at=start,
+        ))
+        with pytest.raises(RuntimeError, match="live task session"):
+            storage.replace_task_sessions_for_day("2026-06-23", [])
+
     def test_upsert_active_session_is_idempotent(self, storage):
         start = datetime(2026, 6, 23, 9, 0)
         session = TaskSession(

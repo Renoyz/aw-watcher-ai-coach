@@ -3,10 +3,31 @@
 from __future__ import annotations
 
 import socket
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit, urlunsplit
+
+
+def sanitize_web_url(value: Optional[str]) -> Optional[str]:
+    """Strip credentials and query secrets while preserving useful URL context."""
+    if not value:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        parsed = urlsplit(raw)
+        hostname = parsed.hostname or ""
+        if not parsed.scheme or not hostname:
+            return None
+        netloc = f"[{hostname}]" if ":" in hostname else hostname
+        if parsed.port is not None:
+            netloc = f"{netloc}:{parsed.port}"
+        return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
+    except (TypeError, ValueError):
+        return None
 
 
 def _local_to_utc(dt: datetime) -> datetime:
@@ -42,11 +63,14 @@ class ActivitySlice:
     git_branch: Optional[str] = None
     terminal_command: Optional[str] = None
     terminal_action: Optional[str] = None
+    ssh_target: Optional[str] = None
     screen_context: Optional[str] = None
     semantic_project: Optional[str] = None
     task_id: Optional[str] = None
     task_label: Optional[str] = None
     task_confidence: float = 0.0
+    presence: str = "unknown"
+    confirmed_uid: Optional[str] = None
 
 
 BROWSER_APPS = frozenset([
@@ -67,7 +91,7 @@ def merge_events(
         return []
 
     window_intervals = _parse_intervals(windows, "window")
-    afk_intervals = _parse_intervals(afk, "afk")
+    afk_intervals = _parse_intervals(afk, "afk", truncate=False)
     web_intervals = _parse_intervals(web_events or [], "web")
     context_intervals = _parse_intervals(context_events or [], "context")
     all_intervals = window_intervals + afk_intervals + web_intervals + context_intervals
@@ -102,7 +126,10 @@ def merge_events(
         if win is None or duration <= 0:
             continue
 
-        afk_state = _latest_active(active["afk"])
+        statuses = {item["data"].get("status") for item in active["afk"].values()}
+        presence = "active" if statuses == {"not-afk"} else (
+            "away" if statuses == {"afk"} else "unknown"
+        )
         web = _matching_web_event(active["web"], str(win["data"].get("app") or ""))
         context = _latest_active(active["context"])
         win_data = win["data"]
@@ -114,13 +141,11 @@ def merge_events(
             start=seg_start,
             end=seg_end,
             duration=duration,
-            is_afk=bool(
-                afk_state is not None
-                and afk_state["data"].get("status", "afk") == "afk"
-            ),
+            is_afk=presence == "away",
+            presence=presence,
             primary_app=str(win_data.get("app") or "unknown"),
             primary_title=str(win_data.get("title") or ""),
-            web_url=str(url) if url else None,
+            web_url=sanitize_web_url(str(url)) if url else None,
         )
         if context is not None and _context_applies(item, context["data"]):
             _apply_context_data(item, context["data"])
@@ -140,7 +165,9 @@ def merge_events(
     return slices
 
 
-def _parse_intervals(events: List[Dict[str, Any]], kind: str) -> List[Dict[str, Any]]:
+def _parse_intervals(
+    events: List[Dict[str, Any]], kind: str, *, truncate: bool = True
+) -> List[Dict[str, Any]]:
     intervals: List[Dict[str, Any]] = []
     for order, event in enumerate(events):
         try:
@@ -168,7 +195,7 @@ def _parse_intervals(events: List[Dict[str, Any]], kind: str) -> List[Dict[str, 
                 "data": data,
             }
         )
-    return _truncate_superseded_intervals(intervals, kind)
+    return _truncate_superseded_intervals(intervals, kind) if truncate else intervals
 
 
 def _truncate_superseded_intervals(
@@ -266,6 +293,7 @@ def _apply_context_data(s: ActivitySlice, data: Dict[str, Any]) -> None:
     s.git_branch = data.get("git_branch")
     s.terminal_command = data.get("terminal_command_summary") or data.get("terminal_command")
     s.terminal_action = data.get("terminal_action")
+    s.ssh_target = data.get("ssh_target") or None
 
 
 def _can_coalesce(previous: ActivitySlice, current: ActivitySlice) -> bool:
@@ -273,6 +301,7 @@ def _can_coalesce(previous: ActivitySlice, current: ActivitySlice) -> bool:
         return False
     fields = (
         "is_afk",
+        "presence",
         "primary_app",
         "primary_title",
         "web_url",
@@ -282,6 +311,7 @@ def _can_coalesce(previous: ActivitySlice, current: ActivitySlice) -> bool:
         "git_branch",
         "terminal_command",
         "terminal_action",
+        "ssh_target",
     )
     return all(getattr(previous, field) == getattr(current, field) for field in fields)
 
@@ -319,7 +349,7 @@ def _enrich_with_web_urls(
                 best_url = w["url"]
 
         if best_url:
-            s.web_url = best_url
+            s.web_url = sanitize_web_url(best_url)
 
 
 def _enrich_with_context_events(
@@ -416,18 +446,64 @@ def _enrich_slice_from_git(s: ActivitySlice) -> None:
     return
 
 
+def clip_range(rows: List[ActivitySlice], start: datetime, end: datetime) -> List[ActivitySlice]:
+    """Intersect in UTC so the two occurrences of a local DST hour stay distinct."""
+    left, right = _local_to_utc(start), _local_to_utc(end)
+    result = []
+    for row in rows:
+        a, b = max(left, _local_to_utc(row.start)), min(right, _local_to_utc(row.end))
+        if b > a:
+            result.append(replace(row, start=_utc_to_local(a), end=_utc_to_local(b),
+                                  duration=(b - a).total_seconds()))
+    return result
+
+
+def _bounded_client(name: str) -> Any:
+    import json
+
+    import requests
+    from aw_client import ActivityWatchClient
+
+    class Client(ActivityWatchClient):
+        def _request(self, method: str, endpoint: str, **kwargs: Any) -> Any:
+            response = requests.request(method, self._url(endpoint), timeout=(2, 10), **kwargs)
+            response.raise_for_status()
+            return response
+
+        def _get(self, endpoint: str, params: Optional[dict] = None) -> Any:
+            return self._request("GET", endpoint, params=params)
+
+        def _post(self, endpoint: str, data: Any, params: Optional[dict] = None) -> Any:
+            return self._request(
+                "POST",
+                endpoint,
+                params=params,
+                data=json.dumps(data),
+                headers={"Content-Type": "application/json"},
+            )
+
+        def _delete(self, endpoint: str, data: Any = None) -> Any:
+            return self._request("DELETE", endpoint, json=data or {})
+
+    return Client(name)
+
+
 class DataCollector:
     def __init__(self, client=None, client_name: str = "aw-coach-cli"):
         self._owns_client = client is None
         self._closed = False
         if client is None:
-            from aw_client import ActivityWatchClient
-            client = ActivityWatchClient(client_name)
+            client = _bounded_client(client_name)
         self.client = client
         self._hostname: Optional[str] = None
+        self._bucket_cache: Optional[Any] = None
+        self._buckets_at = 0.0
+        self.bucket_hits = 0
+        self.requests = 0
+        self.failures = 0
 
     def close(self) -> None:
-        if self._closed or not self._owns_client:
+        if getattr(self, "_closed", True) or not self._owns_client:
             return
         self._closed = True
         client = getattr(self, "client", None)
@@ -465,7 +541,7 @@ class DataCollector:
         return self._hostname
 
     def _detect_hostname(self) -> str:
-        buckets = self.client.get_buckets()
+        buckets = self._get_buckets()
         local_hostname = socket.gethostname().lower()
         candidates: List[str] = []
         for bucket_id in buckets:
@@ -492,12 +568,16 @@ class DataCollector:
         utc_start = _local_to_utc(start)
         utc_end = _local_to_utc(end)
 
-        windows = self.client.get_events(
+        windows = self._events(
             f"aw-watcher-window_{self.hostname}", start=utc_start, end=utc_end
         )
-        afk = self.client.get_events(
-            f"aw-watcher-afk_{self.hostname}", start=utc_start, end=utc_end
-        )
+        try:
+            afk = self._events(
+                f"aw-watcher-afk_{self.hostname}", start=utc_start, end=utc_end
+            )
+        except (OSError, RuntimeError, ValueError):
+            # Retain windows with unknown presence when the AFK watcher is unavailable.
+            afk = []
 
         # Try to fetch web bucket data (may not exist)
         web_events_raw = self._fetch_web_events(utc_start, utc_end)
@@ -535,17 +615,21 @@ class DataCollector:
             web_events=web_dicts,
             context_events=context_dicts,
         )
-        # Convert all timestamps to local time for downstream analysis
-        for s in slices:
-            s.start = _utc_to_local(s.start)
-            s.end = _utc_to_local(s.end)
-        return slices
+        return clip_range(slices, start, end)
+
+    def _events(self, bucket_id: str, **kwargs: Any) -> Any:
+        self.requests = getattr(self, "requests", 0) + 1
+        try:
+            return self.client.get_events(bucket_id, **kwargs)
+        except Exception:
+            self.failures = getattr(self, "failures", 0) + 1
+            raise
 
     def _fetch_web_events(
         self, start: datetime, end: datetime
     ) -> List[Dict[str, Any]]:
         """Fetch all web watcher buckets, preserving their browser source."""
-        buckets = self.client.get_buckets()
+        buckets = self._get_buckets()
         result: List[Dict[str, Any]] = []
         known_hostnames = {
             bid.removeprefix("aw-watcher-window_")
@@ -579,7 +663,7 @@ class DataCollector:
                 else suffix
             )
             try:
-                events = self.client.get_events(bucket_id, start=start, end=end)
+                events = self._events(bucket_id, start=start, end=end)
             except Exception:
                 continue
             for event in events:
@@ -598,15 +682,29 @@ class DataCollector:
         """Fetch aw-coach context events. Returns empty list if bucket doesn't exist."""
         bucket = f"aw-coach-context_{self.hostname}"
         try:
-            buckets = self.client.get_buckets()
+            buckets = self._get_buckets()
         except Exception:
             return []
         if bucket not in buckets:
             return []
         try:
-            return list(self.client.get_events(bucket, start=start, end=end))
+            return list(self._events(bucket, start=start, end=end))
         except Exception:
             return []
+
+    def invalidate_buckets(self) -> None:
+        self._bucket_cache = None
+
+    def _get_buckets(self) -> Any:
+        cached = getattr(self, "_bucket_cache", None)
+        now = time.monotonic()
+        if cached is None or now - getattr(self, "_buckets_at", 0) >= 300:
+            cached = self.client.get_buckets()
+            self._bucket_cache = cached
+            self._buckets_at = now
+        else:
+            self.bucket_hits = getattr(self, "bucket_hits", 0) + 1
+        return cached
 
     def fetch_today(self) -> List[ActivitySlice]:
         today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)

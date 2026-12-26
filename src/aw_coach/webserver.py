@@ -135,6 +135,12 @@ class _SecureReportHandler(SimpleHTTPRequestHandler):
         query = parse_qs(urlparse(self.path).query)
         day = self._query_value(query, "date", date.today().isoformat())
         try:
+            if path == "/api/v2/trends":
+                self._send_json(service.get_trends(
+                    day, int(self._query_value(query, "days", "7")),
+                    self._query_value(query, "project", ""),
+                ))
+                return
             if path == "/api/v2/day":
                 self._send_json(service.get_day(day))
                 return

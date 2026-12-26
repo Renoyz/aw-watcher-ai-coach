@@ -11,8 +11,11 @@ from aw_coach.collector import ActivitySlice
 LLM_ACTIVITY_TYPES = frozenset(
     {
         "programming",
+        "terminal",
+        "ai_assisted",
         "writing",
         "meeting",
+        "communication",
         "research",
         "design",
         "entertainment",

@@ -215,6 +215,7 @@ class TasksConfig(BaseModel):
     # Directory names too generic to act as a project identity (e.g. ~/build).
     generic_dirs: List[str] = [
         "build", "src", "doc", "docs", "log", "logs", "out", "dist", "tmp",
+        "config", "sys", "download", "downloads", "下载",
     ]
     # Medium-strength candidates must persist this long (slice seconds)
     # before a task switch is confirmed.
@@ -305,9 +306,22 @@ class AIConfig(BaseModel):
         return v
 
 
+class ModelPricing(BaseModel):
+    input_per_million: float
+    output_per_million: float
+
+    @field_validator("input_per_million", "output_per_million")
+    @classmethod
+    def validate_price(cls, v: float) -> float:
+        if not math.isfinite(v) or v < 0:
+            raise ValueError("model prices must be finite and non-negative")
+        return v
+
+
 class CostConfig(BaseModel):
     monthly_budget_usd: float = 2.86  # ~¥20/month at 2026-06 exchange rate
     alert_thresholds: List[float] = [0.5, 0.8, 1.0]
+    model_pricing: Dict[str, ModelPricing] = {}
 
     @field_validator("monthly_budget_usd")
     @classmethod
@@ -423,6 +437,8 @@ class VisionConfig(BaseModel):
     max_per_hour: int = 6
     max_per_day: int = 72
     min_confidence: float = 0.55
+    allow_unpriced: bool = False
+    estimated_input_tokens: int = 8192
 
     @field_validator("provider")
     @classmethod
@@ -431,7 +447,12 @@ class VisionConfig(BaseModel):
             raise ValueError("vision.provider must be 'openai_compatible'")
         return v
 
-    @field_validator("timeout_seconds", "max_tokens", "interval_minutes")
+    @field_validator(
+        "timeout_seconds",
+        "max_tokens",
+        "interval_minutes",
+        "estimated_input_tokens",
+    )
     @classmethod
     def validate_positive_number(cls, v: int) -> int:
         if v <= 0:
@@ -546,7 +567,7 @@ def _enforce_private_config_mode(path: Path) -> None:
         )
 
 
-def load_config(config_path: Optional[Path] = None) -> Config:
+def load_config(config_path: Optional[Path] = None, *, readonly: bool = False) -> Config:
     path = config_path or DEFAULT_CONFIG_PATH
 
     if not path.exists():
@@ -554,12 +575,14 @@ def load_config(config_path: Optional[Path] = None) -> Config:
         config._source_path = path
         return config
 
-    _enforce_private_config_mode(path)
+    if not readonly:
+        _enforce_private_config_mode(path)
     try:
         with open(path, "rb") as f:
             raw = tomllib.load(f)
     finally:
-        _enforce_private_config_mode(path)
+        if not readonly:
+            _enforce_private_config_mode(path)
 
     remote_missing: Set[str] = set()
     # Screenshot scheduling used to live under ``vision``.  Keep old user
@@ -587,7 +610,7 @@ def load_config(config_path: Optional[Path] = None) -> Config:
         if isinstance(ai_raw, dict)
         else "hybrid"
     )
-    if remote_missing and backend == "openai":
+    if remote_missing and backend == "openai" and not readonly:
         names = ", ".join(sorted(remote_missing))
         raise ValueError(f"OpenAI backend requires environment variable(s): {names}")
     if remote_missing and backend == "hybrid" and isinstance(ai_raw, dict):

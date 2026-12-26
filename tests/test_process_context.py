@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from aw_coach.git_context import GitContext
 from aw_coach.process_context import (
     _find_terminal_foreground_cmd,
     _parse_ps_output,
@@ -192,8 +193,6 @@ class TestCaptureProcessContext:
         assert called is False
 
     def test_captures_cwd_git_and_summary(self, monkeypatch):
-        from aw_coach.git_context import GitContext
-
         procs = [
             (1000, 1, "gnome-terminal-server", "gnome-terminal-server"),
             (1001, 1000, "bash", "bash"),
@@ -204,7 +203,7 @@ class TestCaptureProcessContext:
         )
         monkeypatch.setattr(
             "aw_coach.process_context._read_process_cwd",
-            lambda pid: "/home/yz/code/aw-coach",
+            lambda pid: "/home/user/code/aw-coach",
         )
         monkeypatch.setattr(
             "aw_coach.git_context.get_git_context_from_path",
@@ -215,8 +214,99 @@ class TestCaptureProcessContext:
 
         assert snapshot is not None
         assert snapshot.process_name == "pytest"
-        assert snapshot.process_cwd == "/home/yz/code/aw-coach"
+        assert snapshot.process_cwd == "/home/user/code/aw-coach"
         assert snapshot.git_repo == "aw-coach"
         assert snapshot.git_branch == "feat/context"
         assert snapshot.terminal_command_summary == "pytest"
         assert snapshot.terminal_action == "testing"
+
+
+class TestParseSshTarget:
+    def test_user_host_and_bare_host(self):
+        from aw_coach.process_context import parse_ssh_target
+
+        assert parse_ssh_target("ssh tester@server") == "tester@server"
+        assert parse_ssh_target("ssh server") == "server"
+
+    def test_options_with_and_without_args(self):
+        from aw_coach.process_context import parse_ssh_target
+
+        assert parse_ssh_target("ssh -i ~/.ssh/key -p 2222 tester@server") == "tester@server"
+        assert parse_ssh_target("ssh -tt -o StrictHostKeyChecking=no server") == "server"
+
+    def test_non_ssh_commands_return_none(self):
+        from aw_coach.process_context import parse_ssh_target
+
+        assert parse_ssh_target("pytest tests/") is None
+        assert parse_ssh_target("git push") is None
+        assert parse_ssh_target(None) is None
+        assert parse_ssh_target("ssh") is None
+
+
+class TestCaptureSshDetection:
+    def test_ssh_foreground_process_sets_ssh_target(self, monkeypatch):
+        procs = [
+            (1000, 1, "gnome-terminal-server", "gnome-terminal-server"),
+            (1001, 1000, "bash", "bash"),
+            (1002, 1001, "ssh", "ssh tester@server"),
+        ]
+        monkeypatch.setattr(
+            "aw_coach.process_context._get_user_processes", lambda: procs
+        )
+        monkeypatch.setattr(
+            "aw_coach.process_context._read_process_cwd", lambda pid: None
+        )
+
+        snapshot = capture_process_context(active_app="gnome-terminal")
+
+        assert snapshot is not None
+        assert snapshot.process_name == "ssh"
+        assert snapshot.ssh_target == "tester@server"
+
+    def test_non_ssh_foreground_process_has_no_ssh_target(self, monkeypatch):
+        procs = [
+            (1000, 1, "gnome-terminal-server", "gnome-terminal-server"),
+            (1001, 1000, "bash", "bash"),
+            (1002, 1001, "pytest", "pytest tests/"),
+        ]
+        monkeypatch.setattr(
+            "aw_coach.process_context._get_user_processes", lambda: procs
+        )
+        monkeypatch.setattr(
+            "aw_coach.process_context._read_process_cwd", lambda pid: None
+        )
+
+        snapshot = capture_process_context(active_app="gnome-terminal")
+
+        assert snapshot is not None
+        assert snapshot.ssh_target is None
+
+
+class TestSshLaunchContext:
+    def test_ssh_session_does_not_resolve_local_git(self, monkeypatch):
+        procs = [
+            (1000, 1, "gnome-terminal-server", "gnome-terminal-server"),
+            (1001, 1000, "bash", "bash"),
+            (1002, 1001, "ssh", "ssh tester@server"),
+        ]
+        monkeypatch.setattr(
+            "aw_coach.process_context._get_user_processes", lambda: procs
+        )
+        monkeypatch.setattr(
+            "aw_coach.process_context._read_process_cwd",
+            lambda pid: "/home/user/build/demo_app",
+        )
+
+        def fail_git(cwd):
+            raise AssertionError("git must not be resolved for ssh sessions")
+
+        monkeypatch.setattr(
+            "aw_coach.git_context.get_git_context_from_path", fail_git
+        )
+
+        snapshot = capture_process_context(active_app="gnome-terminal")
+
+        assert snapshot.ssh_target == "tester@server"
+        assert snapshot.process_cwd == "/home/user/build/demo_app"
+        assert snapshot.git_repo is None
+        assert snapshot.git_branch is None

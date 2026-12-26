@@ -74,10 +74,10 @@ class TestEndToEndHybrid:
         # 1. Classify
         results = hybrid.batch_classify(slices)
         assert len(results) == 5
-        assert results[0].activity_type == "programming"   # Cursor → rule (0.90)
+        assert results[0].activity_type == "programming"   # Cursor editor → rule
         assert results[1].activity_type == "admin"         # mystery → LLM
         assert results[2].activity_type == "programming"   # GitHub → LLM (rule=0.80 < threshold)
-        assert results[4].activity_type == "programming"    # Cursor → rule
+        assert results[4].activity_type == "programming"    # Cursor editor → rule
 
         # LLM called with both non-AFK uncertain slices.
         mock_llm.batch_classify.assert_called_once()

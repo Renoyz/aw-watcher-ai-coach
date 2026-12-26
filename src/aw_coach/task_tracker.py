@@ -206,6 +206,8 @@ class TaskSessionTracker:
                 gap = _elapsed_seconds(session.started_at, prev.ended_at)
             if (
                 prev.task_id == session.task_id
+                and not prev.source.get("user_confirmed")
+                and not session.source.get("user_confirmed")
                 and prev.local_date == session.local_date
                 and gap >= 0
                 and gap < MERGE_GAP_SEC

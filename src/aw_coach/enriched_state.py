@@ -334,6 +334,7 @@ class SemanticWorkState:
 
     # === Process context ===
     terminal_command: Optional[str] = None
+    ssh_target: Optional[str] = None
 
     # === Time stats (populated by caller) ===
     switches_last_5min: int = 0

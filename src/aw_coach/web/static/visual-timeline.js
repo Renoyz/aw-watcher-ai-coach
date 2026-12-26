@@ -4,8 +4,8 @@ const $ = (selector, root = document) => root.querySelector(selector);
 const $$ = (selector, root = document) => Array.from(root.querySelectorAll(selector));
 
 const labels = {
-  programming: "开发", ai_assisted: "开发", writing: "写作", research: "调研",
-  meeting: "沟通", social: "社交", design: "设计", admin: "行政",
+  programming: "开发", ai_assisted: "AI 协作", terminal: "终端", writing: "写作", research: "调研",
+  meeting: "会议", communication: "沟通", social: "社交", design: "设计", admin: "行政",
   entertainment: "娱乐", unknown: "其他", sensitive: "其他"
 };
 
@@ -135,6 +135,7 @@ function renderDay(day) {
   $("#raw-count").textContent = String(day.counts.raw_events);
   $("#stage-count").textContent = `${day.counts.stages} 个阶段`;
   $("#open-report").href = `/report-editor.html?kind=daily&start=${encodeURIComponent(day.date)}`;
+  renderQuality(day);
   renderPrivacy(day.status);
   renderVisionHealth(day.status?.visual || {}, day.visual_attempts || []);
   renderTimeMap(day.time_map);
@@ -143,6 +144,69 @@ function renderDay(day) {
   renderInsights(day);
   $("#timeline-loading").hidden = true;
 }
+
+let trendRequest = 0;
+const percent = value => value == null ? "未知" : Math.round(value * 100) + "%";
+const elapsed = seconds => seconds == null ? "未知" : seconds ? formatDuration(seconds) : "0m";
+
+function renderQuality(day) {
+  const q = day.quality || {}, v = q.visual || {};
+  $("#coverage-caption").textContent = "离开状态覆盖 " + percent(q.afk_coverage) +
+    " · 任务归属 " + percent(q.task_coverage) + " · 项目归属 " + percent(q.project_coverage);
+  $("#quality-detail").textContent = "状态未知 " + elapsed(q.unknown_seconds) +
+    " · 窗口间缺口 " + elapsed(q.gap_seconds) + " · 待核对确认 " + (q.pending_confirmations ?? 0) +
+    " · 可用视觉记录 " + (v.usable ?? 0) + " · 低置信 " + (v.low_confidence ?? 0) +
+    " · 解析失败 " + (v.parse_failed ?? 0) + " · 截断 " + (v.truncated ?? 0);
+  if ($("#activity-trends").open) loadTrends();
+}
+
+async function loadTrends() {
+  const request = ++trendRequest, day = state.date;
+  const project = $("#trend-project"), out = $("#trend-result");
+  const query = new URLSearchParams({date: day, days: $("#trend-period").value, project: project.value});
+  out.textContent = "正在读取本机活动…";
+  try {
+    const data = await api("/api/v2/trends?" + query);
+    if (request !== trendRequest || day !== state.date) return;
+    const names = new Set([...data.projects, data.project]);
+    project.replaceChildren(new Option("全部项目", ""));
+    for (const name of names) if (name) project.add(new Option(name, name));
+    project.value = data.project;
+    out.replaceChildren();
+    for (const period of [data.current, data.previous]) {
+      const rate = period.switches_per_hour;
+      const title = period.start + " 至 " + period.end + " · 有样本 " + period.sample_days + "/" + data.days + " 天";
+      out.append(node("strong", "", title), node("p", "", "有效 " + elapsed(period.effective_seconds) +
+        " · 连续专注 " + elapsed(period.deep_work_seconds) + " · 每有效小时切换 " +
+        (rate == null ? "未知" : rate.toFixed(1) + " 次") + " · 离开状态覆盖 " + percent(period.afk_coverage)));
+      const series = node("div", "trend-days");
+      for (const item of period.daily) {
+        const label = item.status === "ok" ? elapsed(item.effective_seconds) :
+          ({missing: "无记录", unavailable: "不可用", no_project_evidence: "无项目证据"})[item.status];
+        const button = node("button", item.status);
+        button.type = "button";
+        button.append(node("span", "", item.date.slice(5)), node("strong", "", label));
+        button.title = item.date + " · 打开当日记录";
+        button.addEventListener("click", () => {
+          state.date = item.date;
+          $("#activity-trends").open = false;
+          resetDay();
+        });
+        series.append(button);
+      }
+      out.append(series);
+    }
+  } catch (error) {
+    if (request === trendRequest && day === state.date) out.textContent = error.message;
+  }
+}
+
+$("#activity-trends").addEventListener("toggle", event => {
+  if (event.currentTarget.open) loadTrends();
+  else trendRequest++;
+});
+$("#trend-period").addEventListener("change", loadTrends);
+$("#trend-project").addEventListener("change", loadTrends);
 
 function renderPrivacy(status) {
   const button = $("#privacy-status");
@@ -199,6 +263,9 @@ function visualStatusLabel(status, errorCode = "") {
   if (status === "pending") return "处理中";
   if (status === "failed") return `失败：${visualErrorLabel(errorCode)}`;
   if (status === "disabled") return "本地分析";
+  if (status === "no_key") return "本地分析：缺少视觉密钥";
+  if (status === "budget_blocked") return `本地分析：${visualErrorLabel(errorCode)}`;
+  if (status === "circuit_open") return "本地分析：远程视觉熔断";
   return status || "未知";
 }
 
@@ -207,6 +274,8 @@ function visualErrorLabel(code) {
     timeout: "超时", http_error: "HTTP 错误", network_error: "网络错误",
     invalid_http_json: "HTTP 响应无效", invalid_response: "响应结构无效",
     invalid_model_json: "模型 JSON 无效", interrupted: "服务中断", no_key: "缺少密钥",
+    pricing_missing: "未配置模型价格", monthly_budget: "月度预算不足",
+    circuit_open: "远程视觉熔断",
     unknown: "未知错误"
   }[code] || code || "未知错误";
 }

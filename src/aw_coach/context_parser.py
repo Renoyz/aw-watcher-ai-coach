@@ -100,9 +100,9 @@ class TitleParser:
         "claude.ai": "claude",
         "gemini.google.com": "gemini",
         "kimi.com": "kimi",
-        "code.tars-ai.com": "tars_code",
-        "xrobot-jenkins.tars-ai.com": "jenkins",
-        "tarsrobot.feishu.cn": "feishu_docs",
+        "code.example.org": "code_host",
+        "jenkins.example.org": "jenkins",
+        "feishu.example.org": "feishu_docs",
     }
 
     # Title/URL keywords → action hint
@@ -363,7 +363,7 @@ class TitleParser:
                 return stripped
 
         # Strategy C: terminal path → last directory name
-        # e.g. ~/projects/x_system  or  ~/ros2_ws/src/x_system
+        # e.g. ~/projects/demo_app  or  ~/ros2_ws/src/demo_app
         # Skip user@host: prompts (handled above); require path-like titles
         if (
             cls._parse_terminal_prompt(title) is None
@@ -386,7 +386,7 @@ class TitleParser:
             return None
 
         # Strategy C++: bare repo-like title, e.g. a terminal spinner line
-        # "⠇ x_system" or a plain directory name "aw-watcher-ai-coach".
+        # "⠇ demo_app" or a plain directory name "aw-watcher-ai-coach".
         bare = re.sub(r"^[^0-9A-Za-z_\-一-鿿]+", "", title_stripped)
         if (
             bare

@@ -265,7 +265,7 @@ screen_understanding:
 ```
 
 **验收标准**：
-- 报告从"VS Code 3h"升级到"x_system 项目 3h (main分支)"
+- 报告从"VS Code 3h"升级到"demo_app 项目 3h (main分支)"
 - 浏览器时间能区分 github.com / stackoverflow.com / youtube.com
 - unknown 场景触发 OCR 后，分类准确率提升
 

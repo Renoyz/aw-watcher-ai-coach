@@ -51,7 +51,7 @@ function renderDocument(document) {
   state.document = document;
   clearConflict();
   $("#title").textContent = `${document.kind === "weekly" ? "周报" : "日报"} · ${document.period_start}`;
-  $("#origin").textContent = `当前来源：${document.current_origin}`;
+  $("#origin").textContent = `当前来源：${originLabel(document.current_origin)}`;
   $("#candidate").hidden = !document.update_available;
   $("#download").href = `/api/reports/${document.id}/download`;
   $("#editor").value = document.content_md;
@@ -98,10 +98,19 @@ async function loadRevisions() {
     const title = documentNode("strong");
     const isCurrent = revision.revision === state.document.current_revision;
     const isCandidate = revision.revision === state.document.candidate_revision;
-    title.textContent = `r${revision.revision} · ${revision.origin}${isCurrent ? "（当前）" : ""}${isCandidate ? "（生成更新）" : ""}`;
+    title.textContent = `r${revision.revision} · ${originLabel(revision.origin)}${isCurrent ? "（当前）" : ""}${isCandidate ? "（生成更新）" : ""}`;
     const time = documentNode("small");
     time.textContent = revision.created_at;
     node.append(title, time);
+    if (isCandidate) {
+      const details = documentNode("details");
+      const summary = documentNode("summary");
+      summary.textContent = "预览候选正文";
+      const content = documentNode("pre");
+      content.textContent = revision.content_md;
+      details.append(summary, content);
+      node.append(details);
+    }
     if (!isCurrent) {
       const restore = documentNode("button");
       restore.type = "button";
@@ -118,7 +127,11 @@ async function restoreRevision(revision) {
   if (!confirm(`确认恢复修订 r${revision}？系统会自动创建一条新的恢复修订。`)) return;
   try {
     const payload = await api(`/api/reports/${state.document.id}/restore`, {
-      method: "POST", body: {revision, version: state.document.version},
+      method: "POST",
+      body: {
+        revision, version: state.document.version,
+        accept_candidate: revision === state.document.candidate_revision,
+      },
     });
     renderDocument(payload.document);
     await loadRevisions();
@@ -191,7 +204,7 @@ function clearConflict() {
 }
 
 function originLabel(origin) {
-  const labels = {generated: "后台生成", user: "用户编辑", restored: "恢复修订", imported: "文件导入"};
+  const labels = {generated: "后台生成", analysis: "每日分析", user: "用户编辑", restored: "恢复修订", imported: "文件导入"};
   return labels[origin] || origin || "未知";
 }
 

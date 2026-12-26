@@ -8,7 +8,7 @@ from numbers import Real
 from typing import List, Optional, Union
 
 from aw_coach.ai.base import LLM_ACTIVITY_TYPES, AIBackend, ClassificationResult
-from aw_coach.ai.cost import CostController
+from aw_coach.ai.cost import CostController, budgeted
 from aw_coach.collector import ActivitySlice
 from aw_coach.rules.engine import RuleEngine, RuleResult
 from aw_coach.storage import Storage
@@ -95,22 +95,28 @@ class HybridBackend:
             return
 
         self._reset_usage()
-        completed = False
         try:
-            llm_results = self.llm.batch_classify(slices)
-            completed = True
-            if not isinstance(llm_results, list) or len(llm_results) != len(slices):
-                logger.warning("LLM returned the wrong number or type of classifications")
-                return
-            for index, llm_result in zip(indices, llm_results):
-                if self._valid_llm_result(llm_result):
-                    results[index] = llm_result
-                else:
-                    logger.warning("Invalid LLM classification; keeping rule result")
-        except Exception as e:
-            logger.warning("LLM batch_classify failed; keeping rule results: %s", e)
-        finally:
-            self._track_call(len(slices), allow_estimate=completed)
+            with budgeted(self.cost, self.llm, "batch_classify", float(estimated_cost)):
+                completed = False
+                try:
+                    llm_results = self.llm.batch_classify(slices)
+                    completed = True
+                    if not isinstance(llm_results, list) or len(llm_results) != len(slices):
+                        logger.warning("LLM returned the wrong number or type of classifications")
+                        return
+                    for index, llm_result in zip(indices, llm_results):
+                        if self._valid_llm_result(llm_result):
+                            results[index] = llm_result
+                        else:
+                            logger.warning("Invalid LLM classification; keeping rule result")
+                except Exception as e:
+                    logger.warning("LLM batch_classify failed; keeping rule results: %s", e)
+                finally:
+                    self._track_call(len(slices), allow_estimate=completed)
+
+        except Exception as exc:
+            logger.warning("Cannot reserve budget for classification: %s", exc)
+            return
 
     def _reset_usage(self) -> None:
         if hasattr(self.llm, "last_usage"):

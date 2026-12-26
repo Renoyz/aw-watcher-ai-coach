@@ -1180,6 +1180,9 @@ def test_static_report_server_exposes_authenticated_dashboard_v2_api(tmp_path):
         def get_day(self, day):
             return {"date": day, "stages": [{"id": "stage-1", "version": 0}]}
 
+        def get_trends(self, day, days, project):
+            return dict(day=day,days=days,project=project)
+
         def get_stage(self, stage_id, day):
             return {"stage": {"id": stage_id}, "date": day}
 
@@ -1223,6 +1226,9 @@ def test_static_report_server_exposes_authenticated_dashboard_v2_api(tmp_path):
         ) as response:
             payload = json.loads(response.read())
         assert payload["stages"][0]["id"] == "stage-1"
+        url = f"{origin}/api/v2/trends?date=2026-07-15&days=30&project=demo"
+        with opener.open(url, timeout=5) as response:
+            assert json.load(response)==dict(day="2026-07-15",days=30,project="demo")
         with opener.open(
             f"{origin}/api/v2/visual-attempts/7?date=2026-07-15", timeout=5
         ) as response:

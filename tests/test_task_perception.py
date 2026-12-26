@@ -115,18 +115,18 @@ class TestTaskSignals:
         monkeypatch.setattr(
             "aw_coach.task_signals.socket.gethostname", lambda: "local-laptop"
         )
-        cfg = TasksConfig(aliases={"ubuntu": "机器人主控"})
+        cfg = TasksConfig(aliases={"ubuntu": "远程开发机"})
         ext = TaskSignalExtractor(cfg)
         task = ext.extract(
             app="gnome-terminal",
-            title="sunrise@ubuntu: ~/x_system",
+            title="tester@ubuntu: ~/demo_app",
             url=None,
             likely_mode="terminal",
             activity_type="programming",
         )
-        assert task.task_id == "x_system"
-        assert task.label == "x_system"
-        assert task.confidence == 0.7
+        assert task.task_id == "demo_app"
+        assert task.label == "demo_app"
+        assert task.confidence == 0.45
 
     def test_local_prompt_no_ssh_signal(self, monkeypatch):
         monkeypatch.setattr(
@@ -135,7 +135,7 @@ class TestTaskSignals:
         ext = TaskSignalExtractor(TasksConfig())
         task = ext.extract(
             app="gnome-terminal",
-            title="yz@local-laptop: ~/projects",
+            title="dev@local-laptop: ~/projects",
             url=None,
             likely_mode="terminal",
             activity_type="programming",
@@ -146,14 +146,14 @@ class TestTaskSignals:
         ext = TaskSignalExtractor(TasksConfig())
         task = ext.extract(
             app="Code",
-            title="x_system",
+            title="demo_app",
             url=None,
             likely_mode="coding",
             activity_type="programming",
-            project="x_system",
+            project="demo_app",
         )
-        assert task.task_id == "x_system"
-        assert task.project == "x_system"
+        assert task.task_id == "demo_app"
+        assert task.project == "demo_app"
 
     def test_mode_change_does_not_change_task_id(self):
         ext = TaskSignalExtractor(TasksConfig())
@@ -163,7 +163,7 @@ class TestTaskSignals:
             url=None,
             likely_mode="coding",
             activity_type="programming",
-            project="x_system",
+            project="demo_app",
         )
         testing = ext.extract(
             app="gnome-terminal",
@@ -171,15 +171,15 @@ class TestTaskSignals:
             url=None,
             likely_mode="testing",
             activity_type="programming",
-            project="x_system",
+            project="demo_app",
         )
-        assert coding.task_id == testing.task_id == "x_system"
+        assert coding.task_id == testing.task_id == "demo_app"
         assert coding.intent == "implement"
         assert testing.intent == "test"
 
     def test_host_suffixed_project_normalizes_via_alias_or_base(self):
         aliased = TaskSignalExtractor(
-            TasksConfig(aliases={"x_system@drobot": "x_system"})
+            TasksConfig(aliases={"demo_app@server": "demo_app"})
         )
         task = aliased.extract(
             app="Code",
@@ -187,9 +187,9 @@ class TestTaskSignals:
             url=None,
             likely_mode="coding",
             activity_type="programming",
-            project="x_system@drobot",
+            project="demo_app@server",
         )
-        assert task.task_id == "x_system"
+        assert task.task_id == "demo_app"
 
         plain = TaskSignalExtractor(TasksConfig())
         task = plain.extract(
@@ -198,24 +198,24 @@ class TestTaskSignals:
             url=None,
             likely_mode="coding",
             activity_type="programming",
-            project="x_system@drobot",
+            project="demo_app@server",
         )
-        assert task.task_id == "x_system"
+        assert task.task_id == "demo_app"
 
     def test_slash_compound_project_resolves_via_segment_alias(self):
         ext = TaskSignalExtractor(
-            TasksConfig(aliases={"X System": "x_system"})
+            TasksConfig(aliases={"Demo App": "demo_app"})
         )
         task = ext.extract(
             app="firefox",
-            title="X-Robot / X System · GitLab",
+            title="Example / Demo App · GitLab",
             url=None,
             likely_mode="browsing",
             activity_type="programming",
-            project="X-Robot / X System",
+            project="Example / Demo App",
         )
-        assert task.project == "x_system"
-        assert task.task_id == "x_system"
+        assert task.project == "demo_app"
+        assert task.task_id == "demo_app"
 
     def test_generic_dir_falls_back_to_git_repo_or_none(self):
         from aw_coach.git_context import GitContext
@@ -227,18 +227,18 @@ class TestTaskSignals:
             url=None,
             likely_mode="building",
             activity_type="programming",
-            git_ctx=GitContext(repo_name="x_system", branch="main"),
+            git_ctx=GitContext(repo_name="demo_app", branch="main"),
             project="build",
         )
-        assert with_repo.task_id == "x_system"
+        assert with_repo.task_id == "demo_app"
 
         without_repo = ext.extract(
             app="gnome-terminal",
-            title="sunrise@drobot: ~/build",
+            title="tester@server: ~/build",
             url=None,
             likely_mode="terminal",
             activity_type="programming",
-            project="build@drobot",
+            project="build@server",
         )
         assert without_repo.task_id == "unknown:programming"
         assert without_repo.project is None
@@ -253,11 +253,58 @@ class TestTaskSignals:
             url=None,
             likely_mode="coding",
             activity_type="programming",
-            git_ctx=GitContext(repo_name="x_system", branch="feature/2.7.1"),
+            git_ctx=GitContext(repo_name="demo_app", branch="feature/1.2.3"),
         )
-        assert task.task_id == "x_system:feature/2.7.1"
-        assert task.project == "x_system"
+        assert task.task_id == "demo_app:feature/1.2.3"
+        assert task.project == "demo_app"
         assert task.intent == "implement"
+
+    def test_ssh_target_adds_evidence_without_identity_change(self):
+        ext = TaskSignalExtractor(TasksConfig())
+        task = ext.extract(
+            app="gnome-terminal",
+            title="htop",
+            url=None,
+            likely_mode="terminal",
+            activity_type="programming",
+            project="demo_app",
+            ssh_target="tester@server",
+        )
+        assert task.task_id == "demo_app"
+        ssh_ev = [e for e in task.evidence if e.source == "ssh"]
+        assert ssh_ev and ssh_ev[0].value == "tester@server"
+
+    def test_ssh_target_matching_title_host_boosts_confidence(self, monkeypatch):
+        monkeypatch.setattr(
+            "aw_coach.task_signals.socket.gethostname", lambda: "local-laptop"
+        )
+        ext = TaskSignalExtractor(TasksConfig())
+        task = ext.extract(
+            app="gnome-terminal",
+            title="tester@server: ~/demo_app",
+            url=None,
+            likely_mode="terminal",
+            activity_type="programming",
+            ssh_target="tester@server",
+        )
+        assert task.task_id == "demo_app"
+        assert task.confidence == 0.85
+
+    def test_ssh_target_mismatched_title_host_keeps_base_confidence(self, monkeypatch):
+        monkeypatch.setattr(
+            "aw_coach.task_signals.socket.gethostname", lambda: "local-laptop"
+        )
+        ext = TaskSignalExtractor(TasksConfig())
+        task = ext.extract(
+            app="gnome-terminal",
+            title="tester@server: ~/demo_app",
+            url=None,
+            likely_mode="terminal",
+            activity_type="programming",
+            ssh_target="ops@other-host",
+        )
+        assert task.task_id == "demo_app"
+        assert task.confidence == 0.45
 
     def test_conflicting_git_context_is_dropped_in_favor_of_title(self):
         start = datetime(2026, 6, 11, 10, 0)
@@ -269,8 +316,8 @@ class TestTaskSignals:
                 is_afk=False,
                 primary_app="gnome-terminal",
                 primary_title="aw-watcher-ai-coach",
-                git_repo="x_system",
-                git_branch="feature/yangzhe/pose_validate",
+                git_repo="demo_app",
+                git_branch="feature/dev/validate_input",
             )
         ]
         rules = [RuleResult("programming", 0.9, "rule")]
@@ -291,16 +338,16 @@ class TestTaskSignals:
                 duration=120,
                 is_afk=False,
                 primary_app="gnome-terminal",
-                primary_title="⠇ x_system",
-                git_repo="x_system",
-                git_branch="feature/2.7.1",
+                primary_title="⠇ demo_app",
+                git_repo="demo_app",
+                git_branch="feature/1.2.3",
             )
         ]
         rules = [RuleResult("programming", 0.9, "rule")]
 
         annotate_task_slices(slices, rules, TasksConfig())
 
-        assert slices[0].task_id == "x_system:feature/2.7.1"
+        assert slices[0].task_id == "demo_app:feature/1.2.3"
 
     def test_annotate_task_slices_prefers_git_repo(self):
         start = datetime(2026, 6, 11, 10, 0)
@@ -353,14 +400,14 @@ class TestTaskSignals:
 
         annotate_task_slices(slices, rules, TasksConfig())
 
-        assert slices[1].semantic_project == "aw-coach"
-        assert slices[1].task_id == "aw-coach"
+        assert slices[1].semantic_project is None
+        assert slices[1].task_id == "unknown:research"
 
     def test_browser_webmail_no_ssh_signal(self):
         ext = TaskSignalExtractor(TasksConfig())
         task = ext.extract(
             app="firefox",
-            title="yz@gmail.com: Re: 会议 — Mozilla Firefox",
+            title="user@example.com: Re: 会议 — Mozilla Firefox",
             url=None,
             likely_mode="browsing",
             activity_type="admin",
@@ -373,7 +420,7 @@ class TestTaskFusion:
         from aw_coach.task_models import WorkTask
 
         engine = TaskFusionEngine()
-        t1 = WorkTask("aw-coach", "aw-coach", "aw-coach", "implement", 0.65)
+        t1 = WorkTask("aw-coach", "aw-coach", "aw-coach", "implement", 0.8)
         r1 = engine.resolve(t1, 30)
         assert r1.task_id == "aw-coach"
 
@@ -401,19 +448,19 @@ class TestTaskFusion:
         from aw_coach.task_models import WorkTask
 
         engine = TaskFusionEngine()
-        engine.resolve(WorkTask("x_system", "x_system", "x_system", "implement", 0.7), 30)
+        engine.resolve(WorkTask("demo_app", "demo_app", "demo_app", "implement", 0.8), 30)
 
         weak = WorkTask("unknown:programming", "programming", None, "unknown", 0.2)
         for _ in range(10):
             result = engine.resolve(weak, 60)
-        assert result.task_id == "x_system"
+        assert result.task_id == "unknown:programming"
 
     def test_reset_pending_discards_accumulated_time(self):
         from aw_coach.task_models import WorkTask
 
         engine = TaskFusionEngine()
-        engine.resolve(WorkTask("a", "a", "a", "implement", 0.6), 30)
-        candidate = WorkTask("b", "b", "b", "implement", 0.7)
+        engine.resolve(WorkTask("a", "a", "a", "implement", 0.8), 30)
+        candidate = WorkTask("b", "b", "b", "implement", 0.8)
         engine.resolve(candidate, 60)
         engine.reset_pending()  # AFK gap
         result = engine.resolve(candidate, 30)
@@ -424,13 +471,19 @@ class TestTaskFusion:
 
         engine = TaskFusionEngine()
         engine.resolve(
-            WorkTask("x_system:feature/2.7.1", "x_system (feature/2.7.1)", "x_system", "implement", 0.82),
+            WorkTask(
+                "demo_app:feature/1.2.3",
+                "demo_app (feature/1.2.3)",
+                "demo_app",
+                "implement",
+                0.82,
+            ),
             30,
         )
-        weaker = WorkTask("x_system", "x_system", "x_system", "research", 0.5)
+        weaker = WorkTask("demo_app", "demo_app", "demo_app", "research", 0.5)
         for _ in range(5):
             result = engine.resolve(weaker, 60)
-        assert result.task_id == "x_system:feature/2.7.1"
+        assert result.task_id == "demo_app"
 
     def test_spinner_title_changes_do_not_switch_task(self):
         start = datetime(2026, 6, 11, 10, 0)
@@ -441,8 +494,8 @@ class TestTaskFusion:
                 duration=30,
                 is_afk=False,
                 primary_app="gnome-terminal",
-                primary_title=f"{spinner} x_system",
-                git_repo="x_system",
+                primary_title=f"{spinner} demo_app",
+                git_repo="demo_app",
                 git_branch="main",
             )
             for i, spinner in enumerate("⠇⠧⠴⠇")
@@ -451,7 +504,7 @@ class TestTaskFusion:
 
         annotate_task_slices(slices, rules, TasksConfig())
 
-        assert {s.task_id for s in slices} == {"x_system"}
+        assert {s.task_id for s in slices} == {"demo_app"}
 
     def test_replay_respects_slice_durations(self):
         start = datetime(2026, 6, 11, 10, 0)
@@ -506,7 +559,7 @@ class TestTaskFusion:
         annotate_task_slices(slices, rules, TasksConfig())
 
         assert slices[1].task_id == "proj-a"
-        assert slices[3].task_id == "proj-a"
+        assert slices[3].task_id == "proj-b"
 
 
 class TestTaskTracker:

@@ -53,19 +53,29 @@ def get_or_generate_work_content(
     config: Optional[Any] = None,
     rebuild: bool = False,
     analysis: Optional[Any] = None,
+    task_sessions: Optional[Sequence[Any]] = None,
+    *,
+    observations: Optional[Sequence[Dict[str, Any]]] = None,
+    persist: bool = True,
 ) -> List[Dict[str, Any]]:
     del analysis
     day = target.isoformat() if isinstance(target, date) else str(target)
-    source = storage.get_screenshot_source_state(day)
-    if rebuild:
-        storage.delete_work_content_items_for_day(day)
-
-    screenshot_rows = storage.get_screenshot_events(day, limit=1000)
+    if observations is None:
+        source = storage.get_screenshot_source_state(day)
+        screenshot_rows = storage.get_screenshot_events(day, limit=1000)
+    else:
+        screenshot_rows = list(observations)
+        source = dict(
+            source_event_count=len(observations),
+            source_event_max_id=max((v.get("id", 0) for v in observations), default=0),
+        )
     if not screenshot_rows:
-        storage.delete_work_content_items_for_day(day)
+        if persist:
+            storage.delete_work_content_items_for_day(day)
         return []
     try:
-        task_sessions = storage.get_task_sessions_for_day(day)
+        if task_sessions is None:
+            task_sessions = storage.get_task_sessions_for_day(day)
     except Exception:
         logger.debug("Task sessions unavailable for work-content extraction", exc_info=True)
         task_sessions = []
@@ -78,17 +88,37 @@ def get_or_generate_work_content(
     if not rebuild and _cache_matches(cached_source, source, source_fingerprint):
         cached = storage.get_work_content_items_for_day(day)
         if cached:
+            if not persist:
+                return [dict(item) for item in cached]
+            try:
+                storage.set_scheduler_state(
+                    "diagnostic:work_content",
+                    json.dumps({"date": day, "mode": "cached", "reason": "fresh"}),
+                )
+            except Exception:
+                logger.debug("Work-content cache diagnostic failed", exc_info=True)
             return [dict(item) for item in cached]
     candidates = extract_work_content_from_screenshot_events(
         screenshot_rows, task_sessions=task_sessions
     )
     backend, cost_controller, rule_only = _backend_and_cost(config, storage)
+    diagnostic: Dict[str, Any] = {}
     items = finalize_work_content_items(
         candidates,
         backend=backend,
         rule_only=rule_only,
         cost_controller=cost_controller,
+        diagnostic=diagnostic,
     )
+    if not persist:
+        return [item.to_dict() for item in items]
+    try:
+        storage.set_scheduler_state(
+            "diagnostic:work_content",
+            json.dumps({"date": day, **diagnostic}, ensure_ascii=False),
+        )
+    except Exception:
+        logger.debug("Work-content diagnostic persistence failed", exc_info=True)
     storage.replace_work_content_items_for_day(
         day,
         items,
@@ -194,6 +224,7 @@ def _backend_and_cost(config: Any, storage: Any) -> Tuple[Any, Any, bool]:
             api_key=openai_config.api_key,
             model=openai_config.model,
             base_url=openai_config.base_url,
+            model_pricing=getattr(config.cost, "model_pricing", {}),
         )
         return backend, CostController(config.cost, storage), False
     except Exception:

@@ -44,7 +44,7 @@
     <div class="top-actions">
       <span class="updated"><i aria-hidden="true"></i><span id="updated-at">加载中</span></span>
       <button class="privacy-pill" id="privacy-status" type="button"><svg class="icon" aria-hidden="true"><use href="#i-shield"/></svg><span>视觉状态</span></button>
-      <button class="avatar" type="button" aria-label="本地用户">YZ</button>
+      <button class="avatar" type="button" aria-label="本地用户">AW</button>
     </div>
   </header>
 
@@ -101,6 +101,16 @@
           <div class="time-map-track" id="time-map-track"></div>
         </div>
       </section>
+
+      <details id="activity-trends" class="card activity-trends">
+        <summary>数据质量与趋势 <span id="coverage-caption">暂无样本</span></summary>
+        <p id="quality-detail"></p>
+        <div class="period-filters">
+          <label>区间 <select id="trend-period"><option value="7">近 7 天</option><option value="30">近 30 天</option></select></label>
+          <label>项目 <select id="trend-project"><option value="">全部项目</option></select></label>
+        </div>
+        <div id="trend-result" aria-live="polite"></div>
+      </details>
 
       <div class="view-toolbar">
         <div class="segmented" role="tablist" aria-label="回顾视图">
@@ -177,7 +187,7 @@
     <div class="modal-body">
       <div class="current-classification"><span>当前分类</span><strong id="current-category">—</strong></div>
       <fieldset><legend>更正为</legend><div class="category-options" id="correction-types">
-        <label><input type="radio" name="corrected_type" value="programming"><span>开发</span></label><label><input type="radio" name="corrected_type" value="writing"><span>写作</span></label><label><input type="radio" name="corrected_type" value="research"><span>调研</span></label><label><input type="radio" name="corrected_type" value="meeting"><span>沟通</span></label><label><input type="radio" name="corrected_type" value="design"><span>设计</span></label><label><input type="radio" name="corrected_type" value="admin"><span>行政</span></label><label><input type="radio" name="corrected_type" value="social"><span>社交</span></label><label><input type="radio" name="corrected_type" value="entertainment"><span>娱乐</span></label>
+        <label><input type="radio" name="corrected_type" value="programming"><span>开发</span></label><label><input type="radio" name="corrected_type" value="ai_assisted"><span>AI 协作</span></label><label><input type="radio" name="corrected_type" value="terminal"><span>终端</span></label><label><input type="radio" name="corrected_type" value="writing"><span>写作</span></label><label><input type="radio" name="corrected_type" value="research"><span>调研</span></label><label><input type="radio" name="corrected_type" value="meeting"><span>会议</span></label><label><input type="radio" name="corrected_type" value="communication"><span>沟通</span></label><label><input type="radio" name="corrected_type" value="design"><span>设计</span></label><label><input type="radio" name="corrected_type" value="admin"><span>行政</span></label><label><input type="radio" name="corrected_type" value="social"><span>社交</span></label><label><input type="radio" name="corrected_type" value="entertainment"><span>娱乐</span></label>
       </div></fieldset>
       <fieldset><legend>应用范围</legend><div class="scope-options">
         <label><input type="radio" name="scope" value="event" checked><span><strong>仅此工作阶段</strong><small>只修改当前阶段</small></span></label><label><input type="radio" name="scope" value="continuous"><span><strong>当前连续阶段</strong><small>同步修改相邻的同类上下文</small></span></label><label><input type="radio" name="scope" value="similar"><span><strong>相似记录</strong><small>当前阶段立即更正，相似活动进入待确认队列</small></span></label>

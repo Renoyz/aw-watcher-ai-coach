@@ -433,3 +433,155 @@ class TestRuleSuggestions:
         suggestions = generate_rule_suggestions(analysis, visual_events=events)
 
         assert not any("13:00" in suggestion for suggestion in suggestions)
+
+
+def test_weekly_report_weights_scores_and_uses_task_switches(generator):
+    short = AnalysisResult(
+        total_hours=1,
+        effective_hours=1,
+        deep_work_hours=0,
+        focus_score=100,
+        productivity_score=100,
+        switch_count=100,
+        task_switch_count=1,
+        activity_breakdown={"programming": 1},
+        hourly_scores=[],
+        task_coverage=0.9,
+        focus_confidence="high",
+        focus_switch_source="task",
+    )
+    long = AnalysisResult(
+        total_hours=9,
+        effective_hours=9,
+        deep_work_hours=0,
+        focus_score=50,
+        productivity_score=50,
+        switch_count=200,
+        task_switch_count=2,
+        activity_breakdown={"programming": 9},
+        hourly_scores=[],
+        task_coverage=0.9,
+        focus_confidence="high",
+        focus_switch_source="task",
+    )
+    report = generator.generate_weekly(date(2026, 7, 20), [short, long])
+    assert "平均专注得分 | 55/100" in report
+    assert "总任务切换 | 3 次" in report
+    assert "总活动类型切换 | 300 次" in report
+    assert "2026-07-20" in report and "2026-07-21" in report
+
+
+def test_weekly_report_keeps_all_days_when_analysis_versions_differ(generator):
+    older = AnalysisResult(
+        total_hours=8,
+        effective_hours=8,
+        deep_work_hours=2,
+        focus_score=90,
+        productivity_score=90,
+        switch_count=5,
+        task_switch_count=2,
+        activity_breakdown={"programming": 8},
+        hourly_scores=[],
+        analysis_version=1,
+        task_coverage=0.9,
+        focus_confidence="high",
+        focus_switch_source="task",
+        report_date=date(2026, 7, 20),
+    )
+    newest = AnalysisResult(
+        total_hours=8,
+        effective_hours=8,
+        deep_work_hours=2,
+        focus_score=60,
+        productivity_score=60,
+        switch_count=6,
+        task_switch_count=3,
+        activity_breakdown={"research": 8},
+        hourly_scores=[],
+        analysis_version=2,
+        task_coverage=0.9,
+        focus_confidence="high",
+        focus_switch_source="task",
+        report_date=date(2026, 7, 21),
+    )
+
+    report = generator.generate_weekly(date(2026, 7, 20), [older, newest])
+
+    assert "有效工作总时长 | 16.0h" in report
+    assert "工作天数 | 2 天" in report
+    assert "programming" in report
+    assert "research" in report
+    assert "暂无可信结果" in report
+
+
+def test_weekly_report_hides_misleading_low_confidence_scores(generator):
+    low_days = [
+        AnalysisResult(
+            total_hours=8,
+            effective_hours=8,
+            deep_work_hours=1,
+            focus_score=31 + index,
+            productivity_score=45,
+            switch_count=10,
+            task_switch_count=4,
+            activity_breakdown={"programming": 8},
+            hourly_scores=[],
+            analysis_version=2,
+            task_coverage=0.04,
+            focus_confidence="low",
+            focus_switch_source="activity",
+            report_date=date(2026, 7, 20 + index),
+        )
+        for index in range(2)
+    ]
+
+    report = generator.generate_weekly(date(2026, 7, 20), low_days)
+
+    assert "平均专注得分 | 暂无可信结果" in report
+    assert "最佳/最差工作日" not in report
+    assert "本周表现稳定" not in report
+    assert "任务归属覆盖" in report
+
+
+def test_weekly_report_includes_cached_projects_outcomes_and_next_steps(generator):
+    analysis = AnalysisResult(
+        total_hours=8,
+        effective_hours=8,
+        deep_work_hours=2,
+        focus_score=70,
+        productivity_score=72,
+        switch_count=5,
+        task_switch_count=2,
+        activity_breakdown={"programming": 8},
+        hourly_scores=[],
+        task_coverage=0.9,
+        focus_confidence="high",
+        focus_switch_source="task",
+        report_date=date(2026, 7, 20),
+    )
+
+    report = generator.generate_weekly(
+        date(2026, 7, 20),
+        [analysis],
+        project_breakdown={"aw-coach": 6.5, "未归属项目": 1.5},
+        work_content_items=[
+            {
+                "date": "2026-07-20",
+                "task_id": "repo:aw-coach",
+                "project": "aw-coach",
+                "title": "修复周报聚合",
+                "summary": "修复跨分析版本的周报时长统计",
+                "outcome": "progressed",
+                "next_step": "补充混合置信度回归测试",
+                "duration_sec": 7200,
+                "confidence": 0.9,
+            }
+        ],
+        work_content_days=1,
+    )
+
+    assert "## 项目投入" in report
+    assert "aw-coach: 6.5h" in report
+    assert "修复跨分析版本的周报时长统计" in report
+    assert "补充混合置信度回归测试" in report
+    assert "工作内容覆盖 1/1 天" in report
