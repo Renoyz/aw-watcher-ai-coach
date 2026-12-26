@@ -6,7 +6,20 @@ from aw_coach.privacy_urls import scrub_derived_urls
 
 def test_sanitize_web_url_removes_userinfo_and_queries():
     value = "https://user:secret@example.com/path?token=abc#/status?tab=process"
-    assert sanitize_web_url(value) == "https://example.com/path#/status"
+    assert sanitize_web_url(value) == "https://example.com/path"
+
+
+def test_sanitize_web_url_removes_sensitive_fragments():
+    assert (
+        sanitize_web_url(
+            "https://login.example.com/callback#access_token=secret&id_token=jwt"
+        )
+        == "https://login.example.com/callback"
+    )
+    assert (
+        sanitize_web_url("https://example.com/app#/projects/aw-coach")
+        == "https://example.com/app"
+    )
 
 
 def test_scrub_derived_urls_preserves_local_dashboard_token():

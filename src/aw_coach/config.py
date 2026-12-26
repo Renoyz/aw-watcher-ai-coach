@@ -437,6 +437,8 @@ class VisionConfig(BaseModel):
     max_per_hour: int = 6
     max_per_day: int = 72
     min_confidence: float = 0.55
+    allow_unpriced: bool = False
+    estimated_input_tokens: int = 8192
 
     @field_validator("provider")
     @classmethod
@@ -445,7 +447,12 @@ class VisionConfig(BaseModel):
             raise ValueError("vision.provider must be 'openai_compatible'")
         return v
 
-    @field_validator("timeout_seconds", "max_tokens", "interval_minutes")
+    @field_validator(
+        "timeout_seconds",
+        "max_tokens",
+        "interval_minutes",
+        "estimated_input_tokens",
+    )
     @classmethod
     def validate_positive_number(cls, v: int) -> int:
         if v <= 0:
@@ -560,7 +567,7 @@ def _enforce_private_config_mode(path: Path) -> None:
         )
 
 
-def load_config(config_path: Optional[Path] = None) -> Config:
+def load_config(config_path: Optional[Path] = None, *, readonly: bool = False) -> Config:
     path = config_path or DEFAULT_CONFIG_PATH
 
     if not path.exists():
@@ -568,12 +575,14 @@ def load_config(config_path: Optional[Path] = None) -> Config:
         config._source_path = path
         return config
 
-    _enforce_private_config_mode(path)
+    if not readonly:
+        _enforce_private_config_mode(path)
     try:
         with open(path, "rb") as f:
             raw = tomllib.load(f)
     finally:
-        _enforce_private_config_mode(path)
+        if not readonly:
+            _enforce_private_config_mode(path)
 
     remote_missing: Set[str] = set()
     # Screenshot scheduling used to live under ``vision``.  Keep old user
@@ -601,7 +610,7 @@ def load_config(config_path: Optional[Path] = None) -> Config:
         if isinstance(ai_raw, dict)
         else "hybrid"
     )
-    if remote_missing and backend == "openai":
+    if remote_missing and backend == "openai" and not readonly:
         names = ", ".join(sorted(remote_missing))
         raise ValueError(f"OpenAI backend requires environment variable(s): {names}")
     if remote_missing and backend == "hybrid" and isinstance(ai_raw, dict):

@@ -209,10 +209,11 @@ def generate_daily_insights(
     day: date | str,
     storage,
     analysis: Optional[object] = None,
+    *, replay=None,
 ) -> List[DailyInsight]:
     """Generate evidence-backed daily insights from persisted local data."""
     day_str = day.isoformat() if isinstance(day, date) else str(day)
-    sessions = _load_sessions(storage, day_str)
+    sessions = _load_sessions(storage, day_str) if replay is None else [s.to_dict() for s in replay]
     screenshot_events = _load_screenshot_events(storage, day_str)
 
     if not sessions and not screenshot_events:

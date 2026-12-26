@@ -130,6 +130,7 @@ def test_dashboard_data_exposes_overview_stage_evidence_and_pagination(tmp_path)
         "succeeded": 1,
         "failed": 1,
         "pending": 0,
+        "blocked": 0,
         "latest_attempt_at": "2026-07-15T09:15:00+08:00",
         "latest_success_at": "2026-07-15T09:10:00+08:00",
         "earliest_next_attempt_at": None,

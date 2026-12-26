@@ -12,16 +12,24 @@ trap cleanup EXIT
 export HOME="$VERIFY_HOME"
 export PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 
-python3 -m ruff check .
-python3 -m mypy src/aw_coach --ignore-missing-imports
+if [[ -n "${PYTHON:-}" ]]; then
+    PYTHON_BIN="$PYTHON"
+elif [[ -x "$ROOT_DIR/.venv/bin/python" ]]; then
+    PYTHON_BIN="$ROOT_DIR/.venv/bin/python"
+else
+    PYTHON_BIN="$(command -v python3)"
+fi
+
+"$PYTHON_BIN" -m ruff check .
+"$PYTHON_BIN" -m mypy src/aw_coach --ignore-missing-imports
 # ResourceWarning raised from __del__ is wrapped by pytest as an unraisable warning,
 # so both categories must be fatal for the test gate to catch leaked resources.
-PYTHONPATH=src python3 -m pytest tests/ -q \
+PYTHONPATH=src "$PYTHON_BIN" -m pytest tests/ -q \
     -W 'error::ResourceWarning' \
     -W 'error::pytest.PytestUnraisableExceptionWarning'
-python3 -m build --wheel
+"$PYTHON_BIN" -m build --wheel
 
-python3 - <<'PY'
+"$PYTHON_BIN" - <<'PY'
 from pathlib import Path
 from zipfile import ZipFile
 

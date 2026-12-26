@@ -16,6 +16,7 @@ from click.testing import CliRunner
 from aw_coach.analyzer import AnalysisResult
 from aw_coach.cli import (
     _dedupe_hourly_analysis_events,
+    _get_weekly_analyses,
     _try_read_from_bucket,
     main,
 )
@@ -31,7 +32,7 @@ from aw_coach.config import (
     load_config,
 )
 from aw_coach.daily_insights import SOURCE_VERSION
-from aw_coach.storage import Storage
+from aw_coach.storage import SCHEMA_VERSION, Storage
 from aw_coach.task_models import TaskSession
 
 
@@ -302,6 +303,15 @@ def test_quiet_flag(tmp_path):
     assert result.exit_code == 0
 
 
+def _report_day(cfg, analysis):
+    snap = _repair_snapshot(date(2026, 6, 23))
+    snap.analysis = analysis
+    with Storage(cfg.db_path) as db:
+        snap.visual_events = db.get_screenshot_events(str(snap.target))
+    snap.project_breakdown = {"fresh-project": 1.0}
+    return snap
+
+
 def test_report_prefers_live_project_breakdown_over_stale_storage(tmp_path):
     cfg = SimpleNamespace(
         db_path=tmp_path / "coach.db",
@@ -322,11 +332,7 @@ def test_report_prefers_live_project_breakdown_over_stale_storage(tmp_path):
     )
 
     with patch("aw_coach.cli.load_config", return_value=cfg), \
-         patch("aw_coach.cli._get_analysis", return_value=analysis), \
-         patch(
-             "aw_coach.cli._project_breakdown_from_sessions",
-             return_value={"fresh-project": 1.0},
-         ):
+         patch("aw_coach.day_snapshot.build_day_snapshot", return_value=_report_day(cfg, analysis)):
         runner = CliRunner()
         result = runner.invoke(main, ["report", "2026-06-23"])
 
@@ -371,7 +377,7 @@ def test_report_work_content_respects_full_ai_boundary(
         return []
 
     with patch("aw_coach.cli.load_config", return_value=cfg), patch(
-        "aw_coach.cli._get_analysis", return_value=analysis
+        "aw_coach.day_snapshot.build_day_snapshot", return_value=_report_day(cfg, analysis)
     ), patch(
         "aw_coach.cli._get_or_generate_daily_insights", return_value=[]
     ), patch(
@@ -408,7 +414,7 @@ def test_report_regeneration_replaces_imported_daily_file(tmp_path):
     )
 
     with patch("aw_coach.cli.load_config", return_value=cfg), \
-         patch("aw_coach.cli._get_analysis", return_value=analysis):
+         patch("aw_coach.day_snapshot.build_day_snapshot", return_value=_report_day(cfg, analysis)):
         result = CliRunner().invoke(main, ["report", "2026-06-23"])
 
     assert result.exit_code == 0
@@ -466,7 +472,7 @@ def test_report_writes_persisted_visual_events_to_markdown(tmp_path):
     )
 
     with patch("aw_coach.cli.load_config", return_value=cfg), \
-         patch("aw_coach.cli._get_analysis", return_value=analysis):
+         patch("aw_coach.day_snapshot.build_day_snapshot", return_value=_report_day(cfg, analysis)):
         result = CliRunner().invoke(main, ["report", "2026-06-23"])
 
     report_path = cfg.reports_dir / "daily" / "2026-06-23.md"
@@ -477,7 +483,7 @@ def test_report_writes_persisted_visual_events_to_markdown(tmp_path):
     assert "must not reach markdown" not in report_text
 
 
-def test_report_prefers_task_session_ledger(tmp_path):
+def test_report_uses_replay_despite_stale_ledger(tmp_path):
     cfg = SimpleNamespace(
         db_path=tmp_path / "coach.db",
         reports_dir=tmp_path / "reports",
@@ -509,13 +515,14 @@ def test_report_prefers_task_session_ledger(tmp_path):
     )
 
     with patch("aw_coach.cli.load_config", return_value=cfg), \
-         patch("aw_coach.cli._get_analysis", return_value=analysis):
+         patch("aw_coach.day_snapshot.build_day_snapshot", return_value=_report_day(cfg, analysis)):
         runner = CliRunner()
         result = runner.invoke(main, ["report", "2026-06-23"])
 
     assert result.exit_code == 0
-    assert "ledger-project" in result.output
-    assert "live-task" not in result.output
+    assert "ledger-project" not in result.output
+    assert "fresh-project" in result.output
+    assert "ledger-task" not in result.output
 
 
 def test_task_timeline_and_explain_commands(tmp_path):
@@ -580,8 +587,12 @@ def test_insights_command_outputs_daily_observations(tmp_path):
         hourly_scores=[],
     )
 
+    with Storage(cfg.db_path, readonly=True) as db:
+        sessions = [db.task_session_from_row(row) for row in db.get_task_timeline("2026-06-23")]
+    snap = SimpleNamespace(analysis=analysis, slices=[1], task_sessions=sessions,
+                           source_fingerprint="replay")
     with patch("aw_coach.cli.load_config", return_value=cfg), \
-         patch("aw_coach.cli._get_analysis", return_value=analysis):
+         patch("aw_coach.cli._read_replay", return_value=snap):
         runner = CliRunner()
         result = runner.invoke(main, ["insights", "2026-06-23"])
 
@@ -612,7 +623,7 @@ def test_insights_command_json_output(tmp_path):
         )
 
     with patch("aw_coach.cli.load_config", return_value=cfg), \
-         patch("aw_coach.cli._get_analysis", return_value=None):
+         patch("aw_coach.cli._read_replay", side_effect=OSError("offline")):
         runner = CliRunner()
         result = runner.invoke(main, ["insights", "--json", "2026-06-23"])
 
@@ -808,6 +819,9 @@ def test_health_command_reads_local_state(tmp_path):
 
     assert result.exit_code == 0
     assert "service:" in result.output
+    assert "version:" in result.output
+    assert f"db={SCHEMA_VERSION}" in result.output
+    assert "vision_gate:" in result.output
     assert "last_summary:" in result.output
     assert "last_delivery:" in result.output
     assert "summary=notify" in result.output
@@ -1357,13 +1371,17 @@ def _report_ai_analysis():
 
 
 def _run_report_with_ai(cfg, arguments):
-    with patch("aw_coach.cli.load_config", return_value=cfg), patch(
-        "aw_coach.cli._get_analysis", return_value=_report_ai_analysis()
-    ), patch(
-        "aw_coach.cli._get_or_generate_daily_insights", return_value=[]
-    ), patch(
-        "aw_coach.reports.documents.polish_facts",
-        return_value="## 工作摘要（AI 润色）\n\n- 打磨后的结论",
+    with (
+        patch("aw_coach.cli.load_config", return_value=cfg),
+        patch(
+            "aw_coach.day_snapshot.build_day_snapshot",
+            return_value=_report_day(cfg, _report_ai_analysis()),
+        ),
+        patch("aw_coach.cli._get_or_generate_daily_insights", return_value=[]),
+        patch(
+            "aw_coach.reports.documents.polish_facts",
+            return_value="## 工作摘要（AI 润色）\n\n- 打磨后的结论",
+        ),
     ):
         return CliRunner(mix_stderr=False).invoke(main, arguments)
 
@@ -1413,9 +1431,48 @@ def _run_weekly(cfg, arguments, *, mix_stderr=True):
         hourly_scores=[],
     )
     with patch("aw_coach.cli.load_config", return_value=cfg), patch(
-        "aw_coach.cli._get_analysis", return_value=analysis
+        "aw_coach.cli._get_weekly_analyses", return_value=[analysis]
     ):
         return CliRunner(mix_stderr=mix_stderr).invoke(main, arguments)
+
+
+def test_weekly_loader_fetches_one_range_and_splits_cross_midnight_slice():
+    start = datetime(2026, 7, 20, 23, 30)
+    cross_midnight = ActivitySlice(
+        start=start,
+        end=start + timedelta(hours=1),
+        duration=3600,
+        is_afk=False,
+        primary_app="Code",
+        primary_title="main.py",
+        web_url=None,
+    )
+
+    class Collector:
+        def __init__(self):
+            self.calls = []
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, exc_type, exc_value, traceback):
+            return None
+
+        def fetch_range(self, range_start, range_end):
+            self.calls.append((range_start, range_end))
+            return [cross_midnight]
+
+    collector = Collector()
+    config = Config(tasks=TasksConfig(enabled=False))
+    with patch("aw_coach.collector.DataCollector", return_value=collector):
+        results = _get_weekly_analyses(date(2026, 7, 20), config)
+
+    assert len(collector.calls) == 1
+    assert [item.report_date for item in results] == [
+        date(2026, 7, 20),
+        date(2026, 7, 21),
+    ]
+    assert [item.total_hours for item in results] == pytest.approx([0.5, 0.5])
 
 
 def test_weekly_start_selects_requested_week(tmp_path):

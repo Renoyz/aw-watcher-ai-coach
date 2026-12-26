@@ -76,6 +76,49 @@ class TestCostController:
         )
         assert cost == pytest.approx(4.0)
 
+    def test_authorize_call_blocks_unknown_price_by_default(self, cost_controller):
+        decision = cost_controller.authorize_call(
+            "custom-unpriced-model", 8192, 4096
+        )
+
+        assert decision.allowed is False
+        assert decision.reason == "pricing_missing"
+        assert decision.estimated_cost_usd is None
+
+    def test_authorize_call_allows_explicit_unpriced_exception(self, cost_controller):
+        decision = cost_controller.authorize_call(
+            "custom-unpriced-model",
+            8192,
+            4096,
+            allow_unpriced=True,
+        )
+
+        assert decision.allowed is True
+        assert decision.reason == "unpriced_override"
+        assert decision.estimated_cost_usd is None
+
+    def test_authorize_call_blocks_when_estimate_exceeds_budget(self, storage):
+        from aw_coach.config import ModelPricing
+
+        controller = CostController(
+            CostConfig(
+                monthly_budget_usd=0.01,
+                model_pricing={
+                    "vision-model": ModelPricing(
+                        input_per_million=10.0,
+                        output_per_million=20.0,
+                    )
+                },
+            ),
+            storage,
+        )
+
+        decision = controller.authorize_call("vision-model", 8192, 4096)
+
+        assert decision.allowed is False
+        assert decision.reason == "monthly_budget"
+        assert decision.estimated_cost_usd is not None
+
     def test_this_month_total(self, cost_controller, storage):
         storage.record_cost("gpt-4o-mini", 500, 100, 0.05, "op1")
         storage.record_cost("gpt-4o-mini", 300, 80, 0.03, "op2")
@@ -164,6 +207,22 @@ class TestOpenAIBackend:
         backend.model = "custom-unpriced-model"
 
         assert math.isinf(backend.estimate_cost("batch_classify", 1))
+
+    def test_custom_model_pricing_makes_backend_cost_finite(self):
+        from aw_coach.config import ModelPricing
+
+        backend = OpenAIBackend.__new__(OpenAIBackend)
+        backend.model = "custom-model"
+        backend._model_pricing = {
+            "custom-model": ModelPricing(
+                input_per_million=2.0,
+                output_per_million=4.0,
+            )
+        }
+
+        assert backend.estimate_cost("batch_classify", 1) == pytest.approx(
+            250 / 1_000_000 * 2.0 + 30 / 1_000_000 * 4.0
+        )
 
     def test_client_disables_sdk_retries(self, monkeypatch):
         constructor = MagicMock()

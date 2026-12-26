@@ -686,6 +686,33 @@ def test_v20_adds_report_documents_and_preserves_data(tmp_path):
     assert len(list(tmp_path.glob("legacy-v19.db.bak-v19-*"))) == 1
 
 
+def test_v22_scrubs_sensitive_url_fragments_from_derived_data(tmp_path):
+    db_path = tmp_path / "legacy-v21.db"
+    with Storage(db_path) as storage:
+        storage.set_scheduler_state(
+            "url-evidence",
+            json.dumps(
+                {
+                    "external": (
+                        "https://login.example.com/callback"
+                        "#access_token=secret&id_token=jwt"
+                    ),
+                    "dashboard": "http://127.0.0.1:5600/report?token=local",
+                }
+            ),
+        )
+        storage._conn.execute("PRAGMA user_version = 21")
+        storage._conn.commit()
+
+    with Storage(db_path) as migrated:
+        payload = json.loads(migrated.get_scheduler_state("url-evidence", "{}"))
+        assert payload["external"] == "https://login.example.com/callback"
+        assert payload["dashboard"] == "http://127.0.0.1:5600/report?token=local"
+        assert migrated._conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+
+    assert len(list(tmp_path.glob("legacy-v21.db.bak-v21-*"))) == 1
+
+
 def _save_generated_report(storage, content="generated one", fingerprint="fp-one"):
     return storage.save_generated_report(
         report_key="daily:2026-07-20",

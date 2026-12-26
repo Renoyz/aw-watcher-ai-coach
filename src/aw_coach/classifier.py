@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional, Protocol, Set, Tuple, Union
 
 from aw_coach.ai.base import AIBackend, ClassificationResult
-from aw_coach.ai.cost import CostController
+from aw_coach.ai.cost import CostController, budgeted
 from aw_coach.collector import ActivitySlice
 from aw_coach.config import Config, CostConfig
 from aw_coach.rules.engine import RuleEngine, RuleResult
@@ -124,19 +124,25 @@ class LLMOnlyClassifier:
                 self.llm.last_usage = None
             except (AttributeError, TypeError):
                 pass
-        completed = False
         try:
-            llm_results = self.llm.batch_classify(slices)
-            completed = True
-            if not isinstance(llm_results, list) or len(llm_results) != len(slices):
-                logger.warning("LLM returned the wrong number or type of classifications")
-                return fallback
-            return llm_results
-        except Exception as e:
-            logger.warning("LLM classification failed: %s", e)
+            with budgeted(self.cost, self.llm, "batch_classify", float(estimated_cost)):
+                completed = False
+                try:
+                    llm_results = self.llm.batch_classify(slices)
+                    completed = True
+                    if not isinstance(llm_results, list) or len(llm_results) != len(slices):
+                        logger.warning("LLM returned the wrong number or type of classifications")
+                        return fallback
+                    return llm_results
+                except Exception as e:
+                    logger.warning("LLM classification failed: %s", e)
+                    return fallback
+                finally:
+                    self._track_call(len(slices), allow_estimate=completed)
+
+        except Exception as exc:
+            logger.warning("Cannot reserve budget for classification: %s", exc)
             return fallback
-        finally:
-            self._track_call(len(slices), allow_estimate=completed)
 
     def _track_call(self, count: int, allow_estimate: bool) -> None:
         usage = getattr(self.llm, "last_usage", None)
@@ -252,6 +258,7 @@ def create_classifier(
             api_key=config.ai.openai.api_key,
             model=config.ai.openai.model,
             base_url=config.ai.openai.base_url,
+            model_pricing=config.cost.model_pricing,
         )
         return StorageScopedClassifier(
             mode="openai",
@@ -276,6 +283,7 @@ def create_classifier(
                 api_key=config.ai.openai.api_key,
                 model=config.ai.openai.model,
                 base_url=config.ai.openai.base_url,
+                model_pricing=config.cost.model_pricing,
             )
             return StorageScopedClassifier(
                 mode="hybrid",

@@ -68,6 +68,8 @@ class AnalysisResult:
     focus_switch_source: str = "activity"
     hourly_metrics: List[HourlyFocusMetric] = field(default_factory=list)
     report_date: Optional[date] = None
+    project_breakdown: Dict[str, float] = field(default_factory=dict)
+    quality: Dict = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if self.continuous_focus_hours is None:

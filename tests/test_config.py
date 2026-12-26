@@ -50,6 +50,8 @@ def test_default_config_no_file():
     assert config.vision.interval_minutes == 10
     assert config.vision.max_per_hour == 6
     assert config.vision.max_per_day == 72
+    assert config.vision.allow_unpriced is False
+    assert config.vision.estimated_input_tokens == 8192
 
 
 def test_partial_config_merges_with_defaults():
@@ -162,6 +164,8 @@ interval_minutes = 15
 max_per_hour = 4
 max_per_day = 32
 min_confidence = 0.65
+allow_unpriced = true
+estimated_input_tokens = 4096
 """
     with tempfile.NamedTemporaryFile(mode="w", suffix=".toml", delete=False) as f:
         f.write(toml_content)
@@ -188,6 +192,8 @@ min_confidence = 0.65
     assert config.vision.max_per_hour == 4
     assert config.vision.max_per_day == 32
     assert config.vision.min_confidence == 0.65
+    assert config.vision.allow_unpriced is True
+    assert config.vision.estimated_input_tokens == 4096
 
 
 def test_invalid_backend_raises():

@@ -76,11 +76,16 @@ def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
     return {str(row[1]) for row in connection.execute(f"PRAGMA table_info({table})")}
 
 
-def scrub_derived_urls(connection: sqlite3.Connection, *, apply: bool = False) -> UrlScrubResult:
+def scrub_derived_urls(
+    connection: sqlite3.Connection,
+    *,
+    apply: bool = False,
+    manage_transaction: bool = True,
+) -> UrlScrubResult:
     """Scan or idempotently scrub external URL secrets from derived data."""
     scanned_rows = changed_rows = changed_urls = 0
     by_field: Dict[str, int] = {}
-    if apply:
+    if apply and manage_transaction:
         connection.execute("BEGIN IMMEDIATE")
     try:
         tables: Dict[str, set[str]] = {}
@@ -107,10 +112,10 @@ def scrub_derived_urls(connection: sqlite3.Connection, *, apply: bool = False) -
                         f'UPDATE "{table}" SET "{column}" = ? WHERE rowid = ?',
                         (cleaned, rowid),
                     )
-        if apply:
+        if apply and manage_transaction:
             connection.commit()
     except Exception:
-        if apply:
+        if apply and manage_transaction:
             connection.rollback()
         raise
     return UrlScrubResult(scanned_rows, changed_rows, changed_urls, by_field)

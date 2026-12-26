@@ -102,6 +102,16 @@
         </div>
       </section>
 
+      <details id="activity-trends" class="card activity-trends">
+        <summary>数据质量与趋势 <span id="coverage-caption">暂无样本</span></summary>
+        <p id="quality-detail"></p>
+        <div class="period-filters">
+          <label>区间 <select id="trend-period"><option value="7">近 7 天</option><option value="30">近 30 天</option></select></label>
+          <label>项目 <select id="trend-project"><option value="">全部项目</option></select></label>
+        </div>
+        <div id="trend-result" aria-live="polite"></div>
+      </details>
+
       <div class="view-toolbar">
         <div class="segmented" role="tablist" aria-label="回顾视图">
           <button id="visual-tab" class="active" type="button" role="tab" aria-selected="true" aria-controls="visual-panel"><svg class="icon" aria-hidden="true"><use href="#i-sparkle"/></svg> 视觉回顾</button>

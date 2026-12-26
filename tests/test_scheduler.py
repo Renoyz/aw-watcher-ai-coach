@@ -8,9 +8,17 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from aw_coach.collector import ActivitySlice
-from aw_coach.config import CURRENT_SCREENSHOT_CONSENT_VERSION, Config, ScreenshotConfig
+from aw_coach.config import (
+    CURRENT_SCREENSHOT_CONSENT_VERSION,
+    Config,
+    CostConfig,
+    ModelPricing,
+    ScreenshotConfig,
+    VisionConfig,
+)
 from aw_coach.scheduler import CoachScheduler
 from aw_coach.screenshot import ScreenshotAnalysisResult, VisionActivityResult
+from aw_coach.storage import Storage
 
 
 def test_component_error_diagnostic_keeps_bounded_error_detail():
@@ -217,6 +225,157 @@ def test_screenshot_submission_is_bounded_and_non_blocking():
 
     scheduler._screenshot_executor.submit.assert_called_once()
     assert scheduler._screenshot_future is pending
+
+
+def test_vision_access_blocks_unpriced_model_before_client_creation(tmp_path):
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler.config = Config(
+        vision=VisionConfig(
+            enabled=True,
+            api_key="secret",
+            model="unpriced-vision",
+        )
+    )
+    scheduler._get_vision_client = Mock()
+
+    with Storage(tmp_path / "coach.db") as storage:
+        client, status, error = scheduler._vision_access(storage)
+
+    assert client is None
+    assert status == "budget_blocked"
+    assert error == "pricing_missing"
+    scheduler._get_vision_client.assert_not_called()
+
+
+def test_vision_access_allows_explicit_unpriced_exception(tmp_path):
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler.config = Config(
+        vision=VisionConfig(
+            enabled=True,
+            api_key="secret",
+            model="unpriced-vision",
+            allow_unpriced=True,
+        )
+    )
+    expected_client = Mock()
+    scheduler._get_vision_client = Mock(return_value=expected_client)
+
+    with Storage(tmp_path / "coach.db") as storage:
+        client, status, error = scheduler._vision_access(storage)
+
+    assert client is expected_client
+    assert status == "pending"
+    assert error == ""
+
+
+def test_vision_access_blocks_priced_call_over_budget(tmp_path):
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler.config = Config(
+        cost=CostConfig(
+            monthly_budget_usd=0.01,
+            model_pricing={
+                "priced-vision": ModelPricing(
+                    input_per_million=10.0,
+                    output_per_million=20.0,
+                )
+            },
+        ),
+        vision=VisionConfig(
+            enabled=True,
+            api_key="secret",
+            model="priced-vision",
+        ),
+    )
+    scheduler._get_vision_client = Mock()
+
+    with Storage(tmp_path / "coach.db") as storage:
+        client, status, error = scheduler._vision_access(storage)
+
+    assert client is None
+    assert status == "budget_blocked"
+    assert error == "monthly_budget"
+    scheduler._get_vision_client.assert_not_called()
+
+
+def test_vision_access_skips_remote_client_while_circuit_is_open(tmp_path):
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler.config = Config(
+        vision=VisionConfig(
+            enabled=True,
+            api_key="secret",
+            model="unpriced-vision",
+            allow_unpriced=True,
+        )
+    )
+    scheduler._get_vision_client = Mock()
+
+    with Storage(tmp_path / "coach.db") as storage:
+        circuit = scheduler._vision_circuit(storage)
+        for _ in range(3):
+            circuit.record_failure(datetime.now(timezone.utc))
+        client, status, error = scheduler._vision_access(storage)
+
+    assert client is None
+    assert status == "circuit_open"
+    assert error == "circuit_open"
+    scheduler._get_vision_client.assert_not_called()
+
+
+def test_report_enrichment_is_submitted_without_running_remote_work_inline():
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler.config = Config()
+    scheduler._report_future = None
+    scheduler._pending_report_enrichment = None
+    pending = Mock()
+    pending.done.return_value = False
+    scheduler._report_executor = Mock()
+    scheduler._report_executor.submit.return_value = pending
+
+    submitted = scheduler._submit_report_enrichment(
+        date(2026, 7, 27),
+        source_fingerprint="source-fp",
+        status="provisional",
+        analysis=Mock(),
+        project_breakdown={"aw-coach": 2.0},
+        inbox_items=[],
+        daily_insights=[],
+        visual_events=[],
+    )
+
+    assert submitted is True
+    scheduler._report_executor.submit.assert_called_once()
+    assert scheduler._report_future is pending
+    assert scheduler._pending_report_enrichment["source_fingerprint"] == "source-fp"
+
+
+def test_report_enrichment_timeout_keeps_deterministic_report(monkeypatch):
+    scheduler = CoachScheduler.__new__(CoachScheduler)
+    scheduler.config = SimpleNamespace(
+        report=SimpleNamespace(llm_timeout_seconds=1)
+    )
+    future = Mock()
+    future.done.return_value = False
+    scheduler._report_future = future
+    scheduler._pending_report_enrichment = {
+        "report_date": date(2026, 7, 27),
+        "source_fingerprint": "source-fp",
+        "status": "provisional",
+        "submitted_at": datetime.now() - timedelta(seconds=5),
+    }
+    scheduler._report_executor = Mock()
+    replacement = Mock()
+    monkeypatch.setattr(
+        "aw_coach.scheduler.ThreadPoolExecutor",
+        Mock(return_value=replacement),
+    )
+
+    scheduler._poll_report_enrichment()
+
+    future.cancel.assert_called_once()
+    assert scheduler._report_executor is not replacement
+    scheduler._report_executor.shutdown.assert_not_called()
+    assert scheduler._report_future is None
+    assert scheduler._pending_report_enrichment is None
 
 
 def test_persisted_rate_limit_survives_scheduler_restart():

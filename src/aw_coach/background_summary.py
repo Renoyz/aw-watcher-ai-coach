@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from typing import List, Optional
 
+from aw_coach.ai.cost import budgeted
 from aw_coach.analyzer import AnalysisResult
 from aw_coach.config import Config
 from aw_coach.task_models import TaskSession
@@ -188,6 +189,7 @@ def generate_background_summary(
             api_key=config.ai.openai.api_key,
             model=config.ai.openai.model,
             base_url=config.ai.openai.base_url,
+            model_pricing=config.cost.model_pricing,
         )
         prompt = build_background_summary_prompt(
             analysis, semantic_state, corrections, task_sessions
@@ -199,19 +201,19 @@ def generate_background_summary(
                 logger.warning("Background summary skipped: monthly budget exhausted")
                 return None
 
-        response = backend.chat_completion(
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.3,
-            max_tokens=500,
-        )
-        raw = response.choices[0].message.content or ""
-        summary = raw.strip()
-        if not summary:
-            return None
-
-        if cost_controller is not None:
-            _track_cost(cost_controller, backend.model, response, prompt, summary)
-        return summary
+        with budgeted(
+            cost_controller, backend, "summary", estimated if cost_controller is not None else 0.0
+        ):
+            response = backend.chat_completion(
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.3,
+                max_tokens=500,
+            )
+            raw = response.choices[0].message.content or ""
+            summary = raw.strip()
+            if cost_controller is not None:
+                _track_cost(cost_controller, backend.model, response, prompt, summary)
+            return summary or None
     except Exception as e:
         logger.warning(f"Background summary generation failed: {e}")
         return None

@@ -19,7 +19,7 @@ from aw_coach.private_permissions import (
 from aw_coach.task_models import TaskSession, WorkContent, stable_session_uid, task_local_date
 from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 23
 
 INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
 MESSAGE_STATUSES = frozenset({"unread", "read"})
@@ -439,7 +439,104 @@ class Storage:
             except Exception:
                 self._conn.rollback()
                 raise
+        if version < 22:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 22:
+                    from aw_coach.privacy_urls import scrub_derived_urls
+
+                    scrub_derived_urls(
+                        self._conn,
+                        apply=True,
+                        manage_transaction=False,
+                    )
+                    self._conn.execute("PRAGMA user_version = 22")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
         self._conn.commit()
+        if version < 23:
+            with self._conn:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked = self._conn.execute("PRAGMA user_version").fetchone()[0]
+                if locked > SCHEMA_VERSION:
+                    raise RuntimeError("Database schema is newer than supported")
+                if locked < 23:
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS task_confirmations(
+                        session_uid TEXT PRIMARY KEY, local_date TEXT NOT NULL,
+                        task_id TEXT NOT NULL,
+                        label TEXT NOT NULL, started_at TEXT NOT NULL, ended_at TEXT,
+                        confirmed_at TEXT NOT NULL)""")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS confirmation_day "
+                                       "ON task_confirmations(local_date)")
+                    self._conn.execute("""CREATE TABLE IF NOT EXISTS cost_reservations(
+                        id TEXT PRIMARY KEY, model TEXT NOT NULL, operation TEXT NOT NULL,
+                        created TEXT NOT NULL, estimate REAL NOT NULL CHECK(estimate>=0),
+                        state TEXT NOT NULL, actual REAL)""")
+                    self._conn.execute("CREATE INDEX IF NOT EXISTS budget_active "
+                                       "ON cost_reservations(state,created)")
+                    for row in self._legacy_confirmations():
+                        self._store_confirmation(row)
+                    self._conn.execute("PRAGMA user_version = 23")
+
+    def _legacy_confirmations(self, day: Optional[str] = None) -> List[Dict[str, Any]]:
+        rows = self._conn.execute(
+            "SELECT * FROM task_sessions" + (" WHERE local_date=?" if day else ""),
+            (day,) if day else (),
+        )
+        confirmed = []
+        for row in rows:
+            if row["session_uid"] and self._safe_json_dict(row["source_json"]).get(
+                "user_confirmed"
+            ):
+                confirmed.append(dict(row))
+        return confirmed
+
+    def _store_confirmation(self, row: Dict[str, Any]) -> None:
+        self._conn.execute(
+            """INSERT OR REPLACE INTO task_confirmations
+                (session_uid,local_date,task_id,label,started_at,ended_at,confirmed_at)
+                VALUES(?,?,?,?,?,?,?)""",
+            (row["session_uid"], row["local_date"], row["task_id"], row["label"],
+             row["started_at"], row["ended_at"], now_local_iso()),
+        )
+
+    def confirmations(self, day: str) -> List[Dict[str, Any]]:
+        if not self._table_exists("task_confirmations"):
+            return self._legacy_confirmations(day)
+        return [dict(row) for row in self._conn.execute(
+            "SELECT * FROM task_confirmations WHERE local_date=? ORDER BY started_at,session_uid",
+            (day,),
+        )]
+
+    def confirm_active(self, uid: str, label: str) -> str:
+        from aw_coach.task_models import TaskEvidence
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            active = self.get_active_task_session()
+            if not active or active["session_uid"] != uid:
+                raise ValueError("Active session changed. Check the current task again.")
+            task = TaskSession.from_dict(active)
+            task.label = label
+            task.confidence = 1.0
+            task.source["user_confirmed"] = True
+            task.evidence = [e for e in task.evidence if e.source != "user_confirmation"]
+            task.evidence.append(TaskEvidence("user_confirmation", label, 1.0))
+            self._store_confirmation(task.to_dict())
+            self._upsert_task_session_no_commit(task)
+            self._rebuild_task_daily_summary_no_commit(
+                task.local_date or task_local_date(task.started_at)
+            )
+            return task.task_id
 
     def _migrate_report_documents(self) -> None:
         self._conn.executescript("""
@@ -1476,6 +1573,72 @@ class Storage:
 
     # === Cost Log ===
 
+    def pending_costs(self) -> Dict[str, float]:
+        if not self._table_exists("cost_reservations"):
+            return {}
+        month = date.today().isoformat()[:7]
+        return {
+            r[0]: float(r[1])
+            for r in self._conn.execute(
+                "SELECT state,SUM(estimate) FROM cost_reservations "
+                "WHERE substr(created,1,7)=? AND state IN ('pending','unknown') GROUP BY state",
+                (month,),
+            )
+        }
+
+    def reserve_cost(
+        self, uid: str, model: str, operation: str, estimate: float, budget: float
+    ) -> bool:
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            used = self.get_monthly_cost() + sum(self.pending_costs().values())
+            if used + estimate > budget:
+                return False
+            self._conn.execute(
+                "INSERT INTO cost_reservations VALUES(?,?,?,?,?,'pending',NULL)",
+                (uid, model, operation, datetime.now().isoformat(), estimate),
+            )
+            return True
+
+    def reservation_state(self, uid: str, state: str) -> None:
+        if state not in ("released", "unknown"):
+            raise ValueError("Invalid reservation state")
+        with self._conn:
+            self._conn.execute(
+                "UPDATE cost_reservations SET state=? WHERE id=? AND state='pending'", (state, uid)
+            )
+
+    def settle_cost(self, uid: str, input_tokens: int, output_tokens: int, price: Any) -> float:
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            row = self._conn.execute(
+                "SELECT * FROM cost_reservations WHERE id=?", (uid,)
+            ).fetchone()
+            if not row or row["state"] == "released":
+                raise ValueError("Unknown or released request")
+            if row["state"] == "settled":
+                return float(row["actual"])
+            actual = price(row["model"], input_tokens, output_tokens)
+            if actual is None or input_tokens < 0 or output_tokens < 0:
+                raise ValueError("Invalid model cost or usage")
+            self._conn.execute(
+                "INSERT INTO cost_log(timestamp,model,input_tokens,output_tokens,"
+                "cost_usd,operation)"
+                " VALUES (?,?,?,?,?,?)",
+                (
+                    row["created"],
+                    row["model"],
+                    input_tokens,
+                    output_tokens,
+                    actual,
+                    row["operation"],
+                ),
+            )
+            self._conn.execute(
+                "UPDATE cost_reservations SET state='settled',actual=? WHERE id=?", (actual, uid)
+            )
+            return float(actual)
+
     def record_cost(
         self, model: str, input_tokens: int, output_tokens: int, cost_usd: float, operation: str
     ) -> None:
@@ -1499,7 +1662,7 @@ class Storage:
         month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         row = self._conn.execute(
             "SELECT COALESCE(SUM(cost_usd), 0) as total "
-            "FROM cost_log WHERE datetime(timestamp) >= datetime(?)",
+            "FROM cost_log WHERE substr(timestamp,1,7) = substr(?,1,7)",
             (month_start.isoformat(),),
         ).fetchone()
         return float(row["total"])
@@ -1509,7 +1672,7 @@ class Storage:
         month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
         rows = self._conn.execute(
             "SELECT operation, SUM(cost_usd) as total FROM cost_log "
-            "WHERE datetime(timestamp) >= datetime(?) GROUP BY operation",
+            "WHERE substr(timestamp,1,7) = substr(?,1,7) GROUP BY operation",
             (month_start.isoformat(),),
         ).fetchall()
         return {row["operation"]: row["total"] for row in rows}
@@ -2015,6 +2178,18 @@ class Storage:
         self._conn.commit()
         return count
 
+    def _inbox_view(self) -> str:
+        if not self._readonly:
+            self.expire_inbox_items()
+            return "inbox"
+        return """(SELECT id,timestamp,signal_type,severity,evidence,reason,dedupe_key,
+            semantic_key,occurrence_count,last_seen_at,expires_at,
+            CASE WHEN overdue THEN 'expired' ELSE status END AS status,
+            CASE WHEN overdue THEN 1 ELSE dismissed END AS dismissed,
+            CASE WHEN overdue THEN COALESCE(resolved_at,expires_at) ELSE resolved_at END
+            AS resolved_at FROM (SELECT *,status='open' AND datetime(expires_at)<=datetime('now')
+            AS overdue FROM inbox))"""
+
     def get_inbox_items(
         self,
         dismissed: Optional[bool] = None,
@@ -2022,7 +2197,7 @@ class Storage:
         *,
         statuses: Optional[List[str]] = None,
     ) -> List[Dict]:
-        self.expire_inbox_items()
+        inbox = self._inbox_view()
         if statuses is None:
             statuses = (
                 ["accepted", "dismissed", "expired"]
@@ -2039,7 +2214,7 @@ class Storage:
             "SELECT id, timestamp, signal_type, severity, evidence, reason, dismissed, "
             "dedupe_key, semantic_key, occurrence_count, last_seen_at, status, "
             "resolved_at, expires_at "
-            f"FROM inbox WHERE status IN ({placeholders}) ORDER BY id DESC LIMIT ?",
+            f"FROM {inbox} WHERE status IN ({placeholders}) ORDER BY id DESC LIMIT ?",
             (*statuses, limit),
         ).fetchall()
         return [dict(row) for row in rows]
@@ -2125,15 +2300,15 @@ class Storage:
         return dict(row) if row else None
 
     def get_inbox_health(self) -> Dict[str, Any]:
-        self.expire_inbox_items()
+        inbox = self._inbox_view()
         counts = {status: 0 for status in INBOX_STATUSES}
         rows = self._conn.execute(
-            "SELECT status, COUNT(*) AS count FROM inbox GROUP BY status"
+            f"SELECT status, COUNT(*) AS count FROM {inbox} GROUP BY status"
         ).fetchall()
         for row in rows:
             counts[str(row["status"])] = int(row["count"])
         oldest = self._conn.execute(
-            "SELECT timestamp FROM inbox WHERE status = 'open' "
+            f"SELECT timestamp FROM {inbox} WHERE status = 'open' "
             "ORDER BY datetime(timestamp) LIMIT 1"
         ).fetchone()
         return {"counts": counts, "oldest_open": oldest["timestamp"] if oldest else None}
@@ -2237,10 +2412,12 @@ class Storage:
         return cursor.rowcount
 
     def get_message_health(self) -> Dict[str, Any]:
-        self.expire_messages()
+        if not self._readonly:
+            self.expire_messages()
         counts = {status: 0 for status in MESSAGE_STATUSES}
         rows = self._conn.execute(
-            "SELECT status, COUNT(*) AS count FROM message_feed GROUP BY status"
+            "SELECT status, COUNT(*) AS count FROM message_feed "
+            "WHERE expires_at IS NULL OR datetime(expires_at)>datetime('now') GROUP BY status"
         ).fetchall()
         for row in rows:
             counts[str(row["status"])] = int(row["count"])
@@ -2366,7 +2543,20 @@ class Storage:
             result.append(item)
         return result
 
-    def get_screenshot_source_state(self, day: str) -> Dict[str, int]:
+    def get_screenshot_source_state(
+        self, day: str, *, before: Optional[datetime] = None
+    ) -> Dict[str, int]:
+        if before is not None:
+            # Mixed legacy UTC strings and local ISO offsets cannot be compared as text.
+            ids = [
+                event_id
+                for event_id, stamp in self._conn.execute(
+                    "SELECT id,timestamp FROM screenshot_events WHERE substr(timestamp,1,10)=?",
+                    (day,),
+                )
+                if parse_stored_timestamp(stamp) < before
+            ]
+            return dict(source_event_count=len(ids), source_event_max_id=max(ids, default=0))
         row = self._conn.execute(
             "SELECT COUNT(*) AS source_event_count, "
             "COALESCE(MAX(id), 0) AS source_event_max_id "
@@ -2741,15 +2931,17 @@ class Storage:
         self, day: str, sessions: List[TaskSession], *, allow_active: bool = False
     ) -> None:
         self._validate_task_sessions(sessions)
-        if not allow_active:
-            active = self._conn.execute(
-                "SELECT 1 FROM task_sessions WHERE local_date = ? "
-                "AND outcome = 'in_progress' AND ended_at IS NULL LIMIT 1", (day,)
-            ).fetchone()
-            if active is not None:
-                raise RuntimeError(f"refusing to replace {day}: a live task session is active")
+        if any((s.local_date or task_local_date(s.started_at)) != day for s in sessions):
+            raise ValueError("replacement session outside target date")
         try:
             self._conn.execute("BEGIN IMMEDIATE")
+            if not allow_active:
+                active = self._conn.execute(
+                    "SELECT 1 FROM task_sessions WHERE local_date = ? "
+                    "AND outcome = 'in_progress' AND ended_at IS NULL LIMIT 1", (day,)
+                ).fetchone()
+                if active is not None:
+                    raise RuntimeError(f"refusing to replace {day}: a live task session is active")
             self._conn.execute(
                 "DELETE FROM task_sessions WHERE local_date = ?", (day,)
             )
@@ -2778,6 +2970,25 @@ class Storage:
                 raise ValueError("task replacement contains overlapping sessions")
 
     def _upsert_task_session_no_commit(self, session: TaskSession) -> None:
+        # Replay rows never extend the original live session's confirmation window.
+        if not session.source.get("replayed"):
+            record = self._conn.execute(
+                "SELECT label FROM task_confirmations WHERE session_uid=?",
+                (session.session_uid,),
+            ).fetchone()
+            if record:
+                from aw_coach.task_models import TaskEvidence
+                session.label = record["label"]
+                session.confidence = 1.0
+                session.source["user_confirmed"] = True
+                session.evidence = [e for e in session.evidence if e.source != "user_confirmation"]
+                session.evidence.append(TaskEvidence("user_confirmation", session.label, 1.0))
+                if session.ended_at:
+                    self._conn.execute(
+                        "UPDATE task_confirmations SET ended_at=? "
+                        "WHERE session_uid=? AND ended_at IS NULL",
+                        (session.ended_at.isoformat(), session.session_uid),
+                    )
         self._conn.execute(
             "INSERT INTO task_sessions "
             "(session_uid, task_id, label, project, intent, started_at, ended_at, "
@@ -2858,6 +3069,19 @@ class Storage:
 
     # === Editable report documents and revision history ===
 
+    def save_checked_daily(
+        self, expected: Dict[str, Any], **values: Any
+    ) -> Dict[str, Any]:
+        """Candidates can advance without changing the editor version."""
+        with self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = self.get_report_document(report_key=values["report_key"]) or {}
+            if any(expected[k] != current.get(k) for k in (
+                "id", "version", "candidate_revision", "source_fingerprint"
+            )):
+                raise ReportVersionConflict(current)
+            return self.save_generated_report(**values)
+
     def save_generated_report(
         self,
         *,
@@ -2876,9 +3100,9 @@ class Storage:
         When the current document was edited or explicitly restored, a new
         generated result is retained as a candidate revision.  The current
         content remains unchanged until the user chooses that candidate, and
-        the document version is not bumped by candidate arrival.  Imported
-        documents are not protected: regeneration updates them in place while
-        keeping the imported revision in history.
+        the document version is not bumped by candidate arrival. A legacy
+        import stays protected once the skill has proposed an analysis.
+        Ordinary first regeneration retains the old compatibility behavior.
         """
         facts_json = json.dumps(facts, ensure_ascii=False, sort_keys=True)
         row = self._conn.execute(
@@ -2925,9 +3149,10 @@ class Storage:
 
         current_origin = str(row["current_origin"])
         current_version = int(row["version"])
-        # Imported documents are not protected: regeneration replaces them in
-        # place while the imported revision stays in history.
-        protects_current = current_origin in {"user", "restored"}
+        protects_current = current_origin in {"user", "restored"} or (
+            current_origin == "imported"
+            and (origin == "analysis" or row["candidate_revision"] is not None)
+        )
         if protects_current and row["candidate_revision"] is not None:
             candidate = self._conn.execute(
                 "SELECT content_md, source_fingerprint FROM report_revisions "
@@ -3128,6 +3353,7 @@ class Storage:
         revision: int,
         *,
         expected_version: Optional[int] = None,
+        expected_candidate: Optional[int] = None,
     ) -> Dict[str, Any]:
         try:
             self._conn.execute("BEGIN IMMEDIATE")
@@ -3139,6 +3365,11 @@ class Storage:
             if (
                 expected_version is not None
                 and int(document["version"]) != expected_version
+            ):
+                raise ReportVersionConflict(self._report_row_to_dict(document))
+            if expected_candidate is not None and (
+                expected_candidate != revision
+                or document["candidate_revision"] != expected_candidate
             ):
                 raise ReportVersionConflict(self._report_row_to_dict(document))
             if revision == int(document["current_revision"]):

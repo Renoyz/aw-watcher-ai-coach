@@ -220,6 +220,33 @@ min_confidence = 0.55
 常驻 daemon 仍为通知详情提供后台报告服务；启动后会把权限为 `0600` 的一次性访问地址写入
 `~/.local/share/activitywatch/aw-watcher-ai-coach/reports/.dashboard-url`。
 
+## 日工作分析与修订
+
+普通总结与复盘默认只读。以下命令仅向本机 ActivityWatch（127.0.0.1:5600）发送 GET 请求，用规则处理指定自然日的活动，按需只读已有 SQLite 台账与视觉证据。不启动模型、不写缓存、不导入 Markdown。即使省略 --offline 也采用这一行为。返回 usable、cutoff、时间分布、任务与工作片段、证据指纹、文档状态及 issues。无有效数据时不允许提交分析。
+
+```bash
+aw-coach evidence daily 2026-12-19 --offline --json
+aw-coach evidence quality 2026-12-19 --json
+aw-coach evidence trends --as-of 2026-12-19 --days 7 --json
+```
+
+日报、周报与看板按自然日回放原始活动。人工确认只覆盖对应会话，无法唯一匹配时列入待核对。离开状态缺失或冲突的时段保留原统计口径，quality 分列未知时长、窗口缺口、归属覆盖、视觉可用与截断数量。看板的「数据质量与趋势」按需读取 7 天或 30 天及上一等长区间，支持项目筛选和按日查看。缺少记录的日期单列，无样本的比率为 null。项目筛选只统计有明确归属的时段。
+
+首次以可写方式打开旧库会先备份，再升至版本 23。会话确认与模型请求预留分别记录。aw-coach cost 显示已结算、预留与结果未知的金额。请求超时后仍保留估算额度，迟到的用量只结算一次。启动回填先取小时索引，随后每轮最多回放一天。昨日无窗口记录时按 5、15、30、60 分钟间隔重试。
+
+明确要求生成或更新时，将 daily 输出原样保存在私有临时目录。另存 UTF-8 分析正文，不含托管标记与一二级标题。启动器可能切换目录，文件参数请使用绝对路径。以下命令预览目标修订，去掉 --dry-run 才会保存。
+
+```bash
+aw-coach apply-analysis 2026-12-19 --snapshot /path/to/snapshot.json \
+  --analysis-file /path/to/body.md --dry-run
+```
+
+- 读写使用同一截止时间，提交前重验原始证据、正文版本、候选编号与导出摘要。冲突时基于新快照重写分析，最多重试一次。快照和草稿包含工作信息，用后删除。
+- 自动分析来源为 analysis。有效的分析区块可随同一证据的重新生成保留。证据变化时显示过期提示，旧内容可查修订历史。已手工编辑、恢复或本次从单独 Markdown 导入的日报保留原文，分析与新指标一起保存到候选。candidate 为 true 时，导出仍指向当前版本，在报告编辑器的修订历史中预览后采用。旧版已标记为 user 的日报继续保护，不批量改写。
+- 导出文件存在独立改动时停止覆盖。若确认 SQLite 已提交而磁盘导出失败，从新的 evidence daily 中读取 document.export_digest，运行 `aw-coach export-daily 2026-12-19 --expect-file DIGEST`。仅对缺失文件或已知旧修订重新导出。未知修改请先另存并核对。
+- 仅在明确要求结合研发记忆时，Skill 另行读取已登记项目的本地试点 daily 结果。生产代码不连接试点库。工时以 AW 为准，代码提交、实际验证和飞书复测分开说明。普通 report、status 和 task content 沿用各自的生成或分类策略，不作为只读入口。
+- 回归入口为 tests/test_daily_analysis.py 和 tests/test_coach_integrity.py。
+
 ## 隐私说明
 
 这个工具优先使用本地数据，但仍然会处理敏感的本机活动元数据。
