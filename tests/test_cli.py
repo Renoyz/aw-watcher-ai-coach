@@ -890,14 +890,14 @@ def test_config_path_command(monkeypatch, tmp_path):
 def test_config_show_command():
     runner = CliRunner()
     config = Config(
-        ai=AIConfig(openai=OpenAIConfig(api_key="sk-super-secret-value"))
+        ai=AIConfig(openai=OpenAIConfig(api_key="dummy-api-key"))
     )
     with patch("aw_coach.cli.load_config", return_value=config):
         result = runner.invoke(main, ["config", "show"])
 
     assert result.exit_code == 0
     assert '"backend": "hybrid"' in result.output
-    assert "sk-super-secret-value" not in result.output
+    assert "dummy-api-key" not in result.output
     assert "***REDACTED***" in result.output
 
 

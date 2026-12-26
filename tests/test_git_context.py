@@ -60,13 +60,13 @@ class TestFindGitRoot:
 
 class TestGetGitContextFromPath:
     def test_full_context(self, tmp_path: Path):
-        repo = tmp_path / "x_system"
+        repo = tmp_path / "demo_app"
         repo.mkdir()
         _git_init(repo, branch="feature/ros-executor")
 
         ctx = get_git_context_from_path(repo)
         assert ctx is not None
-        assert ctx.repo_name == "x_system"
+        assert ctx.repo_name == "demo_app"
         assert ctx.branch == "feature/ros-executor"
         assert ctx.is_dirty is False
 
@@ -107,13 +107,13 @@ class TestGetGitContextFromPath:
 
 class TestGetGitContextForProject:
     def test_find_under_projects(self, fake_home: Path):
-        repo = fake_home / "projects" / "x_system"
+        repo = fake_home / "projects" / "demo_app"
         repo.mkdir(parents=True)
         _git_init(repo, branch="main")
 
-        ctx = get_git_context_for_project("x_system")
+        ctx = get_git_context_for_project("demo_app")
         assert ctx is not None
-        assert ctx.repo_name == "x_system"
+        assert ctx.repo_name == "demo_app"
         assert ctx.branch == "main"
 
     def test_find_under_workspace(self, fake_home: Path):
@@ -150,11 +150,11 @@ class TestGetGitContextForProject:
 
 class TestCandidatePaths:
     def test_candidates_generated(self, fake_home: Path):
-        candidates = _candidate_paths_from_project_name("x_system")
+        candidates = _candidate_paths_from_project_name("demo_app")
         strs = [str(c).replace("\\", "/") for c in candidates]
-        assert any("projects/x_system" in s for s in strs)
-        assert any("workspace/x_system" in s for s in strs)
-        assert any(str(fake_home / "x_system").replace("\\", "/") in s for s in strs)
+        assert any("projects/demo_app" in s for s in strs)
+        assert any("workspace/demo_app" in s for s in strs)
+        assert any(str(fake_home / "demo_app").replace("\\", "/") in s for s in strs)
 
 
 class TestGitContextDataclass:

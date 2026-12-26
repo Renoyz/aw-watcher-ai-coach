@@ -203,7 +203,7 @@ class TestCaptureProcessContext:
         )
         monkeypatch.setattr(
             "aw_coach.process_context._read_process_cwd",
-            lambda pid: "/home/yz/code/aw-coach",
+            lambda pid: "/home/user/code/aw-coach",
         )
         monkeypatch.setattr(
             "aw_coach.git_context.get_git_context_from_path",
@@ -214,7 +214,7 @@ class TestCaptureProcessContext:
 
         assert snapshot is not None
         assert snapshot.process_name == "pytest"
-        assert snapshot.process_cwd == "/home/yz/code/aw-coach"
+        assert snapshot.process_cwd == "/home/user/code/aw-coach"
         assert snapshot.git_repo == "aw-coach"
         assert snapshot.git_branch == "feat/context"
         assert snapshot.terminal_command_summary == "pytest"
@@ -225,14 +225,14 @@ class TestParseSshTarget:
     def test_user_host_and_bare_host(self):
         from aw_coach.process_context import parse_ssh_target
 
-        assert parse_ssh_target("ssh sunrise@drobot") == "sunrise@drobot"
-        assert parse_ssh_target("ssh drobot") == "drobot"
+        assert parse_ssh_target("ssh tester@server") == "tester@server"
+        assert parse_ssh_target("ssh server") == "server"
 
     def test_options_with_and_without_args(self):
         from aw_coach.process_context import parse_ssh_target
 
-        assert parse_ssh_target("ssh -i ~/.ssh/key -p 2222 sunrise@drobot") == "sunrise@drobot"
-        assert parse_ssh_target("ssh -tt -o StrictHostKeyChecking=no drobot") == "drobot"
+        assert parse_ssh_target("ssh -i ~/.ssh/key -p 2222 tester@server") == "tester@server"
+        assert parse_ssh_target("ssh -tt -o StrictHostKeyChecking=no server") == "server"
 
     def test_non_ssh_commands_return_none(self):
         from aw_coach.process_context import parse_ssh_target
@@ -248,7 +248,7 @@ class TestCaptureSshDetection:
         procs = [
             (1000, 1, "gnome-terminal-server", "gnome-terminal-server"),
             (1001, 1000, "bash", "bash"),
-            (1002, 1001, "ssh", "ssh sunrise@drobot"),
+            (1002, 1001, "ssh", "ssh tester@server"),
         ]
         monkeypatch.setattr(
             "aw_coach.process_context._get_user_processes", lambda: procs
@@ -261,7 +261,7 @@ class TestCaptureSshDetection:
 
         assert snapshot is not None
         assert snapshot.process_name == "ssh"
-        assert snapshot.ssh_target == "sunrise@drobot"
+        assert snapshot.ssh_target == "tester@server"
 
     def test_non_ssh_foreground_process_has_no_ssh_target(self, monkeypatch):
         procs = [
@@ -287,14 +287,14 @@ class TestSshLaunchContext:
         procs = [
             (1000, 1, "gnome-terminal-server", "gnome-terminal-server"),
             (1001, 1000, "bash", "bash"),
-            (1002, 1001, "ssh", "ssh sunrise@drobot"),
+            (1002, 1001, "ssh", "ssh tester@server"),
         ]
         monkeypatch.setattr(
             "aw_coach.process_context._get_user_processes", lambda: procs
         )
         monkeypatch.setattr(
             "aw_coach.process_context._read_process_cwd",
-            lambda pid: "/home/yz/build/x_system",
+            lambda pid: "/home/user/build/demo_app",
         )
 
         def fail_git(cwd):
@@ -306,7 +306,7 @@ class TestSshLaunchContext:
 
         snapshot = capture_process_context(active_app="gnome-terminal")
 
-        assert snapshot.ssh_target == "sunrise@drobot"
-        assert snapshot.process_cwd == "/home/yz/build/x_system"
+        assert snapshot.ssh_target == "tester@server"
+        assert snapshot.process_cwd == "/home/user/build/demo_app"
         assert snapshot.git_repo is None
         assert snapshot.git_branch is None

@@ -1,25 +1,8 @@
-# aw-coach 截图理解方案选型 — 基于当前机器配置
+# aw-coach 截图理解方案选型
 
-> 机器型号：Legion Y7000-IRX9  
-> 时间：2026-05-30  
-> 评估人：Kimi Code
+## 一、示例硬件环境
 
----
-
-## 一、当前机器配置
-
-```
-CPU:     Intel Core i7-13650HX (14C/20T, 13th Gen)
-内存:    32 GB DDR5 (当前可用 ~21 GB)
-GPU:     NVIDIA GeForce RTX 4060 Laptop, 8 GB VRAM
-         当前显存占用: 733 MB / 8192 MB
-         可用显存: ~7.4 GB
-磁盘:    938 GB NVMe SSD (已用 83 GB, 可用 808 GB)
-系统:    Ubuntu 22.04.5 LTS
-CUDA:    13.0 (Driver 580.159.03)
-```
-
-**配置评估：这是一台中高端开发本，完全有能力运行本地 OCR + 轻量 VLM。**
+以下估算使用一台配备 32 GB 内存和 8 GB 显存的 Linux 开发机。可用显存按 7.4 GB 估算，部署时请以实测为准。
 
 | 能力 | 评估 |
 |------|------|
@@ -39,7 +22,7 @@ CUDA:    13.0 (Driver 580.159.03)
 > **第一阶段：PaddleOCR (GPU) + triggered screenshot，不做 VLM。**  
 > **第二阶段：Ollama + Qwen2.5-VL 7B (INT4) 作为疑难 fallback。**
 
-理由：你的机器配置足够强，PaddleOCR GPU 版可以充分利用 RTX 4060 的 Tensor Core，中文/英文/代码场景准确率最高。8GB 显存虽然可以跑 7B VLM，但 aw-coach 是后台常驻 daemon，不应长期占用显存。
+理由：示例机器配置足够强，PaddleOCR GPU 版可以充分利用 GPU 的 Tensor Core，中文/英文/代码场景准确率最高。8GB 显存虽然可以跑 7B VLM，但 aw-coach 是后台常驻 daemon，不应长期占用显存。
 
 ---
 
@@ -56,7 +39,7 @@ CUDA:    13.0 (Driver 580.159.03)
 
 **为什么选 PaddleOCR GPU：**
 
-1. **你的机器有 RTX 4060**，PaddleOCR 的 PP-OCRv5 在 GPU 上推理速度极快（单张截图 < 100ms）
+1. **示例机器有 GPU**，PaddleOCR 的 PP-OCRv5 在 GPU 上推理速度极快（单张截图 < 100ms）
 2. **中文场景 PaddleOCR 是目前开源最强**，对 IDE 中文界面、技术文档混排支持最好
 3. **代码文本识别准确率高**，对终端报错、VSCode 代码窗口的识别明显优于 Tesseract
 4. **32GB 内存 + 8GB 显存完全够用**，不会成为瓶颈
@@ -81,7 +64,7 @@ PaddleOCR 检测模型 (DB):     ~500 MB
 PaddleOCR 识别模型 (CRNN):   ~800 MB
 合计:                        ~1.3 GB
 
-RTX 4060 可用显存: 7.4 GB
+GPU 可用显存: 7.4 GB
 剩余: 6.1 GB (足够再跑一个 7B INT4 VLM)
 ```
 
@@ -89,7 +72,7 @@ RTX 4060 可用显存: 7.4 GB
 
 ### 3.2 VLM 方案对比
 
-| 方案 | 参数 | 显存需求 | 你的机器能否运行 | 推荐度 |
+| 方案 | 参数 | 显存需求 | 示例机器能否运行 | 推荐度 |
 |------|------|---------|----------------|--------|
 | **Qwen2.5-VL 7B INT4** | 7B | ~5-6 GB | ✅ 可以 | **🥇 首选** |
 | Qwen2.5-VL 3B INT4 | 3B | ~3-4 GB | ✅ 很轻松 | 🥈 备选 |
@@ -100,7 +83,7 @@ RTX 4060 可用显存: 7.4 GB
 **为什么选 Qwen2.5-VL 7B INT4：**
 
 1. **Ollama 一行命令部署**，`ollama run qwen2.5vl:7b`，零配置
-2. **INT4 量化后 ~5-6 GB 显存**，和你的 RTX 4060 8GB 完美匹配
+2. **INT4 量化后 ~5-6 GB 显存**，和示例显卡 8GB 完美匹配
 3. **截图理解能力足够**，能判断"这是 IDE 还是终端"、"是否有报错"、"这是什么工作状态"
 4. **响应速度可接受**，单张截图推理 ~2-5 秒（GPU）
 
@@ -108,7 +91,7 @@ RTX 4060 可用显存: 7.4 GB
 
 ```text
 aw-coach 是后台常驻 daemon
-如果每分钟都调用 VLM，RTX 4060 会长期高负载
+如果每分钟都调用 VLM，GPU 会长期高负载
 风扇噪音、耗电、发热都会成为问题
 VLM 应该只在 "triggered" 场景调用，而不是高频扫描
 ```
@@ -126,7 +109,7 @@ screen_understanding:
 
   ocr:
     engine: paddleocr
-    use_gpu: true         # 利用 RTX 4060
+    use_gpu: true         # 利用 GPU
     gpu_mem_limit_mb: 1536
 
   vlm:
@@ -176,7 +159,7 @@ screen_understanding:
 
 ## 五、显存管理策略
 
-你的 RTX 4060 只有 8GB 显存，需要谨慎管理：
+示例显卡 只有 8GB 显存，需要谨慎管理：
 
 ```
 显存分配建议:
@@ -221,7 +204,7 @@ Week 2（可选）: Ollama + Qwen2.5-VL
 | 风险 | 可能性 | 影响 | 应对 |
 |------|--------|------|------|
 | PaddleOCR GPU 初始化慢 | 中 | 首次截图延迟 3-5 秒 | 模型预加载 + 延迟触发 |
-| RTX 4060 风扇噪音 | 中 | 用户体验差 | VLM 严格限制调用频率 |
+| GPU 风扇噪音 | 中 | 用户体验差 | VLM 严格限制调用频率 |
 | OCR 识别代码准确率不足 | 低 | ScreenContext 质量差 | 用 VLM fallback |
 | 显存不足导致 OOM | 低 | 系统崩溃 | 显存监控 + 自动降级 CPU |
 | 截图触发误报 | 中 | 不必要的 OCR/VLM 调用 | 调整 trigger 阈值 |
@@ -230,7 +213,7 @@ Week 2（可选）: Ollama + Qwen2.5-VL
 
 ## 八、一句话结论
 
-> **你的机器（i7-13650HX + 32GB + RTX 4060 8GB）完全有能力运行 PaddleOCR GPU + Qwen2.5-VL 7B INT4。**
+> **示例配置可用于评估 PaddleOCR GPU + Qwen2.5-VL 7B INT4。**
 >
 > **推荐路线：**
 > 1. **现在就做 PaddleOCR GPU 版 triggered screenshot** — 这是性价比最高的增强

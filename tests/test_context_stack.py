@@ -15,12 +15,12 @@ class TestContextFrame:
             updated_at=now,
             current_app="Code",
             current_title="main.py",
-            semantic_project="x_system",
+            semantic_project="demo_app",
             likely_mode="coding",
             risk_level="normal",
         )
         frame = ContextFrame.from_state(state)
-        assert frame.project == "x_system"
+        assert frame.project == "demo_app"
         assert frame.mode == "coding"
         assert frame.app == "Code"
         assert frame.title == "main.py"
@@ -55,21 +55,21 @@ class TestContextStack:
         stack = ContextStack()
         assert stack.primary is None
 
-        state = self._make_state("coding", project="x_system")
+        state = self._make_state("coding", project="demo_app")
         stack.update(state)
         assert stack.primary is not None
         assert stack.primary.mode == "coding"
-        assert stack.primary.project == "x_system"
+        assert stack.primary.project == "demo_app"
 
     def test_stay_in_primary_accumulates(self):
         from datetime import timedelta
         stack = ContextStack()
         now = datetime.now(timezone.utc).astimezone()
 
-        state1 = self._make_state("coding", project="x_system")
+        state1 = self._make_state("coding", project="demo_app")
         stack.update(state1, now)
 
-        state2 = self._make_state("coding", project="x_system")
+        state2 = self._make_state("coding", project="demo_app")
         stack.update(state2, now + timedelta(minutes=1))
 
         assert stack.primary.accumulated_sec >= 60
@@ -80,7 +80,7 @@ class TestContextStack:
         now = datetime.now(timezone.utc).astimezone()
 
         # Enter primary context
-        stack.update(self._make_state("coding", project="x_system"), now)
+        stack.update(self._make_state("coding", project="demo_app"), now)
 
         # Brief interrupt (1 min browsing)
         stack.update(
@@ -89,16 +89,16 @@ class TestContextStack:
         )
 
         assert stack.primary.mode == "coding"
-        assert stack.primary.project == "x_system"
+        assert stack.primary.project == "demo_app"
 
     def test_return_to_primary_resets_interrupt(self):
         from datetime import timedelta
         stack = ContextStack()
         now = datetime.now(timezone.utc).astimezone()
 
-        stack.update(self._make_state("coding", project="x_system"), now)
+        stack.update(self._make_state("coding", project="demo_app"), now)
         stack.update(self._make_state("browsing", app="Chrome"), now + timedelta(minutes=1))
-        stack.update(self._make_state("coding", project="x_system"), now + timedelta(minutes=2))
+        stack.update(self._make_state("coding", project="demo_app"), now + timedelta(minutes=2))
 
         assert stack.primary.mode == "coding"
         assert stack._interrupt_mode is None
@@ -109,7 +109,7 @@ class TestContextStack:
         stack = ContextStack()
         now = datetime.now(timezone.utc).astimezone()
 
-        stack.update(self._make_state("coding", project="x_system"), now)
+        stack.update(self._make_state("coding", project="demo_app"), now)
 
         # Stay in researching for 6 minutes (> SWITCH_THRESHOLD_SEC)
         stack.update(
@@ -124,7 +124,7 @@ class TestContextStack:
         stack = ContextStack()
         now = datetime.now(timezone.utc).astimezone()
 
-        stack.update(self._make_state("coding", project="x_system"), now)
+        stack.update(self._make_state("coding", project="demo_app"), now)
 
         # Even 1 minute of debugging triggers switch (deep mode)
         stack.update(
@@ -150,11 +150,11 @@ class TestContextStack:
     def test_to_dict(self):
         stack = ContextStack()
         now = datetime.now(timezone.utc).astimezone()
-        stack.update(self._make_state("coding", project="x_system"), now)
+        stack.update(self._make_state("coding", project="demo_app"), now)
 
         d = stack.to_dict()
         assert d["primary_mode"] == "coding"
-        assert d["primary_project"] == "x_system"
+        assert d["primary_project"] == "demo_app"
         assert d["depth"] == 1
         assert len(d["frames"]) == 1
 
@@ -163,8 +163,8 @@ class TestContextStack:
         stack = ContextStack()
         now = datetime.now(timezone.utc).astimezone()
 
-        stack.update(self._make_state("coding", project="x_system"), now)
-        stack.update(self._make_state("coding", project="x_system"), now + timedelta(minutes=5))
+        stack.update(self._make_state("coding", project="demo_app"), now)
+        stack.update(self._make_state("coding", project="demo_app"), now + timedelta(minutes=5))
 
         mins = stack.get_active_block_minutes()
         assert mins >= 5
@@ -174,7 +174,7 @@ class TestContextStack:
 
         stack = ContextStack()
         now = datetime.now(timezone.utc).astimezone()
-        state = self._make_state("coding", project="x_system")
+        state = self._make_state("coding", project="demo_app")
         stack.update(state, now)
         stack.update(state, now + timedelta(minutes=1))
         stack.pause()
@@ -189,7 +189,7 @@ class TestContextStack:
         stack = ContextStack()
         now = datetime.now(timezone.utc).astimezone()
 
-        stack.update(self._make_state("coding", project="x_system"), now)
+        stack.update(self._make_state("coding", project="demo_app"), now)
         stack.update(self._make_state("browsing", app="Chrome"), now + timedelta(minutes=1))
 
         summary = stack.get_interruption_summary()

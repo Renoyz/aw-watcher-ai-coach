@@ -92,20 +92,20 @@ rules:
         confidence: 0.90
         weight: 0.9
 
-      # --- Internal engineering tools ---
-      - match_titles: ["x_hmi"]
+      # --- Engineering tools (use local rules for private hosts) ---
+      - match_titles: ["device console"]
         type: admin
         confidence: 0.88
         weight: 0.3
-      - match_urls: ["10.88.155.207:9004", "10.88.163.209:9004", "10.88.163.190:9004", "10.88.163.166:9004", "10.88.163.208:9004", "10.88.163.156:9004", "127.0.0.1:9004"]
+      - match_urls: ["127.0.0.1:9004"]
         type: admin
         confidence: 0.88
         weight: 0.3
-      - match_urls: ["code.tars-ai.com", "xrobot-jenkins.tars-ai.com"]
+      - match_urls: ["code.example.org", "jenkins.example.org"]
         type: programming
         confidence: 0.82
         weight: 1.0
-      - match_urls: ["tarsrobot.feishu.cn"]
+      - match_urls: ["feishu.example.org"]
         type: writing
         confidence: 0.82
         weight: 0.9

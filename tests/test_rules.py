@@ -149,8 +149,8 @@ class TestBrowserSubRules:
     def test_internal_code_platform_programming(self, engine):
         r = engine.classify(
             "firefox",
-            "TARS Code",
-            "https://code.tars-ai.com/project",
+            "Code Host",
+            "https://code.example.org/project",
         )
         assert r.activity_type == "programming"
         assert r.confidence >= 0.80
@@ -159,7 +159,7 @@ class TestBrowserSubRules:
         r = engine.classify(
             "firefox",
             "Jenkins",
-            "https://xrobot-jenkins.tars-ai.com/job/build",
+            "https://jenkins.example.org/job/build",
         )
         assert r.activity_type == "programming"
         assert r.confidence >= 0.80
