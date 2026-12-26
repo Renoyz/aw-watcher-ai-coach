@@ -44,12 +44,11 @@ class TestUnknownDetector:
         state = _make_state(mode="unknown", block_min=10)
         assert det.detect(state, []) is None
 
-    def test_unknown_long_fires(self):
+    def test_unknown_long_does_not_signal(self):
         det = UnknownDetector()
         state = _make_state(mode="unknown", block_min=25)
         result = det.detect(state, [])
-        assert result is not None
-        assert result.signal_type == "stuck"
+        assert result is None
 
     def test_coding_no_fire(self):
         det = UnknownDetector()

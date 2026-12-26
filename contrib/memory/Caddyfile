@@ -1,0 +1,16 @@
+{
+	admin off
+	auto_https disable_redirects
+	skip_install_trust
+}
+http://awcoach.com {
+	bind 127.0.0.1 ::1
+	redir https://awcoach.com{path} 308
+}
+https://awcoach.com {
+	bind 127.0.0.1 ::1
+	tls internal
+	reverse_proxy 127.0.0.1:5606 {
+		header_up Host awcoach.com
+	}
+}

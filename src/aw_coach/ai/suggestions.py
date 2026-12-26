@@ -33,6 +33,7 @@ def generate_ai_suggestions(
             api_key=config.ai.openai.api_key,
             model=config.ai.openai.model,
             base_url=config.ai.openai.base_url,
+            model_pricing=config.cost.model_pricing,
         )
     except Exception as e:
         logger.warning(f"Failed to initialize AI backend for suggestions: {e}")

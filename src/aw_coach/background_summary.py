@@ -188,6 +188,7 @@ def generate_background_summary(
             api_key=config.ai.openai.api_key,
             model=config.ai.openai.model,
             base_url=config.ai.openai.base_url,
+            model_pricing=config.cost.model_pricing,
         )
         prompt = build_background_summary_prompt(
             analysis, semantic_state, corrections, task_sessions

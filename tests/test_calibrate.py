@@ -1,6 +1,7 @@
 """Tests for Calibration and Reclassify CLI commands."""
 
 from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import yaml
@@ -63,6 +64,7 @@ class TestCalibrate:
             cfg = MagicMock()
             cfg.data_dir = tmp_path
             cfg.reports_dir = tmp_path / "reports"
+            cfg.db_path = tmp_path / "coach.db"
             mock_cfg.return_value = cfg
 
             runner = CliRunner()
@@ -81,6 +83,12 @@ class TestReclassify:
         """Reclassify should re-analyze historical data."""
         from aw_coach.collector import ActivitySlice, DataCollector
 
+        leak_dir = Path.cwd() / "MagicMock"
+        before_leaks = (
+            {path.relative_to(leak_dir) for path in leak_dir.rglob("*")}
+            if leak_dir.exists()
+            else set()
+        )
         t = datetime(2026, 5, 25, 9, 0)
         slices = [
             ActivitySlice(t, t + timedelta(hours=2), 7200, False, "Code", "main.py", None),
@@ -92,6 +100,7 @@ class TestReclassify:
             cfg = MagicMock()
             cfg.data_dir = tmp_path
             cfg.reports_dir = tmp_path / "reports"
+            cfg.db_path = tmp_path / "coach.db"
             cfg.analysis = MagicMock(
                 deep_work_threshold_minutes=25,
                 distraction_apps=["youtube"],
@@ -109,6 +118,12 @@ class TestReclassify:
 
         assert result.exit_code == 0
         assert "1" in result.output
+        after_leaks = (
+            {path.relative_to(leak_dir) for path in leak_dir.rglob("*")}
+            if leak_dir.exists()
+            else set()
+        )
+        assert after_leaks == before_leaks
 
     def test_reclassify_requires_from_date(self):
         """Reclassify without --from should show usage."""

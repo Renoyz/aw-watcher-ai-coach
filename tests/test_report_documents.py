@@ -12,6 +12,7 @@ from aw_coach.reports.documents import (
     ReportFact,
     _validate_polish_response,
     build_daily_facts,
+    build_weekly_facts,
     compose_fact_backed_report,
     polish_facts,
 )
@@ -57,6 +58,53 @@ def test_daily_fact_skeleton_is_stable_and_report_links_fact_ids():
     assert "Implemented report revision protection [F" in rendered
     assert "## 事实依据" in rendered
     assert "analysis:effective_hours" in rendered
+
+
+def test_weekly_facts_use_all_days_and_omit_untrusted_focus():
+    older = _analysis()
+    older.analysis_version = 1
+    older.effective_hours = 8
+    older.focus_confidence = "high"
+    newest = _analysis()
+    newest.analysis_version = 2
+    newest.effective_hours = 8
+    newest.focus_confidence = "low"
+    newest.task_coverage = 0.05
+
+    facts = build_weekly_facts([older, newest])
+
+    statements = [fact.statement for fact in facts]
+    assert "本周有效工作 16.0 小时" in statements
+    assert not any("平均专注得分" in statement for statement in statements)
+    assert not any("任务切换" in statement for statement in statements)
+
+
+def test_weekly_facts_include_project_and_cached_work_outcome():
+    analysis = _analysis()
+    facts = build_weekly_facts(
+        [analysis],
+        project_breakdown={"aw-coach": 3.0},
+        work_content_items=[
+            {
+                "date": "2026-07-20",
+                "task_id": "repo:aw-coach",
+                "project": "aw-coach",
+                "title": "修复周报",
+                "summary": "完成周报可信聚合",
+                "outcome": "progressed",
+                "next_step": "运行完整测试",
+                "duration_sec": 3600,
+                "confidence": 0.9,
+            }
+        ],
+        work_content_days=1,
+    )
+
+    assert any(fact.category == "project" and "aw-coach" in fact.statement for fact in facts)
+    assert any(
+        fact.category == "work_content" and "完成周报可信聚合" in fact.statement
+        for fact in facts
+    )
 
 
 def test_compact_daily_report_keeps_facts_inside_audit_section():

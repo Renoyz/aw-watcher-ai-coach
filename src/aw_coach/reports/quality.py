@@ -72,7 +72,7 @@ def visual_quality(event: Mapping[str, Any], *, min_confidence: float = 0.55) ->
         return "processing"
     if visual_screen_state(event) in {"locked", "blank", "idle"}:
         return "unavailable"
-    if status == "disabled":
+    if status in {"disabled", "no_key", "budget_blocked", "circuit_open"}:
         return "local_only"
     if status != "ok":
         return "unknown"

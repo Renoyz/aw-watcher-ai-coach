@@ -210,6 +210,7 @@ def _backend_and_cost(config: Any, storage: Any) -> Tuple[Any, Any, bool]:
             api_key=openai_config.api_key,
             model=openai_config.model,
             base_url=openai_config.base_url,
+            model_pricing=getattr(config.cost, "model_pricing", {}),
         )
         return backend, CostController(config.cost, storage), False
     except Exception:

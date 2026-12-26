@@ -1,0 +1,19 @@
+[Unit]
+Description=AW Coach loopback HTTPS
+After=network.target
+[Service]
+DynamicUser=yes
+StateDirectory=awcoach-caddy
+StateDirectoryMode=0700
+Environment=XDG_DATA_HOME=/var/lib/awcoach-caddy XDG_CONFIG_HOME=/var/lib/awcoach-caddy/config
+ExecStart=/usr/local/lib/awcoach/caddy run --config /etc/awcoach/Caddyfile
+UMask=0077
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+Restart=on-failure
+[Install]
+WantedBy=multi-user.target

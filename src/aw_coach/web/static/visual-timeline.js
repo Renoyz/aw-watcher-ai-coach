@@ -199,6 +199,9 @@ function visualStatusLabel(status, errorCode = "") {
   if (status === "pending") return "处理中";
   if (status === "failed") return `失败：${visualErrorLabel(errorCode)}`;
   if (status === "disabled") return "本地分析";
+  if (status === "no_key") return "本地分析：缺少视觉密钥";
+  if (status === "budget_blocked") return `本地分析：${visualErrorLabel(errorCode)}`;
+  if (status === "circuit_open") return "本地分析：远程视觉熔断";
   return status || "未知";
 }
 
@@ -207,6 +210,8 @@ function visualErrorLabel(code) {
     timeout: "超时", http_error: "HTTP 错误", network_error: "网络错误",
     invalid_http_json: "HTTP 响应无效", invalid_response: "响应结构无效",
     invalid_model_json: "模型 JSON 无效", interrupted: "服务中断", no_key: "缺少密钥",
+    pricing_missing: "未配置模型价格", monthly_budget: "月度预算不足",
+    circuit_open: "远程视觉熔断",
     unknown: "未知错误"
   }[code] || code || "未知错误";
 }

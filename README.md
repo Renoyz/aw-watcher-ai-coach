@@ -189,14 +189,25 @@ timeout_seconds = 90
 max_tokens = 4096
 temperature = 0.1
 min_confidence = 0.55
+# Conservative preflight estimate for image/prompt input.
+estimated_input_tokens = 8192
+# Keep false unless you intentionally accept incomplete USD budget accounting.
+allow_unpriced = false
 ```
 
 The interval is enforced against the latest persisted attempt, so daemon restarts
 do not trigger an early request. `aw-coach health` and the visual workbench report
 attempt counts, latency, request IDs, and safe error categories without storing
-the source screenshot. On Linux, the user service is tied to
+the source screenshot. Remote vision is blocked before HTTP when its model has no
+configured price or the monthly budget cannot cover the conservative estimate.
+Setting `vision.allow_unpriced = true` is an explicit exception: token usage remains
+visible, but the USD total is marked partial. After three remote failures, a
+persistent 15/30/60-minute circuit breaker prevents repeated requests while local
+OCR continues. On Linux, the user service is tied to
 `graphical-session.target`; `source = "auto"` also repairs a missing or stale X11
 environment from the systemd user manager without hard-coding a display number.
+Configure the provider's current input/output rates under
+`cost.model_pricing.<model>`; do not copy stale example prices.
 
 With the default `hybrid` backend, the classifier stays local-only until
 `ai.openai.api_key` is configured. Without an API key it falls back to rule-only

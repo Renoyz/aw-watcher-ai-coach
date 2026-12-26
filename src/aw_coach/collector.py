@@ -24,8 +24,7 @@ def sanitize_web_url(value: Optional[str]) -> Optional[str]:
         netloc = f"[{hostname}]" if ":" in hostname else hostname
         if parsed.port is not None:
             netloc = f"{netloc}:{parsed.port}"
-        fragment = parsed.fragment.split("?", 1)[0]
-        return urlunsplit((parsed.scheme, netloc, parsed.path, "", fragment))
+        return urlunsplit((parsed.scheme, netloc, parsed.path, "", ""))
     except (TypeError, ValueError):
         return None
 
@@ -449,6 +448,7 @@ class DataCollector:
             client = ActivityWatchClient(client_name)
         self.client = client
         self._hostname: Optional[str] = None
+        self._bucket_cache: Optional[Any] = None
 
     def close(self) -> None:
         if self._closed or not self._owns_client:
@@ -489,7 +489,7 @@ class DataCollector:
         return self._hostname
 
     def _detect_hostname(self) -> str:
-        buckets = self.client.get_buckets()
+        buckets = self._get_buckets()
         local_hostname = socket.gethostname().lower()
         candidates: List[str] = []
         for bucket_id in buckets:
@@ -569,7 +569,7 @@ class DataCollector:
         self, start: datetime, end: datetime
     ) -> List[Dict[str, Any]]:
         """Fetch all web watcher buckets, preserving their browser source."""
-        buckets = self.client.get_buckets()
+        buckets = self._get_buckets()
         result: List[Dict[str, Any]] = []
         known_hostnames = {
             bid.removeprefix("aw-watcher-window_")
@@ -622,7 +622,7 @@ class DataCollector:
         """Fetch aw-coach context events. Returns empty list if bucket doesn't exist."""
         bucket = f"aw-coach-context_{self.hostname}"
         try:
-            buckets = self.client.get_buckets()
+            buckets = self._get_buckets()
         except Exception:
             return []
         if bucket not in buckets:
@@ -631,6 +631,13 @@ class DataCollector:
             return list(self.client.get_events(bucket, start=start, end=end))
         except Exception:
             return []
+
+    def _get_buckets(self) -> Any:
+        cached = getattr(self, "_bucket_cache", None)
+        if cached is None:
+            cached = self.client.get_buckets()
+            self._bucket_cache = cached
+        return cached
 
     def fetch_today(self) -> List[ActivitySlice]:
         today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)

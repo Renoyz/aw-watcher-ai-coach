@@ -7,7 +7,7 @@ import logging
 import math
 import time
 from numbers import Real
-from typing import Any, List, Optional
+from typing import Any, List, Mapping, Optional
 
 from aw_coach.ai.base import LLM_ACTIVITY_TYPES, AIBackend, ClassificationResult
 from aw_coach.ai.cost import estimate_operation_cost
@@ -26,7 +26,13 @@ class OpenAIBackend(AIBackend):
     MAX_RETRIES = 1
     MAX_BATCH_SIZE = 8
 
-    def __init__(self, api_key: str, model: str = "gpt-4o-mini", base_url: Optional[str] = None):
+    def __init__(
+        self,
+        api_key: str,
+        model: str = "gpt-4o-mini",
+        base_url: Optional[str] = None,
+        model_pricing: Optional[Mapping[str, Any]] = None,
+    ):
         import openai
 
         # Retry policy is owned by chat_completion so attempts cannot multiply.
@@ -45,6 +51,7 @@ class OpenAIBackend(AIBackend):
             )
         self._openai = openai
         self.model = model
+        self._model_pricing = dict(model_pricing or {})
         self.last_usage: Optional[dict] = None
 
     def chat_completion(self, **kwargs):
@@ -125,6 +132,19 @@ class OpenAIBackend(AIBackend):
         else:
             input_tokens = 500
             output_tokens = 300
+        configured = getattr(self, "_model_pricing", {}).get(self.model)
+        if configured is not None:
+            try:
+                return (
+                    input_tokens
+                    / 1_000_000
+                    * float(configured.input_per_million)
+                    + output_tokens
+                    / 1_000_000
+                    * float(configured.output_per_million)
+                )
+            except (AttributeError, TypeError, ValueError):
+                return math.inf
         return estimate_operation_cost(self.model, input_tokens, output_tokens)
 
     def _build_batch_prompt(self, slices: List[ActivitySlice]) -> str:

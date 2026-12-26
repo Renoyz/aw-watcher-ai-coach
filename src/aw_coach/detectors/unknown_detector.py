@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from typing import TYPE_CHECKING, List, Optional
 
 from aw_coach.detectors.base import AgentSignal, Detector
@@ -11,7 +12,7 @@ if TYPE_CHECKING:
 
 
 class UnknownDetector(Detector):
-    """Fire when the user has been in 'unknown' mode for a suspicious length."""
+    """Log when the user has been in 'unknown' mode for a suspicious length."""
 
     THRESHOLD_MIN = 20  # minutes
 
@@ -23,11 +24,7 @@ class UnknownDetector(Detector):
         if state.likely_mode != "unknown":
             return None
         if state.active_block_minutes >= self.THRESHOLD_MIN:
-            return AgentSignal(
-                signal_type="stuck",
-                severity=0.5,
-                confidence=0.8,
-                evidence=f"Unknown mode persisted for {state.active_block_minutes} min",
-                suggested_action="inbox",
+            logging.getLogger(__name__).debug(
+                "Unknown mode persisted for %d min", state.active_block_minutes
             )
         return None

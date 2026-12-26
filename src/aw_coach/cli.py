@@ -33,6 +33,7 @@ from aw_coach.config import (
     Config,
     load_config,
 )
+from aw_coach.memory.cli import memory
 from aw_coach.time_utils import format_local_timestamp, parse_stored_timestamp
 
 logger = logging.getLogger(__name__)
@@ -576,6 +577,83 @@ def _get_analysis(target_date: date_type, config: Config):
     return _compute_live_analysis(target_date, config, rule_only=False)
 
 
+def _get_weekly_analyses(
+    week_start: date_type,
+    config: Config,
+) -> List[Any]:
+    """Compute a seven-day report from one raw ActivityWatch range request."""
+    from dataclasses import replace
+
+    from aw_coach.analyzer import PatternAnalyzer
+    from aw_coach.collector import DataCollector
+    from aw_coach.rules.engine import RuleEngine
+
+    range_end = week_start + timedelta(days=7)
+    start_dt = datetime.combine(week_start, datetime.min.time())
+    end_dt = datetime.combine(range_end, datetime.min.time())
+    try:
+        with DataCollector() as collector:
+            slices = collector.fetch_range(start_dt, end_dt)
+    except Exception:
+        logger.debug(
+            "Weekly raw range fetch failed; using pre-analyzed bucket fallback",
+            exc_info=True,
+        )
+        fallback = []
+        for offset in range(7):
+            day = week_start + timedelta(days=offset)
+            result = _try_read_from_bucket(day, config)
+            if result is not None and result.total_hours > 0:
+                result.report_date = day
+                fallback.append(result)
+        return fallback
+
+    by_day: Dict[date_type, List[Any]] = {}
+    for item in slices:
+        cursor = item.start
+        while cursor < item.end:
+            next_midnight = datetime.combine(
+                cursor.date() + timedelta(days=1),
+                datetime.min.time(),
+                tzinfo=cursor.tzinfo,
+            )
+            segment_end = min(item.end, next_midnight)
+            day = cursor.date()
+            if week_start <= day < range_end and segment_end > cursor:
+                by_day.setdefault(day, []).append(
+                    replace(
+                        item,
+                        start=cursor,
+                        end=segment_end,
+                        duration=(segment_end - cursor).total_seconds(),
+                    )
+                )
+            cursor = segment_end
+
+    engine = RuleEngine.with_all_rules()
+    analyzer = PatternAnalyzer(config.analysis)
+    results = []
+    for offset in range(7):
+        day = week_start + timedelta(days=offset)
+        day_slices = by_day.get(day, [])
+        if not day_slices:
+            continue
+        rules = [
+            engine.classify(item.primary_app, item.primary_title, item.web_url)
+            for item in day_slices
+        ]
+        if config.tasks.enabled:
+            from aw_coach.task_signals import annotate_task_slices
+
+            annotate_task_slices(day_slices, rules, config.tasks)
+        result = analyzer.analyze(day_slices, rules)
+        if result.total_hours <= 0:
+            continue
+        result.report_date = day
+        results.append(result)
+    return results
+
+
 def _project_breakdown_from_sessions(
     storage, target: date_type, effective_hours: float
 ) -> Optional[Dict[str, float]]:
@@ -792,6 +870,7 @@ def main(ctx: click.Context, verbose: bool, quiet: bool) -> None:
         click.echo()
         click.echo("Commands:")
         click.echo("  status      Show current work status")
+        click.echo("  memory      Audit history and query local Git evidence")
         click.echo("  report      View daily report")
         click.echo("  doctor      Diagnose system health")
         click.echo("  config      Show or update configuration")
@@ -805,6 +884,9 @@ def main(ctx: click.Context, verbose: bool, quiet: bool) -> None:
         click.echo("  service     Manage Windows/Linux autostart service")
         click.echo()
         click.echo("Run `aw-coach --help` for all commands.")
+
+
+main.add_command(memory)
 
 
 @main.group(name="config")
@@ -906,7 +988,7 @@ def privacy_revoke() -> None:
 @privacy.command("scrub-urls")
 @click.option("--apply", "apply_changes", is_flag=True)
 def privacy_scrub_urls(apply_changes: bool) -> None:
-    """Remove credentials and query strings from coach-derived URL evidence."""
+    """Remove credentials, queries, and fragments from derived URL evidence."""
     from aw_coach.privacy_urls import scrub_derived_urls
     from aw_coach.storage import Storage
 
@@ -1527,20 +1609,12 @@ def weekly(start_date: Optional[str], ai_polish: bool, full: bool) -> None:
     else:
         week_start = today - timedelta(days=6)
 
-    daily_results = []
-    for i in range(7):
-        day = week_start + timedelta(days=i)
-        analysis = _get_analysis(day, config)
-        if analysis and analysis.total_hours > 0:
-            analysis.report_date = day
-            daily_results.append(analysis)
+    daily_results = _get_weekly_analyses(week_start, config)
 
     if not daily_results:
         click.echo("过去 7 天暂无足够数据生成周报。")
         return
 
-    reporter = ReportGenerator(config)
-    base_report = reporter.generate_weekly(week_start, daily_results, use_ai=False)
     from aw_coach.reports.documents import (
         build_weekly_facts,
         compose_fact_backed_report,
@@ -1548,13 +1622,52 @@ def weekly(start_date: Optional[str], ai_polish: bool, full: bool) -> None:
     from aw_coach.reports.service import ReportService
     from aw_coach.storage import Storage
 
-    facts = build_weekly_facts(daily_results)
-    fact_payload = [fact.to_dict() for fact in facts]
-    fingerprint = hashlib.sha256(
-        json.dumps(fact_payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    ).hexdigest()
     use_ai = (ai_polish or full) and config.ai.backend != "rule_only"
     with Storage(config.db_path) as storage:
+        project_breakdown: Dict[str, float] = {}
+        work_content_items: List[Dict[str, Any]] = []
+        work_content_days = 0
+        for analysis in daily_results:
+            day = analysis.report_date
+            if day is None:
+                continue
+            projects = _project_breakdown_from_sessions(
+                storage,
+                day,
+                analysis.effective_hours,
+            )
+            for project, hours in (projects or {}).items():
+                project_breakdown[project] = (
+                    project_breakdown.get(project, 0.0) + hours
+                )
+            cached_work = storage.get_work_content_items_for_day(day.isoformat())
+            if cached_work:
+                work_content_days += 1
+                work_content_items.extend(cached_work)
+
+        reporter = ReportGenerator(config)
+        base_report = reporter.generate_weekly(
+            week_start,
+            daily_results,
+            use_ai=False,
+            project_breakdown=project_breakdown,
+            work_content_items=work_content_items,
+            work_content_days=work_content_days,
+        )
+        facts = build_weekly_facts(
+            daily_results,
+            project_breakdown=project_breakdown,
+            work_content_items=work_content_items,
+            work_content_days=work_content_days,
+        )
+        fact_payload = [fact.to_dict() for fact in facts]
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                fact_payload,
+                ensure_ascii=False,
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()
         report_text = compose_fact_backed_report(
             base_report,
             facts,
@@ -1890,7 +2003,7 @@ def notify_test() -> None:
 @main.command()
 def health() -> None:
     """Show daemon, scheduling, delivery, and cost health."""
-    from aw_coach.storage import Storage
+    from aw_coach.storage import SCHEMA_VERSION, Storage
 
     config = load_config()
 
@@ -1923,6 +2036,16 @@ def health() -> None:
             "diagnostic:work_content"
         )
         scheduler_error = storage.get_scheduler_state("diagnostic:last_error")
+        daemon_runtime = storage.get_scheduler_state("runtime:daemon")
+        vision_budget_diagnostic = storage.get_scheduler_state(
+            "diagnostic:vision_budget"
+        )
+        vision_circuit_state = storage.get_scheduler_state(
+            "remote_circuit:vision"
+        )
+        database_schema = int(
+            storage._conn.execute("PRAGMA user_version").fetchone()[0]
+        )
         semantic_state = storage.get_scheduler_state("semantic_state")
         inbox_health = storage.get_inbox_health()
         message_health = storage.get_message_health()
@@ -1943,6 +2066,9 @@ def health() -> None:
     hourly_diag = _diagnostic(hourly_diagnostic)
     work_content_diag = _diagnostic(work_content_diagnostic)
     error_diag = _diagnostic(scheduler_error)
+    daemon_diag = _diagnostic(daemon_runtime)
+    vision_budget_diag = _diagnostic(vision_budget_diagnostic)
+    vision_circuit_diag = _diagnostic(vision_circuit_state)
     semantic_diag = _diagnostic(semantic_state)
     activity_status = semantic_diag.get("activity_status", {})
     next_summary = "unknown"
@@ -1956,6 +2082,15 @@ def health() -> None:
             next_summary = "unknown"
 
     click.echo(f"service:        {service_state}")
+    click.echo(
+        "version:        "
+        f"installed={__version__} "
+        f"daemon={daemon_diag.get('version', 'unknown')}"
+    )
+    click.echo(
+        f"schema:         db={database_schema} expected={SCHEMA_VERSION} "
+        f"daemon={daemon_diag.get('schema_version', 'unknown')}"
+    )
     click.echo(f"permissions:    {permission_health}")
     click.echo(f"last_hourly:    {_format_health_time(last_hourly)}")
     click.echo(f"last_summary:   {_format_health_time(last_summary)}")
@@ -2030,10 +2165,15 @@ def health() -> None:
     visual_pending = sum(
         item.get("vision_status") == "pending" for item in remote_visual
     )
+    visual_blocked = sum(
+        item.get("vision_status")
+        in {"no_key", "budget_blocked", "circuit_open"}
+        for item in visual_today
+    )
     click.echo(
         "vision_today:   "
         f"attempts={len(remote_visual)} ok={visual_ok} "
-        f"failed={visual_failed} pending={visual_pending}"
+        f"failed={visual_failed} pending={visual_pending} blocked={visual_blocked}"
     )
     if visual_latest:
         latency = visual_latest.get("vision_latency_ms")
@@ -2065,6 +2205,13 @@ def health() -> None:
         click.echo("vision_last:    none")
         next_visual = "eligible" if vision_enabled else "disabled"
     click.echo(f"vision_next:    {next_visual}")
+    click.echo(
+        "vision_gate:    "
+        f"reason={vision_budget_diag.get('reason', 'unknown')} "
+        f"circuit={vision_circuit_diag.get('status', 'closed')} "
+        f"failures={vision_circuit_diag.get('consecutive_failures', 0)} "
+        f"next_probe={vision_circuit_diag.get('next_probe_at') or 'none'}"
+    )
     from aw_coach.ai.cost import PRICING
     vision_model = str(getattr(vision, "model", "") or "")
     vision_priced = (
@@ -2079,6 +2226,11 @@ def health() -> None:
     click.echo(
         f"cost:           ${total_cost:.2f}/${config.cost.monthly_budget_usd:.2f} "
         f"vision_cost={'priced' if vision_priced else 'unpriced'}"
+        + (
+            " override=enabled"
+            if not vision_priced and getattr(vision, "allow_unpriced", False)
+            else ""
+        )
         + (" combined=partial" if vision_tokens and not vision_priced else "")
     )
     click.echo(
@@ -2927,6 +3079,18 @@ def repair_history(
             )
             return
 
+        usable = []
+        for snap in snapshots:
+            if not snap.slices or (
+                not snap.task_sessions
+                and storage.get_task_sessions_for_day(snap.target.isoformat())
+            ):
+                click.echo(f"{snap.target}: 重放数据不足，保留原任务账本与日报。")
+                continue
+            usable.append(snap)
+        snapshots = usable
+        if not snapshots:
+            return
         backup = storage.create_backup(
             f"repair-history-{start.isoformat()}-{end.isoformat()}"
         )
@@ -3470,6 +3634,9 @@ def task_rebuild(apply_changes: bool, date: str) -> None:
         click.echo("Dry-run only. Use --apply to replace stored sessions for this day.")
         return
 
+    if not sessions:
+        click.echo("未重建出可靠会话，保留原任务账本。")
+        return
     with Storage(config.db_path) as storage:
         storage.replace_task_sessions_for_day(target.isoformat(), sessions)
     click.echo(f"已重建 {target.isoformat()} 的任务账本。")

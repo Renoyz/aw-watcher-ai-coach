@@ -27,6 +27,7 @@ def generate_ai_summary(
         api_key=config.ai.openai.api_key,
         model=config.ai.openai.model,
         base_url=config.ai.openai.base_url,
+        model_pricing=config.cost.model_pricing,
     )
     prompt = _build_summary_prompt(analysis, corrections)
 

@@ -38,6 +38,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 aw_coach = [
     "rules/builtin/*.yml",
+    "memory/*.cjs",
     "web/templates/*.html",
     "web/static/*.css",
     "web/static/*.js",
@@ -53,6 +54,7 @@ select = ["E", "F", "W", "I"]
 [tool.mypy]
 python_version = "3.9"
 strict = false
+check_untyped_defs = true
 warn_return_any = true
 warn_unused_configs = true
 

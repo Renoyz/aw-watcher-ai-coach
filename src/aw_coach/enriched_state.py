@@ -175,7 +175,6 @@ def _assess_risk(
         - debugging > 30min  -> stuck
         - coding > 30min + clean repo (no uncommitted changes)
           -> stuck (likely stuck in thought/design)
-        - unknown > 15min     -> stuck
         - browsing > 30min    -> distracted
         - otherwise           -> normal
     """
@@ -185,9 +184,6 @@ def _assess_risk(
     if likely_mode == "coding" and active_block_minutes >= 30:
         if git_ctx is not None and not git_ctx.is_dirty:
             return "stuck"
-
-    if likely_mode == "unknown" and active_block_minutes >= 15:
-        return "stuck"
 
     if likely_mode in ("browsing", "chatting") and active_block_minutes >= 30:
         return "distracted"

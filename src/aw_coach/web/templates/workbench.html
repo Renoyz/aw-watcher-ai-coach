@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="color-scheme" content="light" />
+    <title>AW Coach · 研发工作台</title>
+    <link rel="stylesheet" href="/workbench.css" />
+    <link
+      rel="icon"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%230b7964'/%3E%3Cpath d='m6 11 10-5 10 5-10 5zM6 16l10 5 10-5M6 21l10 5 10-5' stroke='white' fill='none' stroke-width='2'/%3E%3C/svg%3E"
+    />
+    <script defer src="/workbench.js"></script>
+  </head>
+  <body>
+    <aside id="rail">
+      <div class="brand"><span data-icon="logo"></span>AW Coach</div>
+      <div class="project">
+        <span data-icon="code"></span>
+        <div><strong id="project">…</strong><small>本地项目</small></div>
+      </div>
+      <nav id="nav" aria-label="主导航"></nav>
+      <section id="sources"></section>
+      <div class="foot"><span data-icon="shield"></span> 本机只读模式</div>
+    </aside>
+    <header>
+      <button class="square" id="menu" data-icon="menu" aria-label="菜单"></button>
+      <h1 id="page">工作台</h1>
+      <div id="calendar">
+        <button id="prev" class="square" data-icon="left" aria-label="前一天"></button>
+        <label
+          ><span data-icon="calendar"></span><span id="dateText"></span
+          ><input id="date" type="date" aria-label="选择日期"
+        /></label>
+        <button id="next" class="square" data-icon="right" aria-label="后一天"></button>
+        <button id="today">今天</button>
+      </div>
+      <label class="search"
+        ><span data-icon="search"></span
+        ><input
+          id="search"
+          type="search"
+          placeholder="搜索任务、专题、Bug 或提交"
+          aria-label="全局搜索"
+        /><kbd>/</kbd></label
+      >
+      <button
+        id="reload"
+        class="square"
+        data-icon="reload"
+        title="重新读取本地缓存"
+        aria-label="重新读取本地缓存"
+      ></button>
+    </header>
+    <main tabindex="-1">
+      <div id="main"><p class="empty">正在读取本地工作记忆…</p></div>
+    </main>
+    <div id="shade" hidden></div>
+    <aside id="detail" tabindex="-1" aria-label="证据详情"></aside>
+  </body>
+</html>

@@ -102,8 +102,8 @@ class TestAssessRisk:
     def test_coding_short_normal(self):
         assert _assess_risk("coding", 10, None) == "normal"
 
-    def test_unknown_long_stuck(self):
-        assert _assess_risk("unknown", 15, None) == "stuck"
+    def test_unknown_long_is_not_a_blocker(self):
+        assert _assess_risk("unknown", 15, None) == "normal"
 
     def test_unknown_short_normal(self):
         assert _assess_risk("unknown", 5, None) == "normal"

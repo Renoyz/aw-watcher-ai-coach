@@ -16,6 +16,7 @@ from aw_coach.reports.quality import (
     visual_screen_state,
 )
 from aw_coach.reports.suggestions import generate_rule_suggestions
+from aw_coach.reports.weekly import aggregate_weekly
 from aw_coach.work_content_summary import (
     is_generic_next_step,
     is_generic_work_title,
@@ -268,7 +269,7 @@ def _select_accomplishments(
             -float(item.get("confidence") or 0.0),
             str(item.get("started_at") or ""),
         ),
-    )[:5]
+    )
 
 
 def _render_accomplishments(items: Sequence[Dict[str, Any]]) -> str:
@@ -342,15 +343,16 @@ class ReportGenerator:
             if visual_events is None
             or _daily_insight_kind(item) != "screenshot_context"
         ]
-        accomplishments = _select_accomplishments(
+        reliable_items = _select_accomplishments(
             work_content_items or [], min_confidence=min_confidence
         )
+        accomplishments = reliable_items[:5]
         projects = project_breakdown or {}
         sections = [
             self._header(report_date),
             self._daily_conclusion(analysis, accomplishments),
             _render_accomplishments(accomplishments),
-            self._tomorrow_start_card(analysis, accomplishments, insights, inbox_items),
+            self._tomorrow_start_card(reliable_items),
             self._overview_table(analysis),
         ]
         if projects:
@@ -462,45 +464,23 @@ class ReportGenerator:
             interpretation = "今日专注表现属于中等水平。"
         return f"## 今日结论\n\n{lead}{interpretation}"
 
-    def _tomorrow_start_card(
-        self,
-        analysis: AnalysisResult,
-        accomplishments: Sequence[Dict[str, Any]],
-        insights: Sequence[Any],
-        inbox_items: Optional[List[dict]],
-    ) -> str:
+    @staticmethod
+    def _tomorrow_start_card(accomplishments: Sequence[Dict[str, Any]]) -> str:
+        # Inbox diagnostics and generic coaching suggestions stay in their own sections.
         actions: List[str] = []
         for item in accomplishments:
-            next_step = str(item.get("next_step") or "").strip()
-            if not is_generic_next_step(next_step) and next_step not in actions:
-                actions.append(next_step)
-            if len(actions) >= 3:
-                break
-        if analysis.focus_confidence != "low":
-            for item in insights:
-                try:
-                    confidence = float(_insight_value(item, "confidence", 0.0) or 0.0)
-                except (TypeError, ValueError):
-                    confidence = 0.0
-                suggestion = str(_insight_value(item, "suggestion", "") or "").strip()
-                if confidence >= 0.7 and suggestion and suggestion not in actions:
-                    actions.append(suggestion)
-                if len(actions) >= 3:
-                    break
-        for item in inbox_items or []:
-            if len(actions) >= 3:
-                break
-            evidence = _clean_visual_text(item.get("evidence"), 100)
-            if not evidence:
+            step = _clean_visual_text(item.get("next_step"), 240)
+            if is_generic_next_step(step) or step in actions:
                 continue
-            action = f"处理 #{item.get('id', '?')}：{evidence}"
-            if action not in actions:
-                actions.append(action)
-
+            if "unknown mode persisted" in step.casefold() or "无法确认当前任务" in step:
+                continue
+            actions.append(step)
+            if len(actions) == 3:
+                break
         if not actions:
-            return "## 明日启动卡\n\n- 暂无可靠下一步，请在 Dashboard 确认主任务。"
+            return "## 明日启动卡\n\n- 暂无明确遗留项"
         return "## 明日启动卡\n\n" + "\n".join(
-            f"{index}. {action}" for index, action in enumerate(actions[:3], 1)
+            f"{index}. {action}" for index, action in enumerate(actions, 1)
         )
 
     def _risks_and_confirmations(
@@ -731,110 +711,175 @@ class ReportGenerator:
         )
 
     def generate_weekly(
-        self, week_start: date, daily_results: List[AnalysisResult], use_ai: bool = False
+        self,
+        week_start: date,
+        daily_results: List[AnalysisResult],
+        use_ai: bool = False,
+        *,
+        project_breakdown: Optional[Dict[str, float]] = None,
+        work_content_items: Optional[Sequence[Dict[str, Any]]] = None,
+        work_content_days: int = 0,
     ) -> str:
-        if not daily_results:
+        aggregate = aggregate_weekly(
+            daily_results,
+            project_breakdown=project_breakdown,
+            work_content_items=work_content_items,
+            work_content_days=work_content_days,
+        )
+        if aggregate is None:
             return "# 周报\n\n暂无数据"
 
-        # Scores from different focus formulas are not comparable.  A weekly
-        # report therefore uses only the newest analysis version present.
-        newest_version = max(result.analysis_version for result in daily_results)
-        daily_results = [
-            result
-            for result in daily_results
-            if result.analysis_version == newest_version
-        ]
-
-        total_effective = sum(a.effective_hours for a in daily_results)
-        scored = [a for a in daily_results if a.focus_confidence != "low"] or daily_results
-        scored_hours = sum(a.effective_hours for a in scored)
-        avg_focus = int(round(sum(
-            a.focus_score * a.effective_hours for a in scored
-        ) / scored_hours)) if scored_hours else 0
-        avg_productivity = int(round(sum(
-            a.productivity_score * a.effective_hours for a in scored
-        ) / scored_hours)) if scored_hours else 0
-        total_activity_switches = sum(a.switch_count for a in daily_results)
-        total_task_switches = sum(a.task_switch_count for a in daily_results)
-
-        merged_breakdown: Dict[str, float] = defaultdict(float)
-        for result in daily_results:
-            for activity_type, hours in result.activity_breakdown.items():
-                merged_breakdown[activity_type] += hours
-
-        best_day = max(range(len(daily_results)), key=lambda i: daily_results[i].focus_score)
-        worst_day = min(range(len(daily_results)), key=lambda i: daily_results[i].focus_score)
-        best_date = (
-            daily_results[best_day].report_date
-            or week_start + timedelta(days=best_day)
-        ).isoformat()
-        worst_date = (
-            daily_results[worst_day].report_date
-            or week_start + timedelta(days=worst_day)
-        ).isoformat()
-        best_score = daily_results[best_day].focus_score
-        worst_score = daily_results[worst_day].focus_score
-
         breakdown_lines = []
-        max_hours = max(merged_breakdown.values()) if merged_breakdown else 1
-        for atype, hours in sorted(merged_breakdown.items(), key=lambda x: -x[1]):
+        max_hours = (
+            max(aggregate.activity_breakdown.values())
+            if aggregate.activity_breakdown
+            else 1
+        )
+        for atype, hours in sorted(
+            aggregate.activity_breakdown.items(), key=lambda item: -item[1]
+        ):
             bar = _bar(hours, max_hours, 20)
             breakdown_lines.append(f"  {atype:<14} {bar} {hours:.1f}h")
 
         weekly_analysis = AnalysisResult(
-            total_hours=sum(a.total_hours for a in daily_results),
-            effective_hours=total_effective,
-            deep_work_hours=sum(a.deep_work_hours for a in daily_results),
-            focus_score=avg_focus,
-            switch_count=total_activity_switches,
-            activity_breakdown=dict(merged_breakdown),
+            total_hours=aggregate.total_hours,
+            effective_hours=aggregate.effective_hours,
+            deep_work_hours=sum(a.deep_work_hours for a in aggregate.all_days),
+            focus_score=aggregate.average_focus or 0,
+            productivity_score=aggregate.average_productivity or 0,
+            switch_count=aggregate.activity_switch_count,
+            activity_breakdown=aggregate.activity_breakdown,
             hourly_scores=[],
-            analysis_version=newest_version,
-            task_coverage=(
-                sum(item.task_coverage * item.effective_hours for item in daily_results)
-                / total_effective if total_effective else 0.0
-            ),
-            focus_confidence=(
-                "low"
-                if any(item.focus_confidence == "low" for item in daily_results)
-                else "medium"
-                if any(item.focus_confidence == "medium" for item in daily_results)
-                else "high"
-            ),
+            analysis_version=aggregate.newest_analysis_version,
+            task_coverage=aggregate.task_coverage,
+            focus_confidence=aggregate.focus_confidence,
             focus_switch_source=(
-                "task"
-                if all(item.focus_switch_source == "task" for item in daily_results)
-                else "activity"
+                "task" if aggregate.task_switch_count is not None else "activity"
             ),
-            task_switch_count=total_task_switches,
+            task_switch_count=aggregate.task_switch_count or 0,
         )
 
-        return f"""# 周报 - {week_start.isoformat()} 起
+        sample = f"{len(aggregate.focus_days)}/{len(aggregate.all_days)} 天"
+        confidence = CONFIDENCE_LABELS[aggregate.focus_confidence]
+        focus_value = (
+            f"{aggregate.average_focus}/100（{confidence}置信度，{sample}）"
+            if aggregate.has_trusted_focus
+            else "暂无可信结果"
+        )
+        productivity_value = (
+            f"{aggregate.average_productivity}/100"
+            if aggregate.average_productivity is not None
+            else "暂无可信结果"
+        )
+        table_rows = [
+            f"| 有效工作总时长 | {aggregate.effective_hours:.1f}h |",
+            f"| 平均专注得分 | {focus_value} |",
+            f"| 平均生产力得分 | {productivity_value} |",
+        ]
+        if aggregate.task_switch_count is not None:
+            task_label = (
+                "总任务切换"
+                if len(aggregate.focus_days) == len(aggregate.all_days)
+                else "可信样本任务切换"
+            )
+            table_rows.append(
+                f"| {task_label} | {aggregate.task_switch_count} 次 |"
+            )
+        table_rows.extend(
+            [
+                f"| 总活动类型切换 | {aggregate.activity_switch_count} 次 |",
+                f"| 工作天数 | {len(aggregate.all_days)} 天 |",
+            ]
+        )
+        coverage_note = (
+            f"任务归属覆盖 {aggregate.task_coverage * 100:.0f}%，"
+            f"专注可信样本 {sample}，"
+            f"样本占有效时长 {aggregate.focus_sample_ratio * 100:.0f}%。"
+        )
 
-## 本周概览
+        best_worst = ""
+        if aggregate.has_trusted_focus and len(aggregate.focus_days) >= 2:
+            best = max(aggregate.focus_days, key=lambda item: item.focus_score)
+            worst = min(aggregate.focus_days, key=lambda item: item.focus_score)
 
-| 指标 | 数值 |
-|------|------|
-| 有效工作总时长 | {total_effective:.1f}h |
-| 平均专注得分 | {avg_focus}/100 |
-| 平均生产力得分 | {avg_productivity}/100 |
-| 总任务切换 | {total_task_switches} 次 |
-| 总活动类型切换 | {total_activity_switches} 次 |
-| 工作天数 | {len(daily_results)} 天 |
+            def report_day(item: AnalysisResult) -> str:
+                if item.report_date is not None:
+                    return item.report_date.isoformat()
+                index = next(
+                    (
+                        position
+                        for position, candidate in enumerate(aggregate.all_days)
+                        if candidate is item
+                    ),
+                    0,
+                )
+                return (week_start + timedelta(days=index)).isoformat()
 
-## 时间分布（周累计）
+            best_worst = (
+                "\n\n## 最佳/最差工作日\n\n"
+                f"- 最佳: {report_day(best)} (专注度 {best.focus_score}/100)\n"
+                f"- 最差: {report_day(worst)} (专注度 {worst.focus_score}/100)"
+            )
 
-{chr(10).join(breakdown_lines)}
-
-## 最佳/最差工作日
-
-- 最佳: {best_date} (专注度 {best_score}/100)
-- 最差: {worst_date} (专注度 {worst_score}/100)
-
-## 建议
-
-{self._weekly_suggestions(daily_results, weekly_analysis, use_ai=use_ai)}
-"""
+        suggestions = self._weekly_suggestions(
+            aggregate.focus_days,
+            weekly_analysis,
+            use_ai=use_ai,
+        )
+        project_lines = [
+            f"- {project}: {hours:.1f}h"
+            for project, hours in sorted(
+                aggregate.project_breakdown.items(),
+                key=lambda item: (-item[1], item[0]),
+            )
+            if project.casefold() not in UNASSIGNED_PROJECT_LABELS and hours > 0
+        ][:8]
+        project_section = (
+            "\n\n## 项目投入\n\n" + "\n".join(project_lines)
+            if project_lines
+            else ""
+        )
+        outcome_lines = []
+        next_step_lines = []
+        for item in aggregate.work_content_items:
+            summary = " ".join(str(item.get("summary") or "").split())
+            project = " ".join(str(item.get("project") or "").split())
+            outcome = " ".join(str(item.get("outcome") or "").split())
+            prefix = f"[{project}] " if project else ""
+            suffix = f"（{outcome}）" if outcome else ""
+            outcome_lines.append(f"- {prefix}{summary}{suffix}")
+            next_step = " ".join(str(item.get("next_step") or "").split())
+            if next_step and not is_generic_next_step(next_step):
+                next_step_lines.append(f"- {prefix}{next_step}")
+        work_section = ""
+        if outcome_lines:
+            work_section = (
+                "\n\n## 本周成果\n\n"
+                + "\n".join(outcome_lines)
+                + (
+                    "\n\n## 未完成与下一步\n\n" + "\n".join(next_step_lines)
+                    if next_step_lines
+                    else ""
+                )
+                + (
+                    f"\n\n工作内容覆盖 {aggregate.work_content_days}/"
+                    f"{len(aggregate.all_days)} 天。"
+                )
+            )
+        return (
+            f"# 周报 - {week_start.isoformat()} 起\n\n"
+            "## 本周概览\n\n"
+            "| 指标 | 数值 |\n"
+            "|------|------|\n"
+            + "\n".join(table_rows)
+            + f"\n\n{coverage_note}\n\n"
+            "## 时间分布（周累计）\n\n"
+            + "\n".join(breakdown_lines)
+            + best_worst
+            + project_section
+            + work_section
+            + f"\n\n## 建议\n\n{suggestions}\n"
+        )
 
     def _weekly_suggestions(
         self,
@@ -842,6 +887,12 @@ class ReportGenerator:
         weekly_analysis: AnalysisResult,
         use_ai: bool = False,
     ) -> str:
+        if weekly_analysis.focus_confidence == "low":
+            return (
+                "- 当前任务归属覆盖或同版本可信样本不足，"
+                "先补充任务标注，再比较专注度与任务切换。"
+            )
+
         if use_ai and self.config and self.config.ai.backend not in ("rule_only",):
             try:
                 from aw_coach.ai.cost import CostController
@@ -863,7 +914,11 @@ class ReportGenerator:
                 pass
 
         suggestions = []
-        avg_switches = sum(a.task_switch_count for a in daily_results) / len(daily_results)
+        avg_switches = (
+            sum(a.task_switch_count for a in daily_results) / len(daily_results)
+            if weekly_analysis.focus_switch_source == "task" and daily_results
+            else 0.0
+        )
 
         if avg_switches > 10:
             suggestions.append(

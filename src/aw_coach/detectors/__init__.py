@@ -27,7 +27,7 @@ class CompositeDetector:
     def __init__(self) -> None:
         self._detectors: list[Detector] = [
             FocusBlockDetector(),      # Protect focus first
-            UnknownDetector(),         # Unknown mode stuck
+            UnknownDetector(),         # Diagnostic only
             StuckDebugDetector(),      # Debug/test loops
             SearchLoopDetector(),      # Research loops
             AICodingLoopDetector(),    # AI assistant loops

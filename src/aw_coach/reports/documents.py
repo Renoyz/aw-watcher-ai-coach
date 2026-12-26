@@ -11,6 +11,7 @@ from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from aw_coach.analyzer import AnalysisResult
+from aw_coach.reports.weekly import aggregate_weekly
 from aw_coach.work_content_summary import is_generic_work_title
 
 logger = logging.getLogger(__name__)
@@ -151,52 +152,54 @@ def build_daily_facts(
     return builder.facts
 
 
-def build_weekly_facts(daily_results: Sequence[AnalysisResult]) -> List[ReportFact]:
-    if not daily_results:
-        return []
-    newest_version = max(item.analysis_version for item in daily_results)
-    comparable = [
-        item for item in daily_results if item.analysis_version == newest_version
-    ]
-    total_effective = sum(item.effective_hours for item in comparable)
-    scored = [item for item in comparable if item.focus_confidence != "low"] or comparable
-    scored_hours = sum(item.effective_hours for item in scored)
-    average_focus = (
-        sum(item.focus_score * item.effective_hours for item in scored) / scored_hours
-        if scored_hours else 0.0
+def build_weekly_facts(
+    daily_results: Sequence[AnalysisResult],
+    *,
+    project_breakdown: Optional[Dict[str, float]] = None,
+    work_content_items: Optional[Sequence[Dict[str, Any]]] = None,
+    work_content_days: int = 0,
+) -> List[ReportFact]:
+    aggregate = aggregate_weekly(
+        daily_results,
+        project_breakdown=project_breakdown,
+        work_content_items=work_content_items,
+        work_content_days=work_content_days,
     )
-    total_switches = sum(item.task_switch_count for item in comparable)
+    if aggregate is None:
+        return []
     builder = _FactBuilder()
     builder.add(
         "metric",
-        f"本周有效工作 {total_effective:.1f} 小时",
+        f"本周有效工作 {aggregate.effective_hours:.1f} 小时",
         "medium",
-        [f"analysis:weekly:focus-v{newest_version}"],
-        total_effective,
+        ["analysis:weekly:all-days"],
+        aggregate.effective_hours,
         "hours",
     )
-    builder.add(
-        "metric",
-        f"本周平均专注得分 {average_focus:.0f}/100",
-        "medium",
-        [f"analysis:weekly:focus-v{newest_version}"],
-        average_focus,
-        "score",
+    sample_ref = (
+        f"analysis:weekly:focus-v{aggregate.newest_analysis_version}:"
+        f"{len(aggregate.focus_days)}-of-{len(aggregate.all_days)}"
     )
-    builder.add(
-        "metric",
-        f"本周任务切换 {total_switches} 次",
-        "medium",
-        ["analysis:weekly:switches"],
-        float(total_switches),
-        "count",
-    )
-    merged: Dict[str, float] = {}
-    for item in comparable:
-        for activity, hours in item.activity_breakdown.items():
-            merged[activity] = merged.get(activity, 0.0) + hours
+    if aggregate.average_focus is not None:
+        builder.add(
+            "metric",
+            f"本周平均专注得分 {aggregate.average_focus}/100",
+            aggregate.focus_confidence,
+            [sample_ref],
+            float(aggregate.average_focus),
+            "score",
+        )
+    if aggregate.task_switch_count is not None:
+        builder.add(
+            "metric",
+            f"本周任务切换 {aggregate.task_switch_count} 次",
+            aggregate.focus_confidence,
+            [sample_ref, "analysis:weekly:switches:task"],
+            float(aggregate.task_switch_count),
+            "count",
+        )
     for activity, hours in sorted(
-        merged.items(), key=lambda item: (-item[1], item[0])
+        aggregate.activity_breakdown.items(), key=lambda item: (-item[1], item[0])
     )[:8]:
         builder.add(
             "activity",
@@ -205,6 +208,31 @@ def build_weekly_facts(daily_results: Sequence[AnalysisResult]) -> List[ReportFa
             [f"analysis:weekly:activity:{activity}"],
             hours,
             "hours",
+        )
+    for project, hours in sorted(
+        aggregate.project_breakdown.items(),
+        key=lambda item: (-item[1], item[0]),
+    )[:8]:
+        if not project or project in {"未归属项目", "未归属任务", "unknown"}:
+            continue
+        builder.add(
+            "project",
+            f"本周 {project} 投入 {hours:.1f} 小时",
+            "medium",
+            [f"project:{_clean(project, 80)}"],
+            hours,
+            "hours",
+        )
+    for item in aggregate.work_content_items:
+        summary = _clean(item.get("summary") or item.get("title"), 240)
+        if not summary:
+            continue
+        task_id = _clean(item.get("task_id"), 100) or "unknown"
+        builder.add(
+            "work_content",
+            summary,
+            _confidence_label(item.get("confidence")),
+            [f"work-content:{task_id}"],
         )
     return builder.facts
 
@@ -312,6 +340,7 @@ def polish_facts(
             api_key=openai_config.api_key,
             model=openai_config.model,
             base_url=openai_config.base_url,
+            model_pricing=getattr(config.cost, "model_pricing", {}),
         )
         cost_controller = CostController(config.cost, storage) if storage else None
         estimated = backend.estimate_cost("report_polish", 1)

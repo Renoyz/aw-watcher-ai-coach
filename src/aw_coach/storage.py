@@ -19,7 +19,7 @@ from aw_coach.private_permissions import (
 from aw_coach.task_models import TaskSession, WorkContent, stable_session_uid, task_local_date
 from aw_coach.time_utils import now_local_iso, parse_stored_timestamp
 
-SCHEMA_VERSION = 21
+SCHEMA_VERSION = 22
 
 INBOX_STATUSES = frozenset({"open", "accepted", "dismissed", "expired"})
 MESSAGE_STATUSES = frozenset({"unread", "read"})
@@ -435,6 +435,30 @@ class Storage:
                     "screenshot_events", "vision_output_tokens", "INTEGER NOT NULL DEFAULT 0"
                 )
                 self._conn.execute("PRAGMA user_version = 21")
+                self._conn.commit()
+            except Exception:
+                self._conn.rollback()
+                raise
+        if version < 22:
+            try:
+                self._conn.execute("BEGIN IMMEDIATE")
+                locked_version = self._conn.execute(
+                    "PRAGMA user_version"
+                ).fetchone()[0]
+                if locked_version > SCHEMA_VERSION:
+                    raise RuntimeError(
+                        f"Database schema {locked_version} is newer than supported "
+                        f"schema {SCHEMA_VERSION}"
+                    )
+                if locked_version < 22:
+                    from aw_coach.privacy_urls import scrub_derived_urls
+
+                    scrub_derived_urls(
+                        self._conn,
+                        apply=True,
+                        manage_transaction=False,
+                    )
+                    self._conn.execute("PRAGMA user_version = 22")
                 self._conn.commit()
             except Exception:
                 self._conn.rollback()
@@ -2739,17 +2763,21 @@ class Storage:
 
     def replace_task_sessions_for_day(
         self, day: str, sessions: List[TaskSession], *, allow_active: bool = False
-    ) -> None:
+    ) -> bool:
         self._validate_task_sessions(sessions)
-        if not allow_active:
-            active = self._conn.execute(
-                "SELECT 1 FROM task_sessions WHERE local_date = ? "
-                "AND outcome = 'in_progress' AND ended_at IS NULL LIMIT 1", (day,)
-            ).fetchone()
-            if active is not None:
-                raise RuntimeError(f"refusing to replace {day}: a live task session is active")
         try:
             self._conn.execute("BEGIN IMMEDIATE")
+            if not allow_active:
+                active = self._conn.execute(
+                    "SELECT 1 FROM task_sessions WHERE local_date = ? "
+                    "AND outcome = 'in_progress' AND ended_at IS NULL LIMIT 1", (day,)
+                ).fetchone()
+                if active is not None:
+                    raise RuntimeError(f"refusing to replace {day}: a live task session is active")
+            # A day with activity but no trusted replay can still have live observations.
+            if not sessions:
+                self._conn.rollback()
+                return False
             self._conn.execute(
                 "DELETE FROM task_sessions WHERE local_date = ?", (day,)
             )
@@ -2757,6 +2785,7 @@ class Storage:
                 self._upsert_task_session_no_commit(session)
             self._rebuild_task_daily_summary_no_commit(day)
             self._conn.commit()
+            return True
         except Exception:
             self._conn.rollback()
             raise

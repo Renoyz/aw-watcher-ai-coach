@@ -585,6 +585,12 @@ class DashboardDataService:
         pending = [
             item for item in remote_events if item.get("vision_status") == "pending"
         ]
+        blocked = [
+            item
+            for item in events
+            if str(item.get("vision_status") or "")
+            in {"no_key", "budget_blocked", "circuit_open"}
+        ]
         vision_config = getattr(self.config, "vision", None)
         interval = int(getattr(screenshot_config, "interval_minutes", 10))
         latest = remote_events[-1] if remote_events else None
@@ -610,6 +616,7 @@ class DashboardDataService:
             "succeeded": len(succeeded),
             "failed": len(failed),
             "pending": len(pending),
+            "blocked": len(blocked),
             "latest_attempt_at": str(latest.get("timestamp")) if latest else None,
             "latest_success_at": (
                 str(latest_success.get("timestamp")) if latest_success else None

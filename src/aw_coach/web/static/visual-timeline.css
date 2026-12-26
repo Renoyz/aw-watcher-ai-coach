@@ -201,7 +201,11 @@ main { min-width: 0; }
 .vision-attempt:hover { transform: scaleY(1.3); }
 .vision-attempt.status-failed { background: #d4694e; }
 .vision-attempt.status-pending { background: #dfa14f; }
-.vision-attempt.status-unknown, .vision-attempt.status-disabled { background: #b6c2cb; }
+.vision-attempt.status-unknown,
+.vision-attempt.status-disabled,
+.vision-attempt.status-no_key,
+.vision-attempt.status-budget_blocked,
+.vision-attempt.status-circuit_open { background: #b6c2cb; }
 .visual-analysis-heading strong { display: inline-flex; align-items: center; gap: 5px; }
 
 /* stage card: hover-reveal actions, readable line length, category-tinted node */

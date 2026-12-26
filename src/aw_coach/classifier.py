@@ -252,6 +252,7 @@ def create_classifier(
             api_key=config.ai.openai.api_key,
             model=config.ai.openai.model,
             base_url=config.ai.openai.base_url,
+            model_pricing=config.cost.model_pricing,
         )
         return StorageScopedClassifier(
             mode="openai",
@@ -276,6 +277,7 @@ def create_classifier(
                 api_key=config.ai.openai.api_key,
                 model=config.ai.openai.model,
                 base_url=config.ai.openai.base_url,
+                model_pricing=config.cost.model_pricing,
             )
             return StorageScopedClassifier(
                 mode="hybrid",

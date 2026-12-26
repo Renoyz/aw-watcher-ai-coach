@@ -359,8 +359,10 @@ class TestMergeEvents:
         class FakeClient:
             def __init__(self):
                 self.event_calls = 0
+                self.bucket_calls = 0
 
             def get_buckets(self):
+                self.bucket_calls += 1
                 return {
                     "aw-watcher-window_host": {},
                     "aw-watcher-afk_host": {},
@@ -376,7 +378,9 @@ class TestMergeEvents:
 
         t0 = datetime(2026, 5, 30, 9, 0)
         assert collector._fetch_context_events(t0, t0 + timedelta(minutes=1)) == []
+        assert collector._fetch_context_events(t0, t0 + timedelta(minutes=1)) == []
         assert client.event_calls == 0
+        assert client.bucket_calls == 1
 
     def test_web_bucket_fetch_ignores_other_host(self):
         class Event:

@@ -21,6 +21,7 @@ from typing import (
     List,
     Optional,
     Protocol,
+    Tuple,
     TypedDict,
     cast,
 )
@@ -47,11 +48,13 @@ if TYPE_CHECKING:
     from aw_coach.chain_analyzer import ChainAnalyzer
     from aw_coach.context_stack import ContextStack
     from aw_coach.enriched_state import EnrichedStateAssembler
+    from aw_coach.rules.engine import RuleEngine
     from aw_coach.screenshot import ScreenshotTrigger
     from aw_coach.storage import Storage
     from aw_coach.task_fusion import TaskFusionEngine
     from aw_coach.task_signals import TaskSignalExtractor
     from aw_coach.task_tracker import TaskSessionTracker
+    from aw_coach.vision_runtime import VisionCircuitBreaker
 
 
 class _PendingSummaryDelivery(TypedDict):
@@ -74,6 +77,13 @@ class _PendingHourlyAnalysis(TypedDict):
     slices: List[Any]
     hour_start: datetime
     hour_end: datetime
+    submitted_at: datetime
+
+
+class _PendingReportEnrichment(TypedDict):
+    report_date: date
+    source_fingerprint: str
+    status: str
     submitted_at: datetime
 
 
@@ -138,7 +148,7 @@ class CoachScheduler:
         self._state_machine: Optional["CoachAgentStateMachine"] = None
 
         # Cached rule engine (avoid reloading YAML every minute)
-        self._rule_engine = None
+        self._rule_engine: Optional["RuleEngine"] = None
 
         # Task perception
         self._task_signal_extractor: Optional["TaskSignalExtractor"] = None
@@ -158,6 +168,15 @@ class CoachScheduler:
         )
         self._summary_future: Optional[Future[Optional[str]]] = None
         self._pending_summary_delivery: Optional[_PendingSummaryDelivery] = None
+        self._report_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="aw-coach-report"
+        )
+        self._report_future: Optional[
+            Future[Tuple[str, List[Dict[str, Any]]]]
+        ] = None
+        self._pending_report_enrichment: Optional[
+            _PendingReportEnrichment
+        ] = None
         self._hourly_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="aw-coach-classify"
         )
@@ -801,15 +820,16 @@ class CoachScheduler:
         from aw_coach.storage import Storage
 
         capture_config = self.config.screenshot
-        vision_client = self._get_vision_client()
         worker_storage = Storage(self.config.db_path)
+        vision_client, initial_status, initial_error = self._vision_access(
+            worker_storage
+        )
         event_id: Optional[int] = None
 
         def persist_local_result(local_result) -> None:
             nonlocal event_id
-            local_result.vision_status = (
-                "pending" if vision_client is not None else "disabled"
-            )
+            local_result.vision_status = initial_status
+            local_result.vision_error_code = initial_error
             event_id = self._save_screenshot_event(
                 worker_storage,
                 local_result.captured_at,
@@ -820,9 +840,10 @@ class CoachScheduler:
 
         try:
             environment_config = getattr(capture_config, "environment", None)
+            trigger = cast("ScreenshotTrigger", self._screenshot_trigger)
             result, diff_reference = capture_and_analyze(
                 state,
-                self._screenshot_trigger,
+                trigger,
                 previous_image,
                 scheduled=True,
                 interval_minutes=capture_config.interval_minutes,
@@ -866,9 +887,72 @@ class CoachScheduler:
                         logger.info(
                             "Vision usage recorded but model pricing is unconfigured"
                         )
+                if vision_client is not None:
+                    circuit = self._vision_circuit(worker_storage)
+                    if result.vision_status == "ok":
+                        circuit.record_success()
+                    elif result.vision_status == "failed":
+                        circuit.record_failure()
             return result, diff_reference
         finally:
             worker_storage.close()
+
+    def _vision_access(
+        self, storage: "Storage"
+    ) -> Tuple[Optional[Any], str, str]:
+        vision_config = getattr(self.config, "vision", None)
+        if vision_config is None or not getattr(vision_config, "enabled", False):
+            return None, "disabled", ""
+        if not str(getattr(vision_config, "api_key", "") or "").strip():
+            return None, "no_key", "no_key"
+
+        from aw_coach.ai.cost import CostController
+
+        decision = CostController(self.config.cost, storage).authorize_call(
+            str(getattr(vision_config, "model", "") or ""),
+            int(getattr(vision_config, "estimated_input_tokens", 8192)),
+            int(getattr(vision_config, "max_tokens", 4096)),
+            allow_unpriced=bool(
+                getattr(vision_config, "allow_unpriced", False)
+            ),
+        )
+        try:
+            storage.set_scheduler_state(
+                "diagnostic:vision_budget",
+                json.dumps(
+                    {
+                        "model": str(getattr(vision_config, "model", "") or ""),
+                        "allowed": decision.allowed,
+                        "reason": decision.reason,
+                        "estimated_cost_usd": decision.estimated_cost_usd,
+                    },
+                    ensure_ascii=False,
+                ),
+            )
+        except Exception:
+            logger.debug("Vision budget diagnostic persistence failed", exc_info=True)
+        if not decision.allowed:
+            return None, "budget_blocked", decision.reason
+        circuit_state = self._vision_circuit(storage).before_call()
+        if not circuit_state.allowed:
+            return None, "circuit_open", "circuit_open"
+        return self._get_vision_client(), "pending", ""
+
+    def _vision_circuit(self, storage: "Storage") -> "VisionCircuitBreaker":
+        from aw_coach.vision_runtime import VisionCircuitBreaker
+
+        vision_config = self.config.vision
+        key_digest = hashlib.sha256(
+            str(getattr(vision_config, "api_key", "") or "").encode("utf-8")
+        ).hexdigest()[:12]
+        fingerprint = "|".join(
+            (
+                str(getattr(vision_config, "base_url", "") or ""),
+                str(getattr(vision_config, "model", "") or ""),
+                key_digest,
+            )
+        )
+        return VisionCircuitBreaker(storage, fingerprint=fingerprint)
 
     def _poll_screenshot_job(self):
         future = self._screenshot_future
@@ -1015,7 +1099,7 @@ class CoachScheduler:
         except Exception:
             logger.debug("Notification gate persist failed", exc_info=True)
 
-    def _get_rule_engine(self):
+    def _get_rule_engine(self) -> "RuleEngine":
         if self._rule_engine is None:
             from aw_coach.rules.engine import RuleEngine
 
@@ -2173,6 +2257,9 @@ class CoachScheduler:
             logger.debug("Failed to persist last_hourly", exc_info=True)
 
     def run(self) -> None:
+        from aw_coach import __version__
+        from aw_coach.storage import SCHEMA_VERSION
+
         self._stop_event.clear()
         self._running = True
         signal.signal(signal.SIGINT, self._shutdown)
@@ -2181,6 +2268,17 @@ class CoachScheduler:
         logger.info("AI Coach scheduler started")
         logger.info(f"  backend: {self.config.ai.backend}")
         logger.info(f"  report time: {self.config.report.daily_report_time}")
+        self.storage.set_scheduler_state(
+            "runtime:daemon",
+            json.dumps(
+                {
+                    "version": __version__,
+                    "schema_version": SCHEMA_VERSION,
+                    "started_at": datetime.now().astimezone().isoformat(),
+                },
+                ensure_ascii=False,
+            ),
+        )
 
         self._restore_notification_gate()
         self._restore_cron_runs()
@@ -2270,6 +2368,10 @@ class CoachScheduler:
                 self._poll_summary_future()
             except Exception:
                 logger.debug("Summary poll failed", exc_info=True)
+            try:
+                self._poll_report_enrichment()
+            except Exception:
+                logger.debug("Report enrichment poll failed", exc_info=True)
             self._run_due_cron_jobs(now)
             self._stop_event.wait(60)
 
@@ -2303,6 +2405,10 @@ class CoachScheduler:
             logger.warning(f"Flush on shutdown failed (non-fatal): {e}")
         try:
             self._summary_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        try:
+            self._report_executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
         try:
@@ -2925,6 +3031,117 @@ class CoachScheduler:
             self._invoke_summary_completion(pending.get("on_success"))
         self._pending_summary_delivery = None
 
+    def _submit_report_enrichment(
+        self,
+        report_date: date,
+        *,
+        source_fingerprint: str,
+        status: str,
+        analysis: Any,
+        project_breakdown: Optional[Dict[str, float]],
+        inbox_items: List[dict],
+        daily_insights: List[dict],
+        visual_events: List[dict],
+    ) -> bool:
+        if self._report_future is not None:
+            if self._report_future.done():
+                self._poll_report_enrichment()
+            if self._report_future is not None:
+                return False
+
+        config = self.config
+
+        def work() -> Tuple[str, List[Dict[str, Any]]]:
+            from aw_coach.reports.documents import build_daily_report
+            from aw_coach.storage import Storage
+            from aw_coach.work_content_pipeline import get_or_generate_work_content
+
+            with Storage(config.db_path) as worker_storage:
+                work_content_items = get_or_generate_work_content(
+                    worker_storage,
+                    report_date,
+                    config=config,
+                    analysis=analysis,
+                )
+                report_text, facts = build_daily_report(
+                    ReportGenerator(config),
+                    report_date,
+                    analysis,
+                    project_breakdown=project_breakdown,
+                    inbox_items=inbox_items,
+                    daily_insights=daily_insights,
+                    visual_events=visual_events,
+                    work_content_items=work_content_items,
+                    use_ai=True,
+                    config=config,
+                    storage=worker_storage,
+                )
+                return report_text, [fact.to_dict() for fact in facts]
+
+        self._report_future = self._report_executor.submit(work)
+        self._pending_report_enrichment = {
+            "report_date": report_date,
+            "source_fingerprint": source_fingerprint,
+            "status": status,
+            "submitted_at": datetime.now(),
+        }
+        return True
+
+    def _poll_report_enrichment(self) -> None:
+        future = getattr(self, "_report_future", None)
+        pending = getattr(self, "_pending_report_enrichment", None)
+        if future is None or pending is None:
+            return
+        if not future.done():
+            elapsed = (datetime.now() - pending["submitted_at"]).total_seconds()
+            if elapsed < self.config.report.llm_timeout_seconds:
+                return
+            logger.warning(
+                "Background report enrichment timed out after %ss; "
+                "keeping deterministic report",
+                self.config.report.llm_timeout_seconds,
+            )
+            future.cancel()
+            old_executor = self._report_executor
+            old_executor.shutdown(wait=False, cancel_futures=True)
+            self._report_executor = ThreadPoolExecutor(
+                max_workers=1,
+                thread_name_prefix="aw-coach-report",
+            )
+            self._report_future = None
+            self._pending_report_enrichment = None
+            return
+
+        self._report_future = None
+        self._pending_report_enrichment = None
+        try:
+            content_md, facts = future.result()
+        except Exception:
+            logger.warning(
+                "Background report enrichment failed; keeping deterministic report",
+                exc_info=True,
+            )
+            return
+        current = self._get_daily_report_generation(pending["report_date"])
+        if current.get("source_fingerprint") != pending["source_fingerprint"]:
+            logger.info("Discarding stale background report enrichment")
+            return
+
+        from aw_coach.reports.service import ReportService
+
+        document = ReportService(self.config, self.storage).save_generated(
+            kind="daily",
+            period_start=pending["report_date"],
+            content_md=content_md,
+            facts=facts,
+            source_fingerprint=pending["source_fingerprint"],
+            status=pending["status"],
+        )
+        if document.get("update_available"):
+            logger.info("AI-enriched daily report retained as candidate revision")
+        else:
+            logger.info("Daily report enriched in background")
+
     def _generate_ai_summary_with_timeout(
         self,
         analysis,
@@ -3176,7 +3393,7 @@ class CoachScheduler:
             work_content_items = get_or_generate_work_content(
                 self.storage,
                 report_date,
-                config=self.config if use_ai else None,
+                config=None,
                 analysis=analysis,
             )
         except Exception:
@@ -3193,7 +3410,7 @@ class CoachScheduler:
             daily_insights=daily_insights,
             visual_events=visual_events,
             work_content_items=work_content_items,
-            use_ai=use_ai,
+            use_ai=False,
             config=self.config,
             storage=self.storage,
         )
@@ -3265,6 +3482,17 @@ class CoachScheduler:
             ),
             bucket_synced=bucket_synced,
         )
+        if use_ai:
+            self._submit_report_enrichment(
+                report_date,
+                source_fingerprint=snapshot.source_fingerprint,
+                status="final" if final else "provisional",
+                analysis=analysis,
+                project_breakdown=project_breakdown,
+                inbox_items=inbox_items,
+                daily_insights=daily_insights,
+                visual_events=visual_events,
+            )
 
         primary_switches = (
             analysis.task_switch_count

@@ -437,6 +437,8 @@ class VisionConfig(BaseModel):
     max_per_hour: int = 6
     max_per_day: int = 72
     min_confidence: float = 0.55
+    allow_unpriced: bool = False
+    estimated_input_tokens: int = 8192
 
     @field_validator("provider")
     @classmethod
@@ -445,7 +447,12 @@ class VisionConfig(BaseModel):
             raise ValueError("vision.provider must be 'openai_compatible'")
         return v
 
-    @field_validator("timeout_seconds", "max_tokens", "interval_minutes")
+    @field_validator(
+        "timeout_seconds",
+        "max_tokens",
+        "interval_minutes",
+        "estimated_input_tokens",
+    )
     @classmethod
     def validate_positive_number(cls, v: int) -> int:
         if v <= 0:

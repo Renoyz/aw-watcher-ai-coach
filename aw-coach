@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Isolated pilot launcher. Never fall through to the live aw-coach executable.
+set -euo pipefail
+umask 077
+cd "$(dirname "$0")"
+export PYTHONPATH="$PWD/src"
+export AW_COACH_MEMORY_DIR="${AW_COACH_MEMORY_DIR:-$HOME/.local/state/aw-coach-memory-p1}"
+case "${1:-}" in
+    memory) ;;
+    --help|-h|"") set -- memory --help ;;
+    *) echo 'This launcher only supports aw-coach memory.' >&2; exit 2 ;;
+esac
+python_bin="${PYTHON:-.venv/bin/python}"
+if [[ ! -x "$python_bin" && -r "$AW_COACH_MEMORY_DIR/interpreter" ]]; then
+    read -r python_bin < "$AW_COACH_MEMORY_DIR/interpreter"
+fi
+exec "$python_bin" -B -m aw_coach.cli "$@"
